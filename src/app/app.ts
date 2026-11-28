@@ -35,9 +35,9 @@ import {
   setModelPresetEnabled,
   splitPresetArgs,
 } from '../config/modelPresets.js';
-import { SAFE_CONFIG_KEYS, formatTemperature, parseSafeConfig } from '../config/safeInteractiveConfig.js';
+import { formatTemperature } from '../config/safeInteractiveConfig.js';
 import { approvalText } from '../util/approvalText.js';
-import { C, THEME_DESCRIPTIONS, THEME_NAMES, applyTheme, normalizeThemeName, backgroundSequence, themeBackground } from '../tui/theme.js';
+import { C, applyTheme, normalizeThemeName } from '../tui/theme.js';
 import type { CanonicalThemeName } from '../tui/theme.js';
 import { customStyleNames, type OutputStyle } from '../agent/styles.js';
 import type { TodoItem } from '../agent/todo.js';
@@ -97,7 +97,6 @@ import { recordSessionHarnessBinding } from '../state/sessionHarnessBinding.js';
 import { sessionReplay } from '../state/sessionReplay.js';
 import { listRewindableTurns, previewRewind, rewindToTurn } from '../state/rewind.js';
 import { forkSession } from '../state/fork.js';
-import { ProjectMemory } from '../state/memory.js';
 import { SessionLog } from '../state/session.js';
 import { SessionLibrary, type LibrarySession } from '../state/sessionLibrary.js';
 import { normalizeSessionTitle, sessionTerminalTitle } from '../state/sessionTitle.js';
@@ -134,7 +133,18 @@ import { cycleModel, doRole, openRepoBrowser } from './commands.js';
 import { showGitInfo } from './gitInfo.js';
 import { ShadowAutocompleteProvider, type SlashCommandSpec } from './autocomplete.js';
 import type { TuiOpts } from '../tui.js';
-import { commandHandler, findTerminalCommand, terminalCommandsFor } from '../tui/commandCatalog.js';
+import { findTerminalCommand, isLiveSafeSlash } from '../tui/commandCatalog.js';
+import { classifySlashCommand } from '../tui/slashCatalog.js';
+import {
+  buildShadowCommandSpecs,
+  openHistorySearchPicker,
+  runShadowConfig,
+  runShadowHelp,
+  runShadowMemory,
+  runShadowPlugins,
+  runShadowStatus,
+  runShadowTheme,
+} from './slashHelpers.js';
 import { executeWorkCommand } from '../tui/workCommand.js';
 import { createReadTracker } from '../tools/readTracker.js';
 import { formatDoctorReport, runDoctor } from '../doctor.js';
@@ -152,7 +162,7 @@ import {
   saveGlobalMcpServers,
   type McpServers,
 } from '../mcp/manage.js';
-import { PLUGIN_CONTENT_DIRS, displaySafe, enabledPluginDirs, listPlugins, setPluginEnabled } from '../plugins/manager.js';
+import { enabledPluginDirs } from '../plugins/manager.js';
 import { harnessDetailLines, harnessInventoryLines, updateHarnessSelection } from '../harness/manage.js';
 import {
   activateSkillCandidate,
@@ -162,8 +172,7 @@ import {
   rollbackActiveSkill,
   validateSkillCandidateLines,
 } from '../skills/manage.js';
-import { isSecretKey, maskSecret, redactConfig } from '../util/redact.js';
-import { sandboxConfinement, sandboxToolAvailable } from '../safety/sandbox.js';
+import { sandboxToolAvailable } from '../safety/sandbox.js';
 import { vaultExists } from '../auth/vault.js';
 
 /** Keys that mean "stop the running turn", in the encodings terminals actually send. */
@@ -305,6 +314,7 @@ export class ShadowApp {
   private brandCommitted = false;
 
   private queued: string[] = [];
+  private promptHistory: string[] = [];
   /** Start expanded (the Ctrl-O "everything unfolded" state); Ctrl-O still toggles to compact. */
   private showAllExpanded = true;
   private dialog: PendingDialog | null = null;
@@ -566,6 +576,9 @@ export class ShadowApp {
       ...this.hudState(), version: this.opts.version, workspace: shortPath(this.opts.workspaceRoot),
       tick: this.tick, reducedMotion: !!this.opts.cfg.reducedMotion, bypass: !!this.opts.bypass,
       agents: [...this.subAgents.values()],
+      attachCount: this.imageAttachments.length,
+      effort: this.effort,
+      fastMode: Boolean(this.opts.cfg.fastMode),
     };
   }
 
@@ -686,10 +699,10 @@ export class ShadowApp {
     yolo?: boolean;
   } {
     return {
-      version: `${this.opts.version} · Snowfall`,
+      version: this.opts.version,
       providerModel: `${this.current.provider}/${this.current.model}`,
       workspace: this.opts.workspaceRoot,
-      help: '/help · /model · Shift+Tab mode · @ file',
+      help: '/help · /menu · /model · Shift+Tab mode · @ file',
       yolo: this.opts.bypass,
     };
   }
@@ -1365,7 +1378,7 @@ export class ShadowApp {
       // 2.5 Ctrl-G opens the draft in $VISUAL/$EDITOR (F08-10). Idle-only: spawnSync blocks the
       //     whole event loop, so this must never run mid-turn. The TUI stops (raw mode off, the
       //     editor owns the tty) and restarts after; the engine's start() repaints the frame.
-      if (matchesKey(data, 'ctrl+g') && !this.running && !this.compacting) {
+      if (matchesKey(data, 'ctrl+g') && !this.running && !this.compacting && !this.modelChecking) {
         this.openExternalEditor();
         return { consume: true };
       }
@@ -1376,6 +1389,28 @@ export class ShadowApp {
         return { consume: true };
       }
 
+      // Ctrl-R opens reverse prompt history search.
+      if (matchesKey(data, 'ctrl+r')) {
+        openHistorySearchPicker(
+          {
+            terminal: this.terminal,
+            tui: this.tui,
+            editor: this.editor,
+            closePicker: () => this.closePicker(),
+            setPickerHandle: (h) => { this.pickerHandle = h; },
+            pushLine: (p) => this.pushLine(p),
+          },
+          this.promptHistory,
+        );
+        return { consume: true };
+      }
+
+      // Alt+M / F1 opens the grouped command menu (/menu).
+      if (matchesKey(data, 'alt+m') || matchesKey(data, 'f1')) {
+        this.openMenu();
+        return { consume: true };
+      }
+
       // Shift+Tab is the key form of /plan. pi-tui does not translate it for the editor, so the
       // shell owns CSI Z before focus dispatch.
       if (matchesKey(data, 'shift+tab')) {
@@ -1383,8 +1418,7 @@ export class ShadowApp {
         return { consume: true };
       }
 
-      // 3. Esc interrupts a running turn. It is deliberately NOT the editor's key: while the
-      //    agent works, Esc means one thing and the composer is not listening.
+      // 3. Esc interrupts a running turn or compaction; when idle, clears queued input or draft.
       if (isEscape(data) && (this.running || this.modelChecking)) {
         this.abortTurn();
         return { consume: true };
@@ -1392,6 +1426,20 @@ export class ShadowApp {
       if (isEscape(data) && this.compacting) {
         this.abortCompaction();
         return { consume: true };
+      }
+      if (isEscape(data) && !this.running && !this.compacting && !this.modelChecking) {
+        if (this.queued.length > 0) {
+          this.queued = [];
+          this.hudRef = this.hudState();
+          this.pushLine({ text: '  queued input cleared', dimColor: true });
+          this.tui.requestRender();
+          return { consume: true };
+        }
+        if (this.editor.getText().length > 0 && !this.editor.isShowingAutocomplete()) {
+          this.editor.setText('');
+          this.tui.requestRender();
+          return { consume: true };
+        }
       }
 
       // 4. Ctrl-O toggles folding for the whole transcript.
@@ -1409,20 +1457,23 @@ export class ShadowApp {
       }
 
       // 5b. Ctrl+N: live work overlay — sub-agents, background shells and watchers, with their
-      //     current activity and status. Ctrl+G cannot be this key: step 2.5 claims it first
-      //     whenever the session is idle, which is exactly when a user reaches for a status view.
+      //     current activity and status.
       if (isCtrlN(data)) {
         this.openWorkOverlay();
         return { consume: true };
       }
 
-      // 6. Enter while busy submits a follow-up. queue() asks the active loop to yield safely;
-      // commands and input behind a model-switch/compaction barrier stay in submission order.
+      // 6. Enter while busy submits a follow-up (or runs read-only live-safe slash commands immediately).
       if (matchesKey(data, 'enter') && !matchesKey(data, 'ctrl+j') && (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) && this.editor.getText().trim()) {
         const q = this.editor.getExpandedText().trim();
+        this.recordPromptHistory(q);
         this.editor.addToHistory(q);
         this.editor.setText('');
-        this.queue(q);
+        if (q.startsWith('/') && isLiveSafeSlash(q, 'pi')) {
+          this.runSlash(q);
+        } else {
+          this.queue(q);
+        }
         return { consume: true };
       }
 
@@ -1445,26 +1496,72 @@ export class ShadowApp {
 
   // ── submit / turns ───────────────────────────────────────────────────────
 
+  private recordPromptHistory(text: string): void {
+    if (!text) return;
+    const history = (this.promptHistory ??= []);
+    if (history[history.length - 1] !== text) {
+      history.push(text);
+      if (history.length > 500) history.shift();
+    }
+  }
+
+  private openMenu(): void {
+    this.closePicker();
+    const menu = new MenuOverlay(
+      this.tui,
+      (command, leaf) => {
+        if (leaf?.prompt) {
+          this.featureInput(
+            leaf.prompt.title,
+            '',
+            (value) => {
+              this.closePicker();
+              if (value.trim()) this.runSlash(`${command} ${value.trim()}`);
+            },
+            () => this.closePicker(),
+            leaf.prompt.description,
+          );
+          return;
+        }
+        this.runSlash(command);
+      },
+      () => this.closePicker(),
+    );
+    this.pickerHandle = menu.show();
+  }
+
   private submit(raw: string): void {
     const text = raw.trim();
     if (!text) return;
+    this.recordPromptHistory(text);
     this.editor.addToHistory(text);
     if (this.editor.getText().trim()) this.editor.setText('');
     if (this.compacting) {
-      if (text === '/compact' || text === '/summary') this.runSlash(text);
+      if (text.toLowerCase() === '/compact' || text.toLowerCase() === '/summary') this.runSlash(text);
+      else if (text.startsWith('/') && isLiveSafeSlash(text, 'pi')) this.runSlash(text);
       else this.queue(text);
       return;
     }
     if (this.modelChecking) {
-      this.queue(text);
+      if (text.startsWith('/') && isLiveSafeSlash(text, 'pi')) this.runSlash(text);
+      else this.queue(text);
       return;
     }
     if (this.switcher.isSwitching) {
-      this.queue(text);
+      if (text.startsWith('/') && isLiveSafeSlash(text, 'pi')) this.runSlash(text);
+      else this.queue(text);
       return;
     }
     if (text.startsWith('/')) {
-      this.runSlash(text);
+      const cls = classifySlashCommand(text, 'pi', this.discoverCommands());
+      if (cls.kind !== 'message') {
+        this.runSlash(text);
+        return;
+      }
+      // Filesystem path like /Users/... or /etc/hosts → fall through as a normal prompt.
+    }
+    if (!this.running && (text === 'exit' || text === 'quit')) {
+      this.exit();
       return;
     }
     if (this.running) {
@@ -1525,10 +1622,13 @@ export class ShadowApp {
       const next = this.queued.shift()!.trim();
       if (!next) continue;
       if (next.startsWith('/')) {
-        this.runSlash(next);
-        // A command may start async work. Leave the rest of the FIFO intact until it settles.
-        if (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) return;
-        continue;
+        const cls = classifySlashCommand(next, 'pi', this.discoverCommands());
+        if (cls.kind !== 'message') {
+          this.runSlash(next);
+          // A command may start async work. Leave the rest of the FIFO intact until it settles.
+          if (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) return;
+          continue;
+        }
       }
       this.startTurn(next);
       return; // that turn re-enters this on completion
@@ -2264,65 +2364,48 @@ export class ShadowApp {
   // ── commands ─────────────────────────────────────────────────────────────
 
   private discoverCommands() {
+    if (!this.opts?.workspaceRoot) return [];
     return discoverCustomCommands(this.opts.workspaceRoot, homedir())
       .filter((command) => !findTerminalCommand(`/${command.name}`));
   }
 
   private commandSpecs(): SlashCommandSpec[] {
-    return [...SLASH, ...this.discoverCommands().map((c) => ({ name: `/${c.name}`, desc: approvalText(c.description) }))].map((c: SlashSpec) => ({
-      name: c.name,
-      desc: c.desc,
-      submitOnArgumentSelection: c.name === '/tmux',
-      args:
-        c.name === '/tmux'
-          ? async (prefix: string) => {
-              const panes = await this.tmuxClient.list().catch(() => []);
-              const sessions = [...new Set(panes.map((pane) => pane.session))];
-              return sessions.filter((session) => session.toLowerCase().includes(prefix.toLowerCase())).slice(0, 20)
-                .map((session) => ({ value: session, label: session,
-                  description: panes.filter((pane) => pane.session === session).map((pane) => `${pane.command} ${pane.id}`).join(' · ') }));
-            }
-          : c.name === '/effort'
-          ? (prefix: string) => EFFORT_LEVELS.filter((level) => level.startsWith(prefix.toLowerCase()))
-              .map((level) => ({ value: level, label: `${level}${level === this.effort ? ' · current' : ''}`, description: EFFORT_SUMMARIES[level] }))
-          : c.name === '/model'
-          ? (p: string) =>
-              (this.opts.cfg.models ?? [])
-                .filter((m) => !m.disabled && m.label.toLowerCase().startsWith(p.toLowerCase()))
-                .slice(0, 8)
-                .map((m) => ({ value: m.label, label: m.label, description: `${m.provider}/${m.model}` }))
-          : c.name === '/resume'
-            ? (prefix: string) => listResumableSessions(this.opts.workspaceRoot)
-                .filter((session) => `${session.title} ${session.id}`.toLowerCase().includes(prefix.toLowerCase()))
-                .slice(0, 20)
-                .map((session) => ({ value: session.id, label: session.title, description: session.id }))
-            : c.args,
-    }));
+    return buildShadowCommandSpecs({
+      opts: this.opts,
+      tmuxClient: this.tmuxClient,
+      getEffort: () => this.effort,
+      getRewindable: () => this.rewindable,
+      getAdditionalRoots: () => this.additionalRoots,
+      discoverCommands: () => this.discoverCommands(),
+    });
   }
 
   private runSlash(raw: string): void {
-    const [typedName, ...rest] = raw.trim().split(/\s+/);
-    const arg = rest.join(' ').trim();
-    const command = findTerminalCommand(typedName ?? '');
-    if (!command) {
-      const custom = this.discoverCommands().find((c) => `/${c.name.toLowerCase()}` === typedName?.toLowerCase());
-      if (custom) {
-        const prompt = expandCommandBody(custom.body, raw.trim().slice((typedName ?? '').length).trim());
-        if (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) this.queue(prompt);
-        else this.startTurn(prompt);
-        return;
-      }
-      this.pushLine({ kind: 'error', text: `  Unknown command: ${typedName} — type / for the list.`, color: C.red });
+    const cls = classifySlashCommand(raw, 'pi', this.discoverCommands());
+    if (cls.kind === 'message') {
+      if (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) this.queue(raw.trim());
+      else this.startTurn(raw.trim());
       return;
     }
-    const handler = commandHandler(command, 'pi');
-    if (!handler) {
+    if (cls.kind === 'custom') {
+      const prompt = expandCommandBody(cls.custom.body, cls.arg);
+      if (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) this.queue(prompt);
+      else this.startTurn(prompt);
+      return;
+    }
+    if (cls.kind === 'typo') {
+      const hint = cls.suggestion ? ` Did you mean ${cls.suggestion}?` : '';
+      this.pushLine({ kind: 'error', text: `  Unknown command: ${cls.typed} —${hint} (type / for the list)`, color: C.red });
+      return;
+    }
+    if (cls.kind === 'unavailable') {
       this.pushLine({
-        text: `  ${command.name} is unavailable in Snowfall: ${command.renderers.pi.unavailable ?? 'Use SHADOW_TUI=ink shadow.'}`,
+        text: `  ${cls.command.name} is unavailable in Shadow: ${cls.reason}`,
         color: C.yellow,
       });
       return;
     }
+    const { command, handler, arg } = cls;
     // The capability's handler id is the dispatch contract. Aliases point at the same id, so a
     // new catalog row cannot become an unreachable switch case through a second name lookup.
     const name = `/${handler}`;
@@ -2375,22 +2458,18 @@ export class ShadowApp {
         this.opts.planMode?.exit();
         this.planMode = false;
         this.first = true;
+        this.autocomplete?.setCommands(this.commandSpecs());
         this.showSplash();
+        this.pushLine({
+          text: this.mission?.active
+            ? '  Cleared — conversation reset. (mission kept — use /goal clear to drop it)'
+            : '  Cleared — conversation reset.',
+          dimColor: true,
+        });
         this.tui.renderNow(true);
         return;
       case '/help':
-        this.pushLine({
-          kind: 'system',
-          text: '',
-          lines: [
-            { text: 'Commands', bold: true },
-            ...this.commandSpecs().map((c) => ({ text: `  ${c.name.padEnd(14)} ${c.desc}`, dimColor: true as boolean })),
-            { text: '', dimColor: true },
-            { text: 'Keys', bold: true },
-            ...PI_KEYS.map(({ key, action }) => ({ text: `  ${key.padEnd(20)} ${action}`, dimColor: true })),
-
-          ],
-        });
+        runShadowHelp((p) => this.pushLine(p), arg, this.commandSpecs());
         return;
       case '/theme':
         this.doTheme(arg);
@@ -2497,34 +2576,23 @@ export class ShadowApp {
         return;
       }
       case '/status':
-        {
-          const profileEntries = Object.entries(this.opts.cfg.profile ?? {});
-        this.pushLine({
-          kind: 'system',
-          text: '',
-          lines: [
-            { text: approvalText(`model      ${this.current.provider}/${this.current.model}`) },
-            { text: approvalText(`endpoint   ${this.activeTarget.baseUrl ?? '(provider default)'}`), dimColor: true },
-            ...(this.opts.cfg.activeProfile
-              ? [{
-                  text: approvalText(`profile    ${this.opts.cfg.activeProfile}${profileEntries.length ? ` (${profileEntries.map(([key, value]) => `${key}=${String(value)}`).join(', ')})` : ''}`),
-                  color: C.cyan,
-                }]
-              : []),
-            { text: `autonomy   ${this.autonomy}` },
-            { text: `context    ${Math.round(this.contextPct * 100)}% of ${this.opts.cfg.contextBudget.toLocaleString()} · ${(this.sessionInputTokens + this.sessionOutputTokens).toLocaleString()} tokens` },
-            { text: `cost       $${this.costUSD.toFixed(4)}` },
-            ...(this.mission?.active
-              ? [{ text: approvalText(`mission    ${this.mission.mission} (${this.mission.phase})`), color: C.purple }]
-              : [{ text: approvalText(`goal       ${this.goal ?? '(none)'}`) }]),
-            { text: `plan mode  ${this.planMode ? 'on' : 'off'}` },
-            { text: `renderer   Snowfall (pi fullscreen)`, color: C.cyan },
-            { text: approvalText(`workspace  ${this.opts.workspaceRoot}`), dimColor: true },
-            { text: `sandbox    ${sandboxConfinement(this.opts.cfg.sandbox)}`, dimColor: true },
-          ],
+        runShadowStatus({
+          opts: this.opts,
+          current: this.current,
+          activeTarget: this.activeTarget,
+          autonomy: this.autonomy,
+          style: this.style,
+          effort: this.effort,
+          contextPct: this.contextPct,
+          sessionInputTokens: this.sessionInputTokens,
+          sessionOutputTokens: this.sessionOutputTokens,
+          costUSD: this.costUSD,
+          mission: this.mission,
+          goal: this.goal,
+          planMode: this.planMode,
+          pushLine: (p) => this.pushLine(p),
         });
         return;
-        }
       case '/export':
         this.doExport(arg);
         return;
@@ -2543,10 +2611,10 @@ export class ShadowApp {
         void this.compactContext(this.compactController);
         return;
       case '/version':
-        this.pushLine({ text: `  shadow ${this.opts.version} · Snowfall`, dimColor: true });
+        this.pushLine({ text: `  shadow ${this.opts.version}`, dimColor: true });
         return;
       case '/menu':
-        new MenuOverlay(this.tui, (command) => this.runSlash(command)).show();
+        this.openMenu();
         return;
       case '/repo':
         openRepoBrowser({ opts: this.opts, terminal: this.terminal, tui: this.tui, editor: this.editor, isBusy: () => this.running || this.compacting || this.modelChecking, getPickerHandle: () => this.pickerHandle, setPickerHandle: (h) => { this.pickerHandle = h; }, pushLine: (p) => this.pushLine(p), closePicker: () => this.closePicker() });
@@ -2642,6 +2710,9 @@ export class ShadowApp {
             });
             return;
           }
+          if (sub !== 'list' && sub !== 'show') {
+            throw new Error('usage: /harness [list|show <id>|enable <id>|disable <id>|use <id|security>]');
+          }
           const rows = sub === 'show'
             ? harnessDetailLines(id)
             : harnessInventoryLines(this.opts.harness?.addons.map((addon) => addon.id) ?? []);
@@ -2707,9 +2778,15 @@ export class ShadowApp {
         this.pushLine({ text: `  Fast mode → ${next ? 'on' : 'off'} (applies on the next model turn)`, color: C.green });
         return;
       }
-      case '/copy':
-        this.copyLast(arg.toLowerCase() === 'code' ? 'code' : 'answer');
+      case '/copy': {
+        const req = arg.trim().toLowerCase();
+        if (req && req !== 'code') {
+          this.pushLine({ text: '  Usage: /copy [code]', dimColor: true });
+          return;
+        }
+        this.copyLast(req === 'code' ? 'code' : 'answer');
         return;
+      }
       case '/logo':
         if (arg !== 'on' && arg !== 'off') {
           this.pushLine({ text: '  Use /logo on|off.', color: C.yellow });
@@ -2828,7 +2905,7 @@ export class ShadowApp {
         this.doTeam(arg);
         return;
       case '/table':
-        this.pushLine({ text: '  Snowfall collaboration uses /team and /consult. Choose a bounded preset below.', dimColor: true });
+        this.pushLine({ text: '  Shadow collaboration uses /team and /consult. Choose a bounded preset below.', dimColor: true });
         this.doTeam('');
         return;
       case '/plan': {
@@ -3019,6 +3096,9 @@ export class ShadowApp {
             else this.startTurn(prompt);
             return;
           }
+          if (sub && sub !== 'list') {
+            throw new Error('usage: /skills [list|run <name>|enable <name>|disable <name>|pending|show <name>|validate <name>|activate <name>|reject <name> <reason>|rollback <name> <generation>]');
+          }
         } catch (error) {
           this.pushLine({ kind: 'error', text: `  ${(error as Error).message}`, color: C.red });
           return;
@@ -3119,8 +3199,8 @@ export class ShadowApp {
           lines: [
             { text: 'API keys: run `shadow onboard` to save provider credentials.', color: C.cyan },
             ...subscriptionAuthLines(Math.floor(Date.now() / 1000)).map((text) => ({ text: approvalText(text), dimColor: true })),
-            { text: '  import / refresh: `shadow login` (outside the shell)', dimColor: true },
-            { text: '  clear: /logout codex|grok|all', dimColor: true },
+            { text: '  subscriptions: `shadow login chatgpt|claude|status|logout <profile-id>` (outside the shell)', dimColor: true },
+            { text: '  legacy clear: /logout codex|grok|all', dimColor: true },
             { text: '  vault keys: managed per-model preset (/model add)', dimColor: true },
           ],
         });
@@ -3301,70 +3381,18 @@ export class ShadowApp {
   }
 
   private doConfig(arg: string): void {
-    const parts = arg.split(/\s+/).filter(Boolean);
-    if (parts[0] === 'set') {
-      const key = parts[1] ?? '';
-      const raw = parts[2] ?? '';
-      if (!key || !raw) {
-        this.pushLine({ text: `  Usage: /config set <${SAFE_CONFIG_KEYS.join('|')}> <value>`, dimColor: true });
-        return;
-      }
-      const parsed = parseSafeConfig(key, raw);
-      if (!parsed.ok) {
-        this.pushLine({ kind: 'error', text: `  ${parsed.message}`, color: C.red });
-        return;
-      }
-      try {
-        // Persist first: a failed disk write must not leave the live process claiming success.
-        saveGlobalConfig({ [parsed.key]: parsed.value });
-        (this.opts.cfg as unknown as Record<string, unknown>)[parsed.key] = parsed.value;
-        if (parsed.key === 'effort') {
-          this.effort = parsed.value as Effort;
-          this.loopRef?.setEffort(this.effort);
-        }
-        this.pushLine({
-          text: `  Config saved: ${parsed.key} = ${parsed.key === 'temperature' ? formatTemperature(parsed.value as number) : String(parsed.value)}${parsed.key === 'temperature' ? ' (self-hosted models only)' : ''}`,
-          color: C.cyan,
-        });
-      } catch (error) {
-        this.pushLine({ kind: 'error', text: `  Config save failed: ${approvalText((error as Error).message)}`, color: C.red });
-      }
-      return;
-    }
-    if (parts[0] === 'get') {
-      const key = parts[1] ?? '';
-      if (!key) {
-        this.pushLine({ text: '  Usage: /config get <key>', dimColor: true });
-        return;
-      }
-      const value = (this.opts.cfg as unknown as Record<string, unknown>)[key];
-      const shown = isSecretKey(key) && value != null && value !== ''
-        ? maskSecret(value)
-        : JSON.stringify(redactConfig(value));
-      this.pushLine({
-        text: approvalText(`  ${key}: ${value === undefined ? '(unset)' : shown}`),
-        dimColor: true,
-      });
-      return;
-    }
-    if (parts.length && parts[0] !== 'show' && parts[0] !== 'list') {
-      this.pushLine({ text: '  Usage: /config [show|get <key>|set <safe-key> <value>]', dimColor: true });
-      return;
-    }
-    const cfg = this.opts.cfg;
-    this.pushLine({
-      kind: 'system',
-      text: 'config',
-      lines: [
-        { text: approvalText(`provider/model: ${cfg.provider}/${cfg.model}`), color: C.cyan },
-        { text: `autonomy ${this.autonomy} · autoClassifier ${cfg.autoClassifier ? 'on' : 'off'} · fastMode ${cfg.fastMode ? 'on' : 'off'}`, dimColor: true },
-        { text: `effort ${cfg.effort} · cacheTtl ${cfg.cacheTtl} · parallelTools ${cfg.parallelTools ? 'on' : 'off'}${cfg.costWarnUSD != null ? ` · costWarn $${cfg.costWarnUSD}` : ''}`, dimColor: true },
-        { text: `temperature ${formatTemperature(cfg.temperature ?? 1)} · self-hosted models only`, dimColor: true },
-        { text: `maxIterations ${cfg.maxIterations || 'unlimited'} · contextBudget ${cfg.contextBudget.toLocaleString()}`, dimColor: true },
-        { text: `${cfg.models?.length ?? 0} models configured · API keys hidden`, dimColor: true },
-        { text: `Editable here: ${SAFE_CONFIG_KEYS.join(', ')}`, dimColor: true },
-      ],
-    });
+    runShadowConfig(
+      {
+        opts: this.opts,
+        autonomy: this.autonomy,
+        setEffort: (effort) => {
+          this.effort = effort;
+          this.loopRef?.setEffort(effort);
+        },
+        pushLine: (p) => this.pushLine(p),
+      },
+      arg,
+    );
   }
 
   private doLocal(arg: string): void {
@@ -3561,7 +3589,7 @@ export class ShadowApp {
       return;
     }
     if (action !== 'list' && action !== 'show') {
-      this.pushLine({ text: '  /mcp [list|get|add|test|reconnect|timeout|tools|disable] · /mcp opens the picker', dimColor: true });
+      this.pushLine({ text: '  /mcp [list|get|add|test|reconnect|timeout|tools|enable|disable] · /mcp opens the picker', dimColor: true });
       return;
     }
     this.pushLine({
@@ -3592,69 +3620,11 @@ export class ShadowApp {
   }
 
   private doPlugins(arg: string): void {
-    const parts = arg.trim().split(/\s+/).filter(Boolean);
-    if (parts[0] === 'enable' || parts[0] === 'disable') {
-      const name = parts[1] ?? '';
-      if (!name) {
-        this.pushLine({ text: `  Usage: /plugins ${parts[0]} <name>`, dimColor: true });
-        return;
-      }
-      try {
-        const info = setPluginEnabled(name, parts[0] === 'enable');
-        this.pushLine({
-          text: approvalText(`  ${parts[0] === 'enable' ? 'Enabled' : 'Disabled'} plugin "${info.name}" — restart or start a new session to apply.`),
-          color: parts[0] === 'enable' ? C.green : C.yellow,
-        });
-      } catch (error) {
-        this.pushLine({ kind: 'error', text: `  ${approvalText((error as Error).message)}`, color: C.red });
-      }
-      return;
-    }
-    if (parts.length && parts[0] !== 'list' && parts[0] !== 'show') {
-      this.pushLine({ text: '  Usage: /plugins [list|enable <name>|disable <name>]', dimColor: true });
-      return;
-    }
-    const lines: Array<{ text: string; color?: string; dimColor?: boolean }> = [];
-    const plugins = listPlugins();
-    if (!plugins.length) lines.push({ text: 'No plugins installed. `shadow plugin add <git-url | path>` installs one disabled.', dimColor: true });
-    for (const plugin of plugins) {
-      const counts = PLUGIN_CONTENT_DIRS.filter((kind) => plugin.counts[kind] > 0)
-        .map((kind) => `${plugin.counts[kind]} ${kind}`)
-        .join(' · ') || 'no content';
-      const provenance = plugin.meta.source.kind === 'git'
-        ? `${plugin.meta.source.url}${plugin.meta.source.commit ? ` @ ${plugin.meta.source.commit.slice(0, 12)}` : ''}`
-        : plugin.meta.source.path;
-      lines.push({
-        text: `${plugin.meta.enabled ? '●' : '○'} ${displaySafe(plugin.name, 64)} v${displaySafe(plugin.manifest.version, 64)} [${plugin.meta.enabled ? 'enabled' : 'disabled'}] — ${displaySafe(plugin.manifest.description, 300)}`,
-        color: plugin.meta.enabled ? C.green : C.yellow,
-      });
-      lines.push({ text: `    ${counts} · from ${displaySafe(provenance, 320)}`, dimColor: true });
-    }
-    lines.push({ text: 'Plugins are data-only: commands, output styles, skills, agents, and workflows.', dimColor: true });
-    this.pushLine({ kind: 'system', text: 'plugins', lines });
+    runShadowPlugins((p) => this.pushLine(p), arg);
   }
 
   private doMemory(arg = ''): void {
-    const memory = ProjectMemory.load(this.opts.workspaceRoot);
-    const [action, key, ...value] = arg.trim().split(/\s+/);
-    try {
-      if (action === 'set' && key && value.length) memory.set(key, value.join(' '), { author: 'user', source: 'terminal /memory' });
-      else if (action === 'delete' && key) memory.delete(key);
-      else if (action && !['list', 'show'].includes(action)) {
-        this.pushLine({ text: '  /memory [list|show <key>|set <key> <value>|delete <key>]', dimColor: true }); return;
-      }
-    } catch (error) { this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red }); return; }
-    const entries = memory.entries().filter((entry) => action !== 'show' || !key || entry.key === key);
-    const index = entries.map((entry) => `${entry.key}: ${entry.value}\n  ${entry.author} · ${entry.source ?? 'source unspecified'} · ${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : 'date unknown'}`).join('\n');
-    if (!index) {
-      this.pushLine({ text: '  No memory facts stored yet.', dimColor: true });
-      return;
-    }
-    this.pushLine({
-      kind: 'system',
-      text: 'memory',
-      lines: index.split('\n').map((text) => ({ text: approvalText(text), dimColor: true })),
-    });
+    runShadowMemory(this.opts.workspaceRoot, (p) => this.pushLine(p), arg);
   }
 
   private doDoctor(arg: string): void {
@@ -3707,7 +3677,7 @@ export class ShadowApp {
   private showPiKeybindings(arg: string): void {
     if (arg && arg !== 'show' && arg !== 'list') {
       this.pushLine({
-        text: '  Snowfall uses fixed bindings. Custom key maps and /keybindings init: SHADOW_TUI=ink shadow.',
+        text: '  Shadow uses fixed bindings. Custom key maps and /keybindings init: SHADOW_TUI=ink shadow.',
         color: C.yellow,
       });
       return;
@@ -3723,23 +3693,18 @@ export class ShadowApp {
   }
 
   private doTheme(arg: string): void {
-    const name = arg ? normalizeThemeName(arg) : THEME_NAMES[(THEME_NAMES.indexOf(this.themeName) + 1) % THEME_NAMES.length];
-    if (!name) {
-      this.pushLine({ kind: 'error', text: `  unknown theme: ${arg} — ${THEME_NAMES.join(', ')}`, color: C.red });
-      return;
-    }
-    try {
-      saveGlobalConfig({ lastTheme: name });
-    } catch (error) {
-      this.pushLine({ kind: 'error', text: `  Theme save failed: ${approvalText((error as Error).message)}`, color: C.red });
-      return;
-    }
-    applyTheme(name);
-    this.themeName = name;
-    this.opts.cfg.lastTheme = name;
-    this.terminal.write(backgroundSequence(themeBackground(name), !!process.stdout.isTTY));
-    this.invalidateAll();
-    this.tui.flash(`Theme: ${name}`);
+    runShadowTheme(
+      {
+        opts: this.opts,
+        themeName: this.themeName,
+        setThemeName: (name) => { this.themeName = name; },
+        terminal: this.terminal,
+        tui: this.tui,
+        invalidateAll: () => this.invalidateAll(),
+        pushLine: (p) => this.pushLine(p),
+      },
+      arg,
+    );
   }
 
   private invalidateAll(): void {
@@ -4949,33 +4914,6 @@ export class ShadowApp {
     }
   }
 }
-
-// ── slash catalog ────────────────────────────────────────────────────────────
-
-interface SlashSpec {
-  name: string;
-  desc: string;
-  args?: (prefix: string) => { value: string; label: string; description?: string }[];
-}
-
-const SLASH: SlashSpec[] = terminalCommandsFor('pi').map(({ name, desc }) => ({
-  name,
-  desc,
-  ...(name === '/theme'
-    ? {
-        args: (p: string) =>
-          THEME_NAMES.filter((theme) => theme.startsWith(p))
-            .map((theme) => ({ value: theme, label: theme, description: THEME_DESCRIPTIONS[theme] })),
-      }
-    : name === '/autonomy'
-      ? {
-          args: (p: string) =>
-            ['manual', 'auto-read', 'auto-edit', 'full']
-              .filter((level) => level.startsWith(p))
-              .map((level) => ({ value: level, label: level })),
-        }
-      : {}),
-}));
 
 // ── themes for the editor ────────────────────────────────────────────────────
 

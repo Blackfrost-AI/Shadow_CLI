@@ -26,7 +26,7 @@ function fakeTui() {
 test('menu tree has the expected top-level categories', () => {
   const root = buildMenuTree();
   const ids = root.filter((n): n is Extract<MenuNode, { kind: 'submenu' }> => n.kind === 'submenu').map((n) => n.id);
-  for (const expected of ['repository', 'session', 'models', 'work', 'planning', 'config', 'help']) {
+  for (const expected of ['repository', 'security', 'session', 'models', 'work', 'planning', 'config', 'help']) {
     assert.ok(ids.includes(expected), `missing category ${expected}`);
   }
 });
@@ -45,7 +45,7 @@ test('repository submenu contains the file browser + git actions', () => {
   const repo = resolveMenuPath(buildMenuTree(), ['repository']);
   assert.ok(repo);
   const commands = repo!.filter((n) => n.kind === 'command').map((n) => (n as { command: string }).command);
-  assert.deepEqual(commands, ['/repo', '/diff', '/review']);
+  assert.deepEqual(commands, ['/repo', '/diff', '/review', '/files', '/branch']);
 });
 
 test('resolveMenuPath returns undefined for a bad path', () => {

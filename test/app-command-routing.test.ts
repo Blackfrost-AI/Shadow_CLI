@@ -339,9 +339,9 @@ test('pi keybindings are renderer-specific and unsupported commands explain the 
   assert.match(text, /Shift\+Tab\s+toggle plan mode/);
   assert.match(text, /~\/\.shadow\/keybindings\.json is Ink-only/);
   for (const name of ['/vim', '/statusline']) {
-    assert.match(text, new RegExp(`${name} is unavailable in Snowfall`));
+    assert.match(text, new RegExp(`${name} is unavailable in Shadow`));
   }
-  assert.match(text, /Snowfall collaboration uses \/team and \/consult/);
+  assert.match(text, /Shadow collaboration uses \/team and \/consult/);
   assert.deepEqual(teams, [''], '/table routes to the collaboration preset picker');
   assert.doesNotMatch(text, /Unknown command/);
 

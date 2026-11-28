@@ -1,17 +1,23 @@
 /**
- * Drill-in command menu overlay (11.7.0, OMP parity). Renders the menuTree data as a
- * navigable list: ↑/↓ move, Enter drills into a submenu or dispatches a command, Esc/←
- * goes back one level (Esc at the root closes). The breadcrumb header shows the path.
- *
- * Reuses the same overlay/focus machinery as ChoicePicker. Command leaves are handed back
- * to the host (app.ts) which dispatches them through runSlash — so menu actions and typed
- * slash commands share one handler.
+ * Drill-in command menu overlay. Renders the menuTree data as a navigable list:
+ *  - ↑/↓ (or j/k / Ctrl+P/Ctrl+N) move
+ *  - 1-9 jump directly to a visible numbered row
+ *  - / opens live search (searches across all commands at root, or within the current submenu)
+ *  - Enter/→ drills into a submenu or dispatches a command
+ *  - Esc clears search first, then goes back one level, then closes at root
+ *  - ← / Backspace goes back one level (when not typing a search query)
  */
-import type { Component, TuiAltScreen } from '@earendil-works/pi-tui';
-import { matchesKey, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import type { Component, OverlayHandle, TuiAltScreen } from '@earendil-works/pi-tui';
+import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { C } from '../tui/theme.js';
 import { style } from './ansi.js';
-import { buildMenuTree, menuBreadcrumb, type MenuNode } from './menuTree.js';
+import {
+  buildMenuTree,
+  flattenMenuLeaves,
+  menuBreadcrumb,
+  type MenuLeaf,
+  type MenuNode,
+} from './menuTree.js';
 
 const MAX_VISIBLE = 12;
 
@@ -21,23 +27,26 @@ export class MenuOverlay implements Component {
   private path: string[] = [];
   private selected = 0;
   private scroll = 0;
-  private handle?: { hide(): void };
+  private searching = false;
+  private query = '';
+  private handle?: OverlayHandle;
 
   constructor(
     private tui: TuiAltScreen,
     /** Dispatch a command leaf (e.g. '/model') through the host's runSlash. */
-    private onCommand: (command: string) => void,
+    private onCommand: (command: string, leaf?: MenuLeaf) => void,
     private onClose?: () => void,
   ) {}
 
-  show(): void {
+  show(): OverlayHandle {
     this.handle = this.tui.showOverlay(this, {
-      width: '70%',
-      maxHeight: '70%',
+      width: '75%',
+      maxHeight: '75%',
       anchor: 'center',
       margin: 2,
-    }) as unknown as { hide(): void };
+    });
     this.tui.requestRender();
+    return this.handle;
   }
 
   private close(): void {
@@ -46,15 +55,28 @@ export class MenuOverlay implements Component {
     this.tui.requestRender();
   }
 
-  /** Current level's nodes, resolved from the path. */
+  /** Current level's nodes, resolved from the path (or search results when filtering). */
   private level(): MenuNode[] {
     let nodes = this.root;
     for (const id of this.path) {
       const next = nodes.find((n) => n.kind === 'submenu' && n.id === id);
-      if (!next || next.kind !== 'submenu') return this.root;
+      if (!next || next.kind !== 'submenu') {
+        nodes = this.root;
+        break;
+      }
       nodes = next.children;
     }
-    return nodes;
+    if (!this.query) return nodes;
+    const q = this.query.toLowerCase();
+    // At root, search across EVERY command leaf so `/menu` doubles as a command palette.
+    const pool: MenuNode[] = this.path.length === 0 ? flattenMenuLeaves(this.root) : nodes;
+    return pool.filter((node) => {
+      const haystack =
+        node.kind === 'command'
+          ? `${node.command} ${node.label} ${node.detail ?? ''}`
+          : `${node.label} ${node.detail ?? ''}`;
+      return haystack.toLowerCase().includes(q);
+    });
   }
 
   private goBack(): boolean {
@@ -68,43 +90,105 @@ export class MenuOverlay implements Component {
   invalidate(): void {}
 
   handleInput(data: string): void {
+    if (isKeyRelease(data)) return;
     const nodes = this.level();
     if (matchesKey(data, 'escape')) {
+      if (this.searching || this.query) {
+        this.searching = false;
+        this.query = '';
+        this.selected = 0;
+        this.scroll = 0;
+        this.tui.requestRender();
+        return;
+      }
       if (!this.goBack()) this.close();
       else this.tui.requestRender();
+      return;
+    }
+    if (this.searching) {
+      if (matchesKey(data, 'up') || matchesKey(data, 'ctrl+p')) {
+        this.selected = Math.max(0, this.selected - 1);
+        this.clampScroll(nodes.length);
+        this.tui.requestRender();
+        return;
+      }
+      if (matchesKey(data, 'down') || matchesKey(data, 'ctrl+n')) {
+        this.selected = Math.min(Math.max(0, nodes.length - 1), this.selected + 1);
+        this.clampScroll(nodes.length);
+        this.tui.requestRender();
+        return;
+      }
+      if (matchesKey(data, 'enter')) {
+        this.activateNode(nodes[this.selected]);
+        return;
+      }
+      if (matchesKey(data, 'backspace')) {
+        this.query = this.query.slice(0, -1);
+        this.selected = 0;
+        this.scroll = 0;
+        this.tui.requestRender();
+        return;
+      }
+      if (!/[\x00-\x1f\x7f]/.test(data)) {
+        this.query = (this.query + data).slice(0, 80);
+        this.selected = 0;
+        this.scroll = 0;
+        this.tui.requestRender();
+      }
+      return;
+    }
+    if (data === '/') {
+      this.searching = true;
+      this.selected = 0;
+      this.scroll = 0;
+      this.tui.requestRender();
       return;
     }
     if (matchesKey(data, 'left') || matchesKey(data, 'backspace')) {
       if (this.goBack()) this.tui.requestRender();
       return;
     }
-    if (matchesKey(data, 'up') || matchesKey(data, 'ctrl+p')) {
+    if (matchesKey(data, 'up') || matchesKey(data, 'ctrl+p') || data === 'k') {
       this.selected = Math.max(0, this.selected - 1);
       this.clampScroll(nodes.length);
       this.tui.requestRender();
       return;
     }
-    if (matchesKey(data, 'down') || matchesKey(data, 'ctrl+n')) {
-      this.selected = Math.min(nodes.length - 1, this.selected + 1);
+    if (matchesKey(data, 'down') || matchesKey(data, 'ctrl+n') || data === 'j') {
+      this.selected = Math.min(Math.max(0, nodes.length - 1), this.selected + 1);
       this.clampScroll(nodes.length);
       this.tui.requestRender();
       return;
     }
-    if (matchesKey(data, 'enter') || matchesKey(data, 'right')) {
-      const node = nodes[this.selected];
-      if (!node) return;
-      if (node.kind === 'submenu') {
-        this.path.push(node.id);
-        this.selected = 0;
-        this.scroll = 0;
+    if (/^[1-9]$/.test(data)) {
+      const idx = Number(data) - 1;
+      if (nodes[idx]) {
+        this.selected = idx;
+        this.clampScroll(nodes.length);
         this.tui.requestRender();
-      } else {
-        // Dispatch through the host; close the menu first so the command's own overlay
-        // (e.g. the model picker) takes focus cleanly.
-        this.close();
-        this.onCommand(node.command);
       }
       return;
+    }
+    if (matchesKey(data, 'enter') || matchesKey(data, 'right')) {
+      this.activateNode(nodes[this.selected]);
+      return;
+    }
+  }
+
+  private activateNode(node: MenuNode | undefined): void {
+    if (!node) return;
+    if (node.kind === 'submenu') {
+      this.path.push(node.id);
+      this.searching = false;
+      this.query = '';
+      this.selected = 0;
+      this.scroll = 0;
+      this.tui.requestRender();
+    } else {
+      // Close the menu first so any overlay opened by the command (e.g. model picker or
+      // InputPrompt) takes focus cleanly.
+      this.close();
+      this.onCommand(node.command, node);
     }
   }
 
@@ -119,29 +203,36 @@ export class MenuOverlay implements Component {
     const inner = w - 4;
     const nodes = this.level();
     const crumbs = menuBreadcrumb(this.root, this.path).join(' › ');
+    const title = this.query ? `${crumbs} · /${this.query}` : crumbs;
     const lines: string[] = [];
     const border = (s: string) => style.fg(C.border ?? C.dim, s);
     const pad = (s: string) => {
       const vis = visibleWidth(s);
       return s + ' '.repeat(Math.max(0, inner - vis));
     };
-    lines.push(border(`╭─ ${truncateToWidth(crumbs, inner - 2)} ` + '─'.repeat(Math.max(0, inner - visibleWidth(crumbs) - 3)) + '╮'));
+    const truncatedTitle = truncateToWidth(title, Math.max(4, inner - 3));
+    lines.push(border(`╭─ ${truncatedTitle} ` + '─'.repeat(Math.max(0, inner - visibleWidth(truncatedTitle) - 3)) + '╮'));
     if (nodes.length === 0) {
-      lines.push(border('│') + pad(style.fg(C.dim, '  (empty)')) + border('│'));
+      lines.push(border('│') + pad(style.fg(C.dim, this.query ? '  No matching commands.' : '  (empty)')) + border('│'));
     }
     const end = Math.min(nodes.length, this.scroll + MAX_VISIBLE);
     for (let i = this.scroll; i < end; i++) {
-      const node = nodes[i];
+      const node = nodes[i]!;
       const isSel = i === this.selected;
+      const num = i < 9 ? `${i + 1}. ` : '   ';
       const marker = node.kind === 'submenu' ? '▸' : '·';
-      const label = `${marker} ${node.label}`;
+      const label = `${num}${marker} ${node.label}`;
       const detail = node.detail ? `  ${node.detail}` : '';
       let text = truncateToWidth(label + detail, inner - 2);
       if (isSel) text = style.bg(C.accent, style.fg(C.bg ?? '#000000', ` ${text} `));
       else text = ` ${text} `;
       lines.push(border('│') + pad(text) + border('│'));
     }
-    const hint = this.path.length > 0 ? '↑↓ move · Enter open · Esc back' : '↑↓ move · Enter open · Esc close';
+    const hint = this.searching
+      ? `Search: ${this.query} · ↑↓ move · Enter open · Esc clear`
+      : this.path.length > 0
+        ? '↑↓/jk/1-9 move · / search · Enter open · Esc back'
+        : '↑↓/jk/1-9 move · / search all · Enter open · Esc close';
     lines.push(border('├' + '─'.repeat(inner) + '┤'));
     lines.push(border('│') + pad(style.fg(C.dim, ` ${truncateToWidth(hint, inner - 2)}`)) + border('│'));
     lines.push(border('╰' + '─'.repeat(inner) + '╯'));

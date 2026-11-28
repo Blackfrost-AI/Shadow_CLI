@@ -71,7 +71,12 @@ function latestRun(g: OpsGraph): ReturnType<OpsGraph['activeRun']> {
  * Run one `/ops <args>` line. Synchronous by construction; never throws.
  */
 export function runOpsCommand(arg: string, io: OpsCommandIo): void {
-  const [sub = 'status', ...rest] = arg.trim().split(/\s+/).filter(Boolean);
+  const [rawSub = 'status', ...rest] = arg.trim().split(/\s+/).filter(Boolean);
+  const sub = rawSub.toLowerCase();
+  if (sub === 'help' || sub === '--help' || sub === '-h' || sub === '?') {
+    io.pushLine(USAGE, { system: true });
+    return;
+  }
   let opened: { g: OpsGraph; release: () => void } | undefined;
   try {
     opened = openExisting(io);

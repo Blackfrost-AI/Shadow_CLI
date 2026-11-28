@@ -208,6 +208,8 @@ class WorkspaceIndex {
 export interface SlashCommandSpec {
   name: string;
   desc: string;
+  /** True for pure aliases (folded out of bare `/` browse list; still matched when typed). */
+  isAlias?: boolean;
   /** Optional live argument completion. */
   args?: (prefix: string) => AutocompleteItem[] | Promise<AutocompleteItem[]>;
   /** Selecting an argument with Enter executes this command; Tab still just completes. */
@@ -232,6 +234,10 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
     additionalRoots: readonly string[] = [],
   ) {
     this.index = new WorkspaceIndex(workspaceRoot, additionalRoots);
+  }
+
+  setCommands(commands: SlashCommandSpec[]): void {
+    this.commands = commands;
   }
 
   setWorkspaceRoot(root: string): void {
@@ -286,8 +292,8 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
       const q = slashOnly[1] ?? '';
       const ranked = q
         ? fuzzyRank(this.commands, q, (c) => c.name.slice(1))
-        : this.commands.map((c) => ({ item: c, score: 0 }));
-      const items = ranked.slice(0, 12).map<AutocompleteItem>((s) => ({
+        : this.commands.filter((c) => !c.isAlias).map((c) => ({ item: c, score: 0 }));
+      const items = ranked.slice(0, 20).map<AutocompleteItem>((s) => ({
         value: s.item.name,
         label: s.item.name,
         description: s.item.desc,
@@ -301,7 +307,7 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
     if (withArg) {
       const name = `/${withArg[1]}`;
       const argPrefix = withArg[2] ?? '';
-      const cmd = this.commands.find((c) => c.name === name);
+      const cmd = this.commands.find((c) => c.name.toLowerCase() === name.toLowerCase());
       if (cmd?.args) {
         const items = await cmd.args(argPrefix);
         if (_options.signal.aborted) return null;

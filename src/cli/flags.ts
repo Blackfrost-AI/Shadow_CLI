@@ -1,5 +1,7 @@
+import { normalizeEffort } from '../agent/effort.js';
 import { type AutonomyLevel } from '../safety/permissions.js';
 import { type OutputStyle } from '../styles.js';
+import { normalizeThemeName, THEME_NAMES, type CanonicalThemeName } from '../tui/theme.js';
 
 /** Parsed CLI flags for an interactive / one-shot `shadow` run. */
 export interface Flags {
@@ -38,6 +40,10 @@ export interface Flags {
   noSandbox?: boolean;
   style?: OutputStyle;
   planMode?: boolean;
+  /** --theme <name>: override the UI color theme for this run. */
+  theme?: CanonicalThemeName;
+  /** --renderer <pi|ink>: select the terminal renderer (default pi / fullscreen Shadow). */
+  renderer?: 'pi' | 'ink';
   /** --web: also mirror this session to a loopback browser console (read-only). */
   web?: boolean;
   /** --web-port N: port for the mirror; 0/absent picks a free one. */
@@ -66,19 +72,41 @@ export const VALUE_TAKING_FLAGS: ReadonlySet<string> = new Set([
   '--add-dir',
   '--log-level',
   '--task',
+  '--prompt',
+  '-p',
   '--output-format',
   '--output-schema',
   '--style',
+  '--theme',
+  '--renderer',
 ]);
+
+const VALID_AUTONOMY: ReadonlySet<string> = new Set(['manual', 'auto-read', 'auto-edit', 'full']);
+const VALID_LOG_LEVELS: ReadonlySet<string> = new Set(['silent', 'error', 'info', 'debug']);
+
+function parseNonNegInt(flag: string, raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${flag} must be a non-negative integer`);
+  return n;
+}
+
+function parsePositiveInt(flag: string, raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`${flag} must be a positive integer`);
+  return n;
+}
 
 export function parseArgs(argv: string[]): Flags {
   const f: Flags = {};
+  const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i]!;
     if (raw === '--') {
       const rest = argv.slice(i + 1);
       if (!rest.length) break;
-      if (f.task !== undefined) throw new Error('arguments after -- conflict with --task');
+      if (f.task !== undefined || positional.length > 0) {
+        throw new Error('arguments after -- conflict with --task');
+      }
       f.task = rest.join(' ');
       break;
     }
@@ -101,16 +129,24 @@ export function parseArgs(argv: string[]): Flags {
         noInlineValue();
         f.web = true;
         break;
-      case '--web-port':
-        f.webPort = Number(next());
+      case '--web-port': {
+        const port = parseNonNegInt('--web-port', next());
+        if (port > 65535) throw new Error('--web-port must be between 0 and 65535');
+        f.webPort = port;
         f.web = true;
         break;
+      }
       case '--system':
         f.system = next();
         break;
-      case '--autonomy':
-        f.autonomy = next() as AutonomyLevel;
+      case '--autonomy': {
+        const level = next().toLowerCase();
+        if (!VALID_AUTONOMY.has(level)) {
+          throw new Error('--autonomy must be manual, auto-read, auto-edit, or full');
+        }
+        f.autonomy = level as AutonomyLevel;
         break;
+      }
       case '--provider':
         f.provider = next();
         break;
@@ -123,9 +159,13 @@ export function parseArgs(argv: string[]): Flags {
       case '--base-url':
         f.baseUrl = next();
         break;
-      case '--effort':
-        f.effort = next();
+      case '--effort': {
+        const rawEffort = next();
+        const normalized = normalizeEffort(rawEffort);
+        if (!normalized) throw new Error('--effort must be low, medium, high, xhigh, or max');
+        f.effort = normalized;
         break;
+      }
       case '--profile':
         f.profile = next();
         break;
@@ -136,16 +176,16 @@ export function parseArgs(argv: string[]): Flags {
         break;
       }
       case '--max-output-tokens':
-        f.maxOutputTokens = Number(next());
+        f.maxOutputTokens = parsePositiveInt('--max-output-tokens', next());
         break;
       case '--max-iterations':
-        f.maxIterations = Number(next());
+        f.maxIterations = parseNonNegInt('--max-iterations', next());
         break;
       case '--context-budget':
-        f.contextBudget = Number(next());
+        f.contextBudget = parsePositiveInt('--context-budget', next());
         break;
       case '--max-wall-sec':
-        f.maxWallSec = Number(next());
+        f.maxWallSec = parsePositiveInt('--max-wall-sec', next());
         break;
       case '--workspace':
         f.workspace = next();
@@ -159,14 +199,22 @@ export function parseArgs(argv: string[]): Flags {
         noInlineValue();
         f.fast = true;
         break;
-      case '--log-level':
-        f.logLevel = next();
+      case '--log-level': {
+        const level = next().toLowerCase();
+        if (!VALID_LOG_LEVELS.has(level)) {
+          throw new Error('--log-level must be silent, error, info, or debug');
+        }
+        f.logLevel = level;
         break;
+      }
       case '--dry-run':
         noInlineValue();
         f.dryRun = true;
         break;
+      case '-p':
+      case '--prompt':
       case '--task':
+        if (f.task !== undefined) throw new Error('specify only one --task / -p / --prompt');
         f.task = next();
         break;
       case '--output-format': {
@@ -209,6 +257,20 @@ export function parseArgs(argv: string[]): Flags {
       case '--style':
         f.style = next() as OutputStyle;
         break;
+      case '--theme': {
+        const rawTheme = next();
+        const theme = normalizeThemeName(rawTheme);
+        if (!theme) throw new Error(`--theme must be one of: ${THEME_NAMES.join(', ')}`);
+        f.theme = theme;
+        break;
+      }
+      case '--renderer': {
+        const rawRenderer = next().toLowerCase();
+        if (rawRenderer === 'pi' || rawRenderer === 'shadow' || rawRenderer === 'fullscreen') f.renderer = 'pi';
+        else if (rawRenderer === 'ink') f.renderer = 'ink';
+        else throw new Error('--renderer must be pi (default) or ink');
+        break;
+      }
       case '--plan-mode':
         noInlineValue();
         f.planMode = true;
@@ -230,8 +292,14 @@ export function parseArgs(argv: string[]): Flags {
         f.help = true;
         break;
       default:
-        throw new Error(`unknown option: ${raw}`);
+        if (raw.startsWith('-')) throw new Error(`unknown option: ${raw}`);
+        positional.push(raw);
+        break;
     }
+  }
+  if (positional.length > 0) {
+    if (f.task !== undefined) throw new Error('positional prompt conflicts with --task');
+    f.task = positional.join(' ');
   }
   if (f.outputSchema && !f.outputFormat) f.outputFormat = 'json';
   if (f.outputSchema && f.outputFormat === 'text') throw new Error('--output-schema requires json or jsonl output');

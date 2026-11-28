@@ -202,7 +202,12 @@ export interface KeyEnv {
   classifySlash: (
     task: string,
     extra?: SlashCommand[],
-  ) => { cmd?: SlashCommand; kind: 'command' | 'typo' | 'message'; suggestion?: string };
+  ) => {
+    cmd?: SlashCommand;
+    kind: 'command' | 'unavailable' | 'typo' | 'message';
+    suggestion?: string;
+    unavailableReason?: string;
+  };
   slashDispatchName: (cmd: SlashCommand) => string;
   modelRows: (cfg: ShadowConfig) => PickerRow[];
   sanitizeAssistantText: (t: string) => string;

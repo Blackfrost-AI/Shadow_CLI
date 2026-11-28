@@ -3160,8 +3160,13 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
           if (runningRef.current || compactingRef.current || modelSwitchingRef.current || asyncCommandRef.current) return;
           continue;
         }
+        if (s.kind === 'unavailable') {
+          pushLine({ text: `${s.cmd?.name ?? task.split(/\s+/)[0]} is unavailable in Ink: ${s.unavailableReason ?? 'Start SHADOW_TUI=pi shadow.'}`, color: C.yellow });
+          continue;
+        }
         if (s.kind === 'typo') {
-          pushLine({ text: `Unknown command: ${task.split(/\s+/)[0]} — type / for the list.`, color: C.red });
+          const hint = s.suggestion ? ` Did you mean ${s.suggestion}?` : '';
+          pushLine({ text: `Unknown command: ${task.split(/\s+/)[0]} —${hint} (type / for the list)`, color: C.red });
           continue;
         }
         // 'message' — a path — fall through to startTurn

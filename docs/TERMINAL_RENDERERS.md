@@ -1,22 +1,22 @@
-# Shadow v10 terminal contract
+# Shadow terminal contract
 
-Snowfall is the default interactive terminal in Shadow v10. It uses pi's
-full-screen engine: a full-width scrollable conversation, a pinned composer and a compact
-status bar. Session activity sits on the left of the footer; task, agent, context and cost
-totals sit on the right as space allows. There is no sidebar. Use `/tasks`, `/agents`,
-`/context` and `/cost` for details; the workspace path remains in the header.
-Normal exit restores the complete conversation to the main terminal buffer. A saved theme
-is respected; new installations start with the Snowfall palette. Use `/theme snowfall` to try it.
+Shadow's default interactive terminal uses pi's full-screen engine: a full-width scrollable
+conversation, a pinned composer and a compact status bar. Session activity sits on the left
+of the footer; task, agent, context and cost totals sit on the right as space allows. There
+is no sidebar. Use `/tasks`, `/agents`, `/context` and `/cost` for details; the workspace
+path remains in the header. Normal exit restores the complete conversation to the main
+terminal buffer. A saved theme is respected; new installations start with the ice palette
+(`/theme snowfall`).
 
 From a source checkout, run `npm run build`, then `npm start`. Installed builds use `shadow`.
 
 ```sh
-SHADOW_TUI=ink shadow   # compatibility renderer, retained through the v10 release cycle
-SHADOW_TUI=pi shadow    # explicit selection of the default Snowfall renderer
+SHADOW_TUI=ink shadow   # compatibility renderer
+SHADOW_TUI=pi shadow    # explicit selection of the default Shadow fullscreen renderer
 ```
 
 There is no third renderer or fullscreen development flag. Headless `--task`, `--repl`, piped
-input, `--screen-reader`, web and ACP keep their existing paths. The v9 Work Center and
+input, `--screen-reader`, web and ACP keep their existing paths. The Work Center and
 `/work` controls remain available. See [release verification](V10_VERIFICATION.md).
 
 <a id="gates-before-pi-can-become-the-default"></a>
@@ -31,15 +31,15 @@ The verification report records their results and the limits of automated termin
 
 Custom slash commands work in both renderers. Workspace, enabled plugin and global Markdown
 commands use the same loader and argument expansion; builtins always win. New commands are
-recognized when invoked; restart for a refreshed autocomplete inventory after adding files.
+recognized when invoked; `/clear` refreshes the autocomplete inventory after adding files.
 
 Vim composer mode, shell-driven `/statusline`, and
-`~/.shadow/keybindings.json` customization remain Ink-only for v10. They are deliberately
-excluded from the Snowfall surface. Start `SHADOW_TUI=ink shadow` (or
-`SHADOW_TUI=ink npm start` in this checkout) to use those features. Snowfall's fixed keys
+`~/.shadow/keybindings.json` customization remain Ink-only. They are deliberately
+excluded from the default Shadow fullscreen surface. Start `SHADOW_TUI=ink shadow` (or
+`SHADOW_TUI=ink npm start` in this checkout) to use those features. Shadow's fixed keys
 are listed below. `/editor` / Ctrl+G provides external-editor access while idle.
 
-In Snowfall, `/table` opens the shared `/team` preset picker. Use `/consult` for a
+In Shadow, `/table` opens the shared `/team` preset picker. Use `/consult` for a
 read-only second model and follow-ups. Ink retains its legacy roundtable; new collaboration
 tools are available to its agent through `tool_search`.
 
@@ -78,12 +78,13 @@ matches; /activity also retains tool output. Empty reasoning creates no block.
 
 While the agent works, Enter submits a follow-up at the next safe boundary. Model streaming
 stops immediately; already-running tools finish before the follow-up starts, and tool calls
-that have not started yield to the new message. Messages remain in submission order. Slash
-commands and scheduled wakeups stay deferred; Escape still interrupts active work explicitly.
+that have not started yield to the new message. Messages remain in submission order. Read-only
+inspection slash commands run live; state-changing commands and scheduled wakeups stay
+deferred; Escape still interrupts active work explicitly.
 
 ## Existing tmux agents
 
-In Snowfall, `/tmux` discovers every session on the current local tmux server. Type
+In Shadow, `/tmux` discovers every session on the current local tmux server. Type
 `/tmux ` to complete a session name with Up/Down and Enter, or submit the bare command
 for a numbered picker. Sessions with multiple panes get a second picker. No per-agent
 registration is needed. `/tmux <session-name>` or `/tmux %<pane-id>` connects directly.
@@ -119,12 +120,12 @@ Kitty, Ghostty and WezTerm can display PNG images using pi's managed graphics pl
 including cropping and cleanup while scrolling. Other formats, iTerm2, unknown terminals,
 tmux and oversized images retain a text description and source path. Use an OS viewer for
 those files. Ink retains its existing inline-image path. Pixel graphics are not promised in
-saved scrollback. No automatic remote image fetching is performed by Snowfall.
+saved scrollback. No automatic remote image fetching is performed by Shadow.
 
 Mouse wheel scrolls the pane under the pointer; dragging selects text and release copies it.
 Use the terminal's own mouse-bypass modifier for native selection if needed. Search belongs
 to Ctrl+Shift+F; a terminal must forward that modified chord. Page keys and End work without it.
-Snowfall preserves your draft while you navigate. Search/picker typing cannot answer a
+Shadow preserves your draft while you navigate. Search/picker typing cannot answer a
 waiting permission dialog. Long approvals preserve both ends and label omitted characters;
 terminal controls and bidi characters are escaped only in the display projection.
 
@@ -136,7 +137,7 @@ working and approval states use words and shapes as well as color.
 
 Generated by `npx tsx scripts/render-terminal-contract.ts` from the shared capability catalog.
 
-| Command | Purpose | Snowfall (default) | Ink fallback |
+| Command | Purpose | Shadow (default) | Ink fallback |
 | --- | --- | --- | --- |
 | `/help` | Show keybindings and commands | Available | Available |
 | `/keybindings` | Show renderer keybindings; Ink can also write a starter config | Available | Available |
@@ -144,9 +145,9 @@ Generated by `npx tsx scripts/render-terminal-contract.ts` from the shared capab
 | `/new` | Start a fresh conversation (alias for /clear) | Available | Available |
 | `/goal` | Start a mission: plan, tasks, then verify | Available | Available |
 | `/ops` | Security ops run: status, graph, pause/resume, stop, recover, prove, complete | Available | Available |
-| `/model` | Manage or test models; dated capability history in Snowfall | Available | Available |
-| `/role` | Switch to a named model role: /role smol|slow|plan (config.roles) | Available | Named model roles use Snowfall. Start SHADOW_TUI=pi shadow. |
-| `/table` | Open collaboration (Snowfall presets; legacy Ink roundtable) | Available | Available |
+| `/model` | Manage or test models; dated capability history in Shadow | Available | Available |
+| `/role` | Switch to a named model role: /role smol|slow|plan (config.roles) | Available | Named model roles use the default Shadow terminal. Start SHADOW_TUI=pi shadow. |
+| `/table` | Open collaboration (Shadow presets; legacy Ink roundtable) | Available | Available |
 | `/provider` | Show active provider, endpoint, auth status, and model presets | Available | Available |
 | `/local` | Add, test, switch, list, or remove a local model | Available | Available |
 | `/onboard` | Show provider setup guidance | Available | Available |
@@ -161,15 +162,15 @@ Generated by `npx tsx scripts/render-terminal-contract.ts` from the shared capab
 | `/cost` | Show session token usage and cost | Available | Available |
 | `/usage` | Show session usage (alias for /cost) | Available | Available |
 | `/stats` | Show session usage (alias for /cost) | Available | Available |
-| `/context` | Inspect context and managed file pins/exclusions (Snowfall) | Available | Available |
-| `/checks` | Select, inspect, and run reusable local project checks | Available | Use Snowfall for the check picker; project_checks is available through tools in every renderer. |
-| `/findings` | Import, track, retest, and export local security findings | Available | Use Snowfall for the evidence browser; security_findings is available through tool_search in every renderer. |
+| `/context` | Inspect context and managed file pins/exclusions | Available | Available |
+| `/checks` | Select, inspect, and run reusable local project checks | Available | Use the default Shadow terminal for the check picker; project_checks is available through tools in every renderer. |
+| `/findings` | Import, track, retest, and export local security findings | Available | Use the default Shadow terminal for the evidence browser; security_findings is available through tool_search in every renderer. |
 | `/connections` | Show the session egress receipt | Available | Available |
 | `/export` | Export the session to markdown or HTML | Available | Available |
 | `/copy` | Copy the last answer or code block | Available | Available |
 | `/session` | Show the current session name, id, log path, and message count | Available | Available |
-| `/sessions` | Search and organize selected project sessions (Snowfall); local list in Ink | Available | Available |
-| `/tmux` | Discover live tmux sessions and connect to their Codex terminal | Available | The tmux session viewer uses Snowfall. Start SHADOW_TUI=pi shadow. |
+| `/sessions` | Search and organize selected project sessions (Shadow); local list in Ink | Available | Available |
+| `/tmux` | Discover live tmux sessions and connect to their Codex terminal | Available | The tmux session viewer uses the default Shadow terminal. Start SHADOW_TUI=pi shadow. |
 | `/resume` | Find and resume a named session | Available | Available |
 | `/rename` | Set a name for the current session | Available | Available |
 | `/rewind` | Rewind to a turn and optionally restore files or chat | Available | Available |
@@ -177,18 +178,18 @@ Generated by `npx tsx scripts/render-terminal-contract.ts` from the shared capab
 | `/init` | Scaffold SHADOW.md in the workspace | Available | Available |
 | `/agents` | List or stop running background agents | Available | Available |
 | `/work` | List, inspect, and control agents, shells, and plan items | Available | Available |
-| `/jobs` | Inspect persistent jobs, blockers, evidence, and explicit retries | Available | Use Snowfall for the job browser; project_jobs is available through tool_search in every renderer. |
-| `/room` | Read and write local project messages, replies, and unread history | Available | Use Snowfall for the room browser; project_room is available through tool_search in every renderer. |
-| `/consult` | Consult a model profile and continue a read-only review | Available | Use Snowfall for interactive consultation; the native agent tool supports model profiles in every renderer. |
-| `/team` | Run a bounded collaboration preset with persistent jobs and evidence | Available | Use Snowfall for the preset picker; collaborate is available through tool_search in every renderer. |
+| `/jobs` | Inspect persistent jobs, blockers, evidence, and explicit retries | Available | Use the default Shadow terminal for the job browser; project_jobs is available through tool_search in every renderer. |
+| `/room` | Read and write local project messages, replies, and unread history | Available | Use the default Shadow terminal for the room browser; project_room is available through tool_search in every renderer. |
+| `/consult` | Consult a model profile and continue a read-only review | Available | Use the default Shadow terminal for interactive consultation; the native agent tool supports model profiles in every renderer. |
+| `/team` | Run a bounded collaboration preset with persistent jobs and evidence | Available | Use the default Shadow terminal for the preset picker; collaborate is available through tool_search in every renderer. |
 | `/skills` | List discovered repository skills | Available | Available |
 | `/learn` | Draft an evidence-backed reusable skill from this session | Available | Available |
-| `/workflows` | Preview and run local workflows (Snowfall); list files in Ink | Available | Available |
+| `/workflows` | Preview and run local workflows (Shadow); list files in Ink | Available | Available |
 | `/plugins` | List, enable, or disable installed plugins | Available | Available |
 | `/extensions` | Inspect harnesses, skills, plugins, MCP, hooks, and network receipts | Available | Use /harness, /skills, /plugins, /mcp, /hooks, and /connections in Ink. |
 | `/harness` | List or select trusted local harness add-ons for new sessions | Available | Available |
 | `/mcp` | List, inspect, enable, or disable MCP servers | Available | Available |
-| `/memory` | Show project memory facts | Available | Available |
+| `/memory` | Inspect or edit project memory facts | Available | Available |
 | `/tasks` | Show or clear the planning checklist (execution is under /work) | Available | Available |
 | `/permissions` | List or edit permission rules | Available | Available |
 | `/doctor` | Diagnose environment, credentials, and guardrails | Available | Available |
@@ -215,12 +216,12 @@ Generated by `npx tsx scripts/render-terminal-contract.ts` from the shared capab
 | `/add-dir` | Grant an extra directory to file tools for this session | Available | Available |
 | `/image` | Attach an image file to the next message | Available | Available |
 | `/review` | Review the current uncommitted changes | Available | Available |
-| `/menu` | Browse the grouped command menu with drill-in submenus | Available | The grouped menu overlay uses Snowfall. Start SHADOW_TUI=pi shadow; Ink uses the / autocomplete list. |
-| `/repo` | Browse repository files and open one in $EDITOR | Available | The repository file browser uses Snowfall. Start SHADOW_TUI=pi shadow. |
+| `/menu` | Browse the grouped command menu with drill-in submenus | Available | The grouped menu overlay uses the default Shadow terminal. Start SHADOW_TUI=pi shadow; Ink uses the / autocomplete list. |
+| `/repo` | Browse repository files and open one in $EDITOR | Available | The repository file browser uses the default Shadow terminal. Start SHADOW_TUI=pi shadow. |
 | `/quit` | Exit Shadow | Available | Available |
 | `/exit` | Exit Shadow (alias for /quit) | Available | Available |
 
-## Snowfall keys
+## Shadow keys
 
 Generated from the same inventory used by `/help` and `/keybindings`.
 
@@ -230,12 +231,15 @@ Generated from the same inventory used by `/help` and `/keybindings`.
 | Shift+Enter / Ctrl+J | insert a newline |
 | Tab | complete /commands, arguments and @files |
 | Shift+Tab | toggle plan mode |
-| Esc | close an overlay; otherwise interrupt a turn or compaction |
+| Esc | close an overlay; interrupt a turn or compaction; when idle, clear queued input or draft |
 | Ctrl+C | abort work or clear draft; twice on an empty draft exits |
+| Ctrl+P | cycle configured models (--models allowlist or all enabled) while idle |
+| Alt+M / F1 | open the grouped command menu (/menu) |
+| Ctrl+R | search prompt history and load an entry into the composer |
 | Ctrl+G | edit draft in $VISUAL/$EDITOR while idle; next match in search |
 | Ctrl+O | expand or collapse transcript details |
 | Ctrl+T | open the anchored task snapshot overlay |
-| Ctrl+N | open the work center: sub-agents, background shells, watchers (Snowfall overlay; Ink /work panel) |
+| Ctrl+N | open the work center: sub-agents, background shells, watchers (Shadow overlay; Ink /work panel) |
 | Up / Down | composer history at the draft boundary |
 | PgUp / PgDn | scroll transcript; wheel also scrolls the pane under the pointer |
 | Home / End | transcript start / latest output |
@@ -248,7 +252,5 @@ Permission decisions remain: `y` once, `n` deny, `s` session, `f` shell prefix, 
 `a` raise autonomy where offered. Questions use Up/Down, Space for multi-select, and Enter.
 
 Ink's key file and Vim mode retain their prior behavior. Its external editor uses Ctrl+X then
-Ctrl+E; model picker Ctrl+X then M; draft copy Ctrl+X then C; draft history search Ctrl+R
-(again walks older matches, Enter accepts, Esc cancels); last-answer copy Alt+C; clipboard
-paste Ctrl+V; activity inspector Ctrl+O; latest activity detail Alt+O; work center Ctrl+N.
-Consult `/keybindings` in Ink for its active customized mapping.
+Ctrl+E; model picker Ctrl+X then M; draft history search Ctrl+R; last-answer copy Alt+C;
+clipboard paste Ctrl+V. Consult `/keybindings` in Ink for its active customized mapping.

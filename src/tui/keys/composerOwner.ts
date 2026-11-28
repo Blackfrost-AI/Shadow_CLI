@@ -42,8 +42,10 @@ import { FORWARD_DELETE, HOME_KEYS, END_KEYS, SHIFT_ENTER, insertChunk } from '.
  */
 const SHIFT_TAB = /^\x1b(?:\[(?:9;(\d+)u|27;(\d+);9~)|\[Z)$/;
 
+import { liveSafeCommandNames } from '../commandCatalog.js';
+const LIVE_SAFE_INK = liveSafeCommandNames('ink');
 /** Slash commands safe to run LIVE while a turn is executing; everything else queues. */
-const SLASH_WHILE_RUNNING = new Set(['/help', '/cost', '/usage', '/context', '/connections', '/fast', '/effort', '/version', '/copy', '/plan', '/goal']);
+const SLASH_WHILE_RUNNING = new Set(['/help', '/cost', '/usage', '/context', '/connections', '/fast', '/effort', '/version', '/copy', '/plan', '/goal', ...LIVE_SAFE_INK]);
 import type { FocusOwnerHandler, InkKey, KeyEnv } from './types.js';
 
 function handleComposer(env: KeyEnv, ch: string, key: InkKey): boolean {
@@ -533,6 +535,14 @@ function handleComposer(env: KeyEnv, ch: string, key: InkKey): boolean {
       const s = env.classifySlash(task, env.customCommandsRef.current);
       if (s.kind === 'command') {
         env.runSlash(s.cmd!, task);
+        return true;
+      }
+      if (s.kind === 'unavailable') {
+        env.pushLine({
+          text: `${s.cmd?.name ?? task.split(/\s+/)[0]} is unavailable in Ink: ${s.unavailableReason ?? 'Start SHADOW_TUI=pi shadow.'}`,
+          color: C.yellow,
+        });
+        env.setLine('');
         return true;
       }
       if (s.kind === 'typo') {

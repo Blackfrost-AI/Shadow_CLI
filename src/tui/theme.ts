@@ -271,7 +271,7 @@ export const THEME_NAMES = ['snowfall', 'og', 'shadow', 'pipboy', 'cyberpunk', '
 export type CanonicalThemeName = (typeof THEME_NAMES)[number];
 
 export const THEME_DESCRIPTIONS: Record<CanonicalThemeName, string> = {
-  snowfall: 'Cold midnight, pale ice and crystal marks. The Shadow v10 default.',
+  snowfall: 'Cold midnight, pale ice and crystal marks. The default Shadow palette.',
   og: 'Original Shadow palette: calm dark terminal with cyan/violet accents.',
   shadow: 'True black. Sets the terminal background itself for a focused session; colorblind-safe accents.',
   pipboy: 'Soft green phosphor with amber warnings; retro but low-glare.',

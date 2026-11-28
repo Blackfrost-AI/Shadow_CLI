@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v12.0.0-7fb4d8?style=flat-square" alt="Release v12.0.0"></a>
+  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v12.1.0-7fb4d8?style=flat-square" alt="Release v12.1.0"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19.0-3c873a?style=flat-square" alt="Node ≥ 22.19.0">
   <img src="https://img.shields.io/badge/telemetry-zero-2ea043?style=flat-square" alt="Zero telemetry">
   <img src="https://img.shields.io/badge/providers-any-8b949e?style=flat-square" alt="Provider-neutral">
@@ -12,7 +12,7 @@
 
 # Shadow CLI
 
-Current build: **`v12.0.0`** — the security ops graph: a durable, per-engagement evidence graph (`ops_graph`), operator-gated evidence writeback (`ops_writeback`), background ops workers (`ops_dispatch`) behind a policy default-deny matrix, and chained enrichers (`ops_enrich`) with a brokered `osv-lookup` network enricher behind the literal `allow-network` engagement scope token. The toolbelt stays: `secrets_scan`, `osv_query`, `sast_scan`, and `bin_recon` across Mach-O, ELF, and PE. Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
+Current build: **`v12.1.0`** — uniform CLI & TUI slash commands, expanded `/menu` search and shortcuts (`Ctrl+R` history search, `Alt+M`/`F1` command menu, `Ctrl+P` model cycling), new `shadow model` and `shadow completion` CLI subcommands, and full terminal rebrand from Snowfall to Shadow. Built on the v12 security ops graph (`ops_graph`, `ops_writeback`, `ops_dispatch`, `ops_enrich`) and toolbelt (`secrets_scan`, `osv_query`, `sast_scan`, `bin_recon`). Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
 
 Shadow is a local-first, provider-neutral security engineering agent. Its built-in Security
 foundation covers investigation, hardening, incident response, defensive automation, secure coding,
@@ -52,7 +52,7 @@ output stays enveloped through summarization). See the [changelog](CHANGELOG.md)
 
 ## The terminal
 
-Snowfall is the default terminal: a full-screen conversation with search, prompt navigation, a
+Shadow's default terminal is a full-screen conversation with search, prompt navigation, a
 compact session footer, and a pinned composer. Start this checkout with `npm start` after building.
 Use `/theme snowfall` for the ice palette; saved themes remain active. `SHADOW_TUI=ink npm start`
 retains the compatibility renderer. The [terminal contract](docs/TERMINAL_RENDERERS.md) lists
@@ -82,8 +82,8 @@ The public installers download standalone binaries and verify their signed check
 pinned public key) before anything is placed on your PATH.
 
 Shadow's website and installers are at [blackfrostai.com/shadow](https://blackfrostai.com/shadow).
-The latest signed binary release is [v12.0.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v12.0.0).
-Existing standalone installations can upgrade with `shadow update`.
+The latest signed binary release is [v12.0.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v12.0.0);
+newer tags are source-only. Existing standalone installations can upgrade with `shadow update`.
 
 macOS / Linux:
 

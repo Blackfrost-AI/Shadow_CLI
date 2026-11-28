@@ -7,6 +7,41 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [12.1.0] — 2026-11-28
+
+### Added
+
+- **Unified slash-command catalog & completions (`src/tui/slashCatalog.ts`, `src/app/slashHelpers.ts`).**
+  Shared case-insensitive classification, filesystem path passthrough (`/Users/...`, `/etc/hosts`,
+  `/tmp`), renderer-unavailability reporting, fuzzy + transposition typo hints, `liveSafe` mid-turn
+  read-only execution metadata, alias completion inheritance (`/color` → `/theme`), and full
+  multi-word argument completion across both renderers.
+- **REPL & `--screen-reader` slash commands (`src/cli/replSlash.ts`).** Plain REPL and
+  screen-reader sessions now handle `/help`, `/status`, `/cost`, `/clear`, `/autonomy`, `/plan`,
+  `/effort`, `/session`, `/tasks`, `/diff`, `/files`, `/branch`, `/memory`, `/connections`, `/ops`,
+  `/version`, and `/quit`/`/exit` locally with path passthrough and typo hints.
+- **New CLI subcommands & options (`src/cli/cliCommands.ts`, `src/cli/flags.ts`).** Added
+  `shadow model <list|add|remove|enable|disable|default|test>`, `shadow completion <bash|zsh|fish>`,
+  `-p`/`--prompt` and positional one-shot prompt support, `--theme <name>`, `--renderer <pi|ink>`,
+  strict numeric/enum flag validation, and uniform `-h`/`--help` guards on every subcommand
+  (including `update`, `export`, `doctor`, `egress`, `resume`, `config`, `mcp`, `login`).
+- **TUI UX upgrades (`src/app/menuOverlay.ts`, `src/app/menuTree.ts`, `src/app/snowfall.ts`).**
+  Added `Ctrl+R` reverse prompt history search, `Alt+M`/`F1` command menu shortcut, idle `Esc`
+  to clear queued input or draft, documented `Ctrl+P` model cycling, added `/` live search and
+  `1-9` numeric selection to `/menu` with a new Security Ops category and argument prompts,
+  composer image-attachment badge (`· N img`), effort/fast footer indicator, and hid `$0.0000`
+  cost readouts for unpriced/local models.
+
+### Changed
+
+- **Renderer naming unified as Shadow.** Replaced user-facing `"Snowfall"` renderer labels across
+  status, version, banner, help, keybindings, unavailability messages, and terminal contract docs
+  with **Shadow** (preserving the `/theme snowfall` ice color palette).
+- **Command parity across Shadow fullscreen and Ink.** Unified progressive `/help [overview|keys|all]`,
+  `/theme list|preview`, `/model <label>` direct switching, `/memory show|set|delete`,
+  `/config list` + live effort sync, `/permissions list` read-only safety, `/ops help` before any
+  ops run exists, `/skills`/`/harness`/`/copy` argument validation, and bare `exit`/`quit`.
+
 ## [12.0.0] — 2026-11-19
 
 ### Added

@@ -132,6 +132,14 @@ import { readVersion } from './version.js';
 import { runAcp } from './acp/cli.js';
 import { runHookPhase } from './hooks/runner.js';
 import { parseArgs } from './cli/flags.js';
+import {
+  CLI_SUBCOMMANDS,
+  SUBCOMMAND_USAGE,
+  runCompletionCommand,
+  runModelCommand,
+  wantsHelp,
+} from './cli/cliCommands.js';
+import { runReplSlash } from './cli/replSlash.js';
 import { installAutomationOutput, loadOutputSchema, readTaskInput, schemaTask } from './cli/automation.js';
 import { attachScreenReader } from './tui/screenReader.js';
 import { shouldAutoOnboard, NO_PROVIDER_HINT } from './cli/autoOnboard.js';
@@ -189,19 +197,22 @@ function helpText(): string {
   return [
     'shadow — agentic CLI runtime',
     '',
-    'Usage: shadow [command] [options]',
+    'Usage: shadow [command] [options] [prompt]',
     '',
     'Commands:',
     '  onboard              browser setup — connect, discover models, verify + encrypt',
     '  onboard --terminal   terminal-only setup (headless / SSH; also --cli)',
     '  onboard --no-open    print the local setup URL without opening a browser',
+    '  web                  launch the local companion web console (loopback only)',
     '  update               self-update: git checkout → pull+rebuild; binary install → re-fetch from host',
     '  export [path]        export session log to markdown, or standalone HTML with --html (--session, --out)',
     '  corpus <on|off|status|export|stats>  capture YOUR OWN sessions as training data — local only,',
     '                       opt-in per workspace, redacted on write and on export, no network path',
     '  mcp <list|enable|disable|endpoint-discovery>  manage MCP servers or serve saved endpoint inventory',
     '  plugin <add|list|enable|disable|remove|search>  local-first plugin manager (data-only markdown bundles)',
+    '  skills <list|search|install>  discover and manage local/catalog skills',
     '  harness <list|show|validate|enable|disable|use>  manage trusted local harness add-ons',
+    '  model <list|add|remove|enable|disable|default|test>  manage and probe configured model presets',
     '  local <add|list|test|use|remove>  manage local models — .gguf or MLX (no Ollama/LM Studio needed)',
     '  config init          seed a documented config template + safe defaults (never overwrites existing config)',
     '  doctor               diagnose Node, ripgrep, credentials, provider, guardrails',
@@ -216,6 +227,7 @@ function helpText(): string {
     '  login chatgpt|claude subscription sign-in (or use onboard → Subscription account)',
     '  login status        list account connections; login logout <profile-id> signs ChatGPT out',
     '  acp                  ACP agent for editors (Zed et al.) — JSON-RPC 2.0 over stdio; --add-project',
+    '  completion <bash|zsh|fish>  print shell completion script',
     '',
     'Options:',
     '  --system <path>      external system prompt markdown',
@@ -229,6 +241,8 @@ function helpText(): string {
     '                       harness + autonomy + context + runtime limits (also SHADOW_PROFILE)',
     '  --harness <id>       use a local harness add-on for this new session (repeatable; also --addon)',
     '  --style <name>       proactive | explanatory | learning | procedural',
+    '  --theme <name>       override UI color theme for this run (snowfall, og, shadow, light, …)',
+    '  --renderer <pi|ink>  terminal renderer: pi (default fullscreen Shadow) or ink (compatibility)',
     '  --base-url <url>     override provider base URL (also ANTHROPIC_BASE_URL / OPENAI_BASE_URL)',
     '  --effort <level>     reasoning depth on Claude 4.6+: low | medium | high | xhigh | max  (default high)',
     '  --fast               Anthropic fast mode (premium low-latency; disables extended thinking)',
@@ -240,12 +254,14 @@ function helpText(): string {
     '  --add-dir <path>     grant read/write to a dir outside the workspace (repeatable; widens jail + sandbox)',
     '  --dry-run            write/exec tools become no-ops that report intent',
     '  --plan-mode          explore/read first, write a plan, then approve before implementing',
-    '  --task "<text>"      run a single task non-interactively and exit',
+    '  -p, --prompt, --task "<text>"  run a single task non-interactively and exit (or pass a positional prompt)',
     '  --output-format <text|json|jsonl>  text (default), one result, or versioned event stream',
     '  --json              shorthand for --output-format jsonl (one-shot/piped input)',
     '  --output-schema <path>  validate final JSON against a local JSON Schema; default format json',
     '  --ephemeral         omit session transcript/snapshots; tool artifacts and security receipts remain',
-    '  --repl               force the plain-text REPL (skip the Ink HUD)',
+    '  --web               also mirror this session to a loopback browser console (read-only)',
+    '  --web-port <n>      port for the --web mirror (0/absent picks a free port)',
+    '  --repl               force the plain-text REPL (skip the fullscreen terminal UI)',
     '  --screen-reader      stable text output, named speakers, and text approvals',
     '  --reduced-motion     disable the TUI spinner animation',
     '  --offline            hard no-cloud, no-web mode: requires a LOCAL model, drops web_fetch/',
@@ -261,7 +277,8 @@ function helpText(): string {
     '  -h, --help           show this help',
     '',
     'Examples:',
-    '  shadow                                  interactive HUD in the current directory',
+    '  shadow                                  interactive terminal UI in the current directory',
+    '  shadow "fix the failing tests"          one-shot task with positional prompt',
     '  shadow --task "fix the failing tests"   one-shot, scriptable',
     '  shadow --yolo --task "build the app"    fully autonomous, no prompts',
     '  shadow --provider mock --task hi        no API key needed',
@@ -1327,7 +1344,8 @@ function runFromClaudeImport(workspaceRoot: string): void {
 }
 
 async function main(): Promise<void> {
-  if (automation && process.argv[2] && !process.argv[2].startsWith('-') && process.argv[2] !== 'resume') {
+  const adminSubcommands = new Set<string>([...CLI_SUBCOMMANDS, 'plugins', 'harnesses'].filter((s) => s !== 'resume'));
+  if (automation && process.argv[2] && adminSubcommands.has(process.argv[2])) {
     throw new Error('machine output supports task/piped runs and resume, not administrative subcommands');
   }
   ensureShadowLayout();
@@ -1358,10 +1376,18 @@ async function main(): Promise<void> {
   let trustLegacyResume = false;
 
   if (argv[0] === 'login') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write('usage: shadow login [status|chatgpt [profile-id] [--no-open]|claude|logout <profile-id>|import [codex|grok|all]]\n');
+      return;
+    }
     await runLogin(argv.slice(1));
     return;
   }
   if (argv[0] === 'resume') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.resume + '\n');
+      return;
+    }
     const rest: string[] = [];
     let fromClaude = false;
     let resumeQuery: string | undefined;
@@ -1437,6 +1463,10 @@ async function main(): Promise<void> {
     return;
   }
   if (argv[0] === 'update') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.update + '\n');
+      return;
+    }
     if (argv.includes('--offline')) {
       process.stderr.write('offline mode: updates require network access; no update was attempted.\n');
       process.exitCode = 1;
@@ -1446,6 +1476,10 @@ async function main(): Promise<void> {
     return;
   }
   if (argv[0] === 'export') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.export + '\n');
+      return;
+    }
     await runExport(argv.slice(1), process.cwd());
     return;
   }
@@ -1455,6 +1489,10 @@ async function main(): Promise<void> {
     return;
   }
   if (argv[0] === 'mcp') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.mcp + '\n');
+      return;
+    }
     runMcp(argv.slice(1));
     return;
   }
@@ -1462,11 +1500,27 @@ async function main(): Promise<void> {
     await runLocal(argv.slice(1));
     return;
   }
+  if (argv[0] === 'model') {
+    process.exitCode = await runModelCommand(argv.slice(1), process.cwd(), runDoctorModel);
+    return;
+  }
+  if (argv[0] === 'completion') {
+    process.exitCode = runCompletionCommand(argv.slice(1));
+    return;
+  }
   if (argv[0] === 'config') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.config + '\n');
+      return;
+    }
     runConfigCommand(argv.slice(1));
     return;
   }
   if (argv[0] === 'doctor') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.doctor + '\n');
+      return;
+    }
     if (argv[1] === 'model') {
       await runDoctorModel(argv[2], process.cwd());
       return;
@@ -1516,6 +1570,10 @@ async function main(): Promise<void> {
     return;
   }
   if (argv[0] === 'egress') {
+    if (wantsHelp(argv.slice(1))) {
+      stdout.write(SUBCOMMAND_USAGE.egress + '\n');
+      return;
+    }
     // The runtime receipt: aggregate ~/.shadow/egress.log from DISK so this works in a fresh
     // process, independent of whatever session recorded it (P2-01 acceptance criterion).
     const { readEgressLogAggregate, formatEgressReport, egressLogPath } = await import('./safety/egress.js');
@@ -2444,6 +2502,28 @@ async function main(): Promise<void> {
                 return autonomy;
               }, { plain: !!flags.screenReader });
           const onClose = new Promise<typeof CLOSED>((res) => rl.once('close', () => res(CLOSED)));
+          const replSlashHost = {
+            workspaceRoot,
+            version: VERSION,
+            cfg,
+            provider,
+            context,
+            sessionLog,
+            planMode,
+            todoList,
+            getAutonomy: () => autonomy,
+            setAutonomy: (level: AutonomyLevel) => { autonomy = level; },
+            getEffort: () => cfg.effort,
+            setEffort: (effort: typeof cfg.effort) => { cfg.effort = effort; },
+            opsCommand: (arg: string, pushLine: (text: string, o?: { error?: boolean }) => void) =>
+              runOpsCommand(arg, {
+                workspace: workspaceRoot,
+                sessionId: SessionLog.sessionIdFromPath((sessionLogBox.current ?? sessionLog).path),
+                pushLine,
+                deps: session.opsDeps,
+              }),
+            write: (text: string) => { stdout.write(text); },
+          };
           for (;;) {
             const raw = await Promise.race([rl.question(flags.screenReader ? '\nYOU > ' : `\n\x1b[1;32m${GLYPHS.prompt}\x1b[0m `), onClose]);
             if (raw === CLOSED) break;
@@ -2451,6 +2531,9 @@ async function main(): Promise<void> {
             if (task === 'exit' || task === 'quit') break;
             if (!task) continue;
             if (reader?.command(task)) continue;
+            const slashOutcome = runReplSlash(task, replSlashHost);
+            if (slashOutcome === 'exit') break;
+            if (slashOutcome === 'handled') continue;
             try {
               await runHeadlessTask(task, gate);
             } catch (err) {
@@ -2526,6 +2609,8 @@ async function main(): Promise<void> {
   // Deliberately IN-MEMORY ONLY: never persisted, so detection re-runs every launch until the
   // user makes an explicit choice — a wrong guess is never sticky, and a moved laptop (docked
   // light monitor → undocked dark) corrects itself.
+  if (flags.theme) cfg.lastTheme = flags.theme;
+  if (flags.renderer) process.env.SHADOW_TUI = flags.renderer;
   if (!normalizeThemeName(cfg.lastTheme as string | undefined)) {
     const bg = await queryTerminalBackground();
     if (bg && themeForBackground(bg) !== 'og') cfg.lastTheme = themeForBackground(bg);

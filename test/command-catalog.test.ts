@@ -98,7 +98,7 @@ test('pi rejects Ink-only commands and documents the table collaboration migrati
   const table = findTerminalCommand('/table')!;
   assert.equal(table.renderers.pi.handler, 'table');
   assert.equal(table.renderers.ink.handler, 'table');
-  assert.match(table.desc, /Snowfall presets.*Ink roundtable/);
+  assert.match(table.desc, /Shadow presets.*Ink roundtable/);
   for (const name of ['/table', '/team', '/consult']) assert.ok(piNames.has(name), `${name} is offered in Snowfall`);
   assert.match(findTerminalCommand('/team')!.renderers.ink.unavailable ?? '', /native|collaborate/);
 });

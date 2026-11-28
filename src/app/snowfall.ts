@@ -39,6 +39,10 @@ export interface SnowfallState {
   mcpFailed: boolean;
   /** Null while idle; an em dash means a running stream has no reliable rate yet. */
   tokPerSec: string | null;
+  /** Optional live badges for the composer & status bar. */
+  attachCount?: number;
+  effort?: string;
+  fastMode?: boolean;
 }
 
 const safe = (text: string) => approvalText(text).replace(/\s+/g, ' ').trim();
@@ -101,11 +105,14 @@ export class SnowfallStatus implements Component {
     if (activeAgents) summaries.push(style.dim(`${activeAgents} agent${activeAgents === 1 ? '' : 's'}`));
     if (s.todos.length) summaries.push(style.dim(`${s.todos.filter((t) => t.status === 'completed').length}/${s.todos.length} tasks`));
     if (s.running && s.tokPerSec) summaries.push(style.dim(s.tokPerSec));
+    if (s.effort && width >= 105) {
+      summaries.push(style.dim(`${safe(s.effort)}${s.fastMode ? '·fast' : ''}`));
+    }
     if (width >= 70) {
       const pct = Math.max(0, Math.min(100, Math.round(s.contextPct * 100)));
       summaries.push(style.fg(pct > 85 ? C.red : pct > 70 ? C.yellow : C.dim, `ctx ${pct}%`));
     }
-    if (width >= 90) summaries.push(style.dim(`$${s.costUSD.toFixed(4)}`));
+    if (width >= 90 && s.costUSD > 0) summaries.push(style.dim(`$${s.costUSD.toFixed(4)}`));
     let right = '';
     for (const summary of summaries) {
       const next = right ? right + separator + summary : summary;
@@ -127,11 +134,12 @@ export class SnowfallStatus implements Component {
 export class SnowfallEditor extends Editor {
   private rowMap: number[] = [];
   constructor(tui: TUI, theme: EditorTheme, private getState: () => SnowfallState, private rows: () => number) {
-    super(tui, theme, { paddingX: SPACING.page, autocompleteMaxVisible: 5 });
+    super(tui, theme, { paddingX: SPACING.page, autocompleteMaxVisible: 8 });
   }
   protected override renderTopBorder(width: number, hidden: number): string {
     const s = this.getState();
-    return rule(`${s.planMode ? 'Plan' : s.running ? 'Queue a follow-up' : 'Message'}${hidden ? ` · ↑ ${hidden}` : ''}`, width);
+    const img = s.attachCount && s.attachCount > 0 ? ` · ${s.attachCount} img` : '';
+    return rule(`${s.planMode ? 'Plan' : s.running ? 'Queue a follow-up' : 'Message'}${img}${hidden ? ` · ↑ ${hidden}` : ''}`, width);
   }
   protected override renderBottomBorder(width: number, hidden: number): string {
     const hint = hidden ? `↓ ${hidden}` : width >= 65 ? 'Enter send · Shift+Enter newline · / commands · @ files' : 'Enter send · / commands';

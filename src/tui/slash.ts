@@ -103,7 +103,7 @@ export const SLASH_COMMANDS: SlashCommand[] = terminalCommandsFor('ink').map(({ 
   desc,
   ...(dispatch ? { dispatch } : {}),
 }));
-export const SLASH_NAME_WIDTH = Math.max(...SLASH_COMMANDS.map((c) => c.name.length)) + 1;
+export const SLASH_NAME_WIDTH = Math.max(...SLASH_COMMANDS.map((c) => c.name.length)) + 2;
 
 const AUTONOMY_LEVELS: AutonomyLevel[] = ['manual', 'auto-read', 'auto-edit', 'full'];
 
@@ -115,7 +115,11 @@ export function slashDispatchName(cmd: SlashCommand): string {
 }
 
 export function findSlashCommand(name: string, extra: SlashCommand[] = []): SlashCommand | undefined {
-  return SLASH_COMMANDS.find((c) => c.name === name) ?? extra.find((c) => c.name === name);
+  const lower = name.trim().toLowerCase();
+  return (
+    SLASH_COMMANDS.find((c) => c.name === lower) ??
+    extra.find((c) => c.name.toLowerCase() === lower)
+  );
 }
 
 function parseSubProvider(value: string | undefined): SubProvider | null {
@@ -741,8 +745,26 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
         break;
       }
       if (action) {
+        // Direct `/model <label>` switch (exact before unique prefix) — matches the default Shadow
+        // shell and the `/model ` autocomplete menu.
+        const requested = parts.join(' ');
+        const enabled = allEntries.filter((m) => !m.disabled);
+        const exact = enabled.find((m) => m.label.toLowerCase() === requested.toLowerCase());
+        const prefix = exact ? [] : enabled.filter((m) => m.label.toLowerCase().startsWith(requested.toLowerCase()));
+        const match = exact ?? (prefix.length === 1 ? prefix[0] : undefined);
+        if (match) {
+          void selectModelRef.current?.(match);
+          break;
+        }
+        if (prefix.length > 1) {
+          pushLine({
+            text: `Ambiguous model "${requested}" — ${prefix.map((m) => m.label).join(', ')}`,
+            color: C.red,
+          });
+          break;
+        }
         pushLine({
-          text: 'Usage: /model [list|add <label> <provider> <model> [baseUrl] [--self-hosted]|remove <label>|enable <label>|disable <label>|default <label>|use <label>|test [name]]',
+          text: 'Usage: /model [<label>|list|add <label> <provider> <model> [baseUrl] [--self-hosted]|remove <label>|enable <label>|disable <label>|default <label>|use <label>|test [name]]',
           dimColor: true,
         });
         break;
@@ -1604,6 +1626,9 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           else startTurnRef.current?.(prompt);
           break;
         }
+        if (sub && sub !== 'list') {
+          throw new Error('usage: /skills [list|run <name>|enable <name>|disable <name>|pending|show <name>|validate <name>|activate <name>|reject <name> <reason>|rollback <name> <generation>]');
+        }
       } catch (error) {
         pushLine({ text: (error as Error).message, color: C.red });
         break;
@@ -1719,6 +1744,9 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           });
           break;
         }
+        if (sub !== 'list' && sub !== 'show') {
+          throw new Error('usage: /harness [list|show <id>|enable <id>|disable <id>|use <id|security>]');
+        }
         const rows = sub === 'show'
           ? harnessDetailLines(id)
           : harnessInventoryLines(opts.harness?.addons.map((addon) => addon.id) ?? []);
@@ -1734,16 +1762,35 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
     }
     case '/memory': {
       const mem = ProjectMemory.load(opts.workspaceRoot);
-      const facts = mem.all();
-      const keys = Object.keys(facts);
-      if (!keys.length) {
+      const [action = '', key = '', ...value] = arg.trim().split(/\s+/).filter(Boolean);
+      try {
+        if (action === 'set' && key && value.length) {
+          mem.set(key, value.join(' '), { author: 'user', source: 'terminal /memory' });
+        } else if (action === 'delete' && key) {
+          mem.delete(key);
+        } else if (action && !['list', 'show'].includes(action)) {
+          pushLine({ text: 'Usage: /memory [list|show <key>|set <key> <value>|delete <key>]', dimColor: true });
+          break;
+        }
+      } catch (error) {
+        pushLine({ text: (error as Error).message, color: C.red });
+        break;
+      }
+      const entries = mem.entries().filter((entry) => action !== 'show' || !key || entry.key === key);
+      if (!entries.length) {
         pushLine({ text: 'No memory facts stored yet.', dimColor: true });
         break;
       }
       pushLine({
         kind: 'system',
         text: 'memory',
-        lines: keys.map((k) => ({ text: `  ${k}: ${facts[k]}`, dimColor: true })),
+        lines: entries.flatMap((entry) => [
+          { text: `  ${entry.key}: ${entry.value}`, dimColor: true },
+          {
+            text: `    ${entry.author} · ${entry.source ?? 'source unspecified'} · ${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : 'date unknown'}`,
+            dimColor: true,
+          },
+        ]),
       });
       break;
     }
@@ -1778,10 +1825,15 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
         pushLine({ text: result.message, color: C.red });
         break;
       }
-      if (argLine.trim()) {
-        opts.cfg.permissionRules = result.rules;
-        persistPermissionRules(opts.workspaceRoot, result.rules);
-        loopRef.current?.setPermissionRules(result.rules);
+      if (result.rules !== opts.cfg.permissionRules && argLine.trim() && argLine.trim().toLowerCase() !== 'list') {
+        try {
+          persistPermissionRules(opts.workspaceRoot, result.rules);
+          opts.cfg.permissionRules = result.rules;
+          loopRef.current?.setPermissionRules(result.rules);
+        } catch (error) {
+          pushLine({ text: `Could not save permissions: ${(error as Error).message}`, color: C.red });
+          break;
+        }
       }
       pushLine({
         kind: 'system',
@@ -1851,11 +1903,15 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
       break;
     }
     case '/copy': {
+      const req = arg.trim().toLowerCase();
+      if (req && req !== 'code') {
+        pushLine({ text: 'Usage: /copy [code]', dimColor: true });
+        break;
+      }
       // Copy the last assistant answer (or `/copy code` → its last fenced code
       // block) to the system clipboard. Read-only and safe mid-turn. Also on
-      // Alt+C. (Per-message keyboard nav + selection needs the owned viewport —
-      // see reports; this delivers the 80% copy value without it.)
-      copyLast(arg.toLowerCase() === 'code' ? 'code' : 'answer');
+      // Alt+C.
+      copyLast(req === 'code' ? 'code' : 'answer');
       break;
     }
     case '/sessions': {
@@ -2038,12 +2094,20 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           pushLine({ text: parsed.message, color: C.red });
           break;
         }
-        (opts.cfg as unknown as Record<string, unknown>)[parsed.key] = parsed.value;
-        saveGlobalConfig({ [parsed.key]: parsed.value });
-        pushLine({
-          text: `Config saved: ${parsed.key} = ${parsed.key === 'temperature' ? formatTemperature(parsed.value as number) : String(parsed.value)}${parsed.key === 'temperature' ? ' (self-hosted models only)' : ''}`,
-          color: C.cyan,
-        });
+        try {
+          saveGlobalConfig({ [parsed.key]: parsed.value });
+          (opts.cfg as unknown as Record<string, unknown>)[parsed.key] = parsed.value;
+          if (parsed.key === 'effort') {
+            setEffort(parsed.value as Effort);
+            loopRef.current?.setEffort(parsed.value as Effort);
+          }
+          pushLine({
+            text: `Config saved: ${parsed.key} = ${parsed.key === 'temperature' ? formatTemperature(parsed.value as number) : String(parsed.value)}${parsed.key === 'temperature' ? ' (self-hosted models only)' : ''}`,
+            color: C.cyan,
+          });
+        } catch (error) {
+          pushLine({ text: `Config save failed: ${(error as Error).message}`, color: C.red });
+        }
         break;
       }
       if (parts[0] === 'get') {
@@ -2064,8 +2128,8 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
         pushLine({ text: `${key}: ${value === undefined ? '(unset)' : shown}`, dimColor: true });
         break;
       }
-      if (parts.length && parts[0] !== 'show') {
-        pushLine({ text: 'Usage: /config [show|get <key>|set <key> <value>]', dimColor: true });
+      if (parts.length && parts[0] !== 'show' && parts[0] !== 'list') {
+        pushLine({ text: 'Usage: /config [show|list|get <key>|set <key> <value>]', dimColor: true });
         break;
       }
       pushLine({
@@ -2146,9 +2210,9 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
             dimColor: !t.trimStart().startsWith('⚠'),
             color: t.trimStart().startsWith('⚠') ? C.yellow : undefined,
           })),
-          { text: 'Import official CLI credentials with: /login import codex|grok|all', dimColor: true },
+          { text: 'Subscriptions: `shadow login chatgpt|claude|status|logout <profile-id>` (or `shadow onboard`)', dimColor: true },
+          { text: 'Legacy CLI import: /login import codex|grok|all', dimColor: true },
           { text: 'Grok: use an xAI API key through `shadow onboard`; consumer OAuth is not supported.', dimColor: true },
-          { text: 'Anthropic: API-key only in Shadow.', dimColor: true },
         ],
       });
       break;

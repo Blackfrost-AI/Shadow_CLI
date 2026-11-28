@@ -4,25 +4,25 @@ import { PI_KEYS } from '../src/app/keymap.js';
 
 const commands = TERMINAL_COMMANDS.map((command) => `| \`${command.name}\` | ${command.desc} | ${command.renderers.pi.handler ? 'Available' : command.renderers.pi.unavailable} | ${command.renderers.ink.handler ? 'Available' : command.renderers.ink.unavailable} |`).join('\n');
 const keys = PI_KEYS.map(({ key, action }) => `| ${key} | ${action} |`).join('\n');
-writeFileSync('docs/TERMINAL_RENDERERS.md', `# Shadow v10 terminal contract
+writeFileSync('docs/TERMINAL_RENDERERS.md', `# Shadow terminal contract
 
-Snowfall is the default interactive terminal in Shadow v10. It uses pi's
-full-screen engine: a full-width scrollable conversation, a pinned composer and a compact
-status bar. Session activity sits on the left of the footer; task, agent, context and cost
-totals sit on the right as space allows. There is no sidebar. Use \`/tasks\`, \`/agents\`,
-\`/context\` and \`/cost\` for details; the workspace path remains in the header.
-Normal exit restores the complete conversation to the main terminal buffer. A saved theme
-is respected; new installations start with the Snowfall palette. Use \`/theme snowfall\` to try it.
+Shadow's default interactive terminal uses pi's full-screen engine: a full-width scrollable
+conversation, a pinned composer and a compact status bar. Session activity sits on the left
+of the footer; task, agent, context and cost totals sit on the right as space allows. There
+is no sidebar. Use \`/tasks\`, \`/agents\`, \`/context\` and \`/cost\` for details; the workspace
+path remains in the header. Normal exit restores the complete conversation to the main
+terminal buffer. A saved theme is respected; new installations start with the ice palette
+(\`/theme snowfall\`).
 
 From a source checkout, run \`npm run build\`, then \`npm start\`. Installed builds use \`shadow\`.
 
 \`\`\`sh
-SHADOW_TUI=ink shadow   # compatibility renderer, retained through the v10 release cycle
-SHADOW_TUI=pi shadow    # explicit selection of the default Snowfall renderer
+SHADOW_TUI=ink shadow   # compatibility renderer
+SHADOW_TUI=pi shadow    # explicit selection of the default Shadow fullscreen renderer
 \`\`\`
 
 There is no third renderer or fullscreen development flag. Headless \`--task\`, \`--repl\`, piped
-input, \`--screen-reader\`, web and ACP keep their existing paths. The v9 Work Center and
+input, \`--screen-reader\`, web and ACP keep their existing paths. The Work Center and
 \`/work\` controls remain available. See [release verification](V10_VERIFICATION.md).
 
 <a id="gates-before-pi-can-become-the-default"></a>
@@ -37,15 +37,15 @@ The verification report records their results and the limits of automated termin
 
 Custom slash commands work in both renderers. Workspace, enabled plugin and global Markdown
 commands use the same loader and argument expansion; builtins always win. New commands are
-recognized when invoked; restart for a refreshed autocomplete inventory after adding files.
+recognized when invoked; \`/clear\` refreshes the autocomplete inventory after adding files.
 
 Vim composer mode, shell-driven \`/statusline\`, and
-\`~/.shadow/keybindings.json\` customization remain Ink-only for v10. They are deliberately
-excluded from the Snowfall surface. Start \`SHADOW_TUI=ink shadow\` (or
-\`SHADOW_TUI=ink npm start\` in this checkout) to use those features. Snowfall's fixed keys
+\`~/.shadow/keybindings.json\` customization remain Ink-only. They are deliberately
+excluded from the default Shadow fullscreen surface. Start \`SHADOW_TUI=ink shadow\` (or
+\`SHADOW_TUI=ink npm start\` in this checkout) to use those features. Shadow's fixed keys
 are listed below. \`/editor\` / Ctrl+G provides external-editor access while idle.
 
-In Snowfall, \`/table\` opens the shared \`/team\` preset picker. Use \`/consult\` for a
+In Shadow, \`/table\` opens the shared \`/team\` preset picker. Use \`/consult\` for a
 read-only second model and follow-ups. Ink retains its legacy roundtable; new collaboration
 tools are available to its agent through \`tool_search\`.
 
@@ -84,12 +84,13 @@ matches; /activity also retains tool output. Empty reasoning creates no block.
 
 While the agent works, Enter submits a follow-up at the next safe boundary. Model streaming
 stops immediately; already-running tools finish before the follow-up starts, and tool calls
-that have not started yield to the new message. Messages remain in submission order. Slash
-commands and scheduled wakeups stay deferred; Escape still interrupts active work explicitly.
+that have not started yield to the new message. Messages remain in submission order. Read-only
+inspection slash commands run live; state-changing commands and scheduled wakeups stay
+deferred; Escape still interrupts active work explicitly.
 
 ## Existing tmux agents
 
-In Snowfall, \`/tmux\` discovers every session on the current local tmux server. Type
+In Shadow, \`/tmux\` discovers every session on the current local tmux server. Type
 \`/tmux \` to complete a session name with Up/Down and Enter, or submit the bare command
 for a numbered picker. Sessions with multiple panes get a second picker. No per-agent
 registration is needed. \`/tmux <session-name>\` or \`/tmux %<pane-id>\` connects directly.
@@ -125,12 +126,12 @@ Kitty, Ghostty and WezTerm can display PNG images using pi's managed graphics pl
 including cropping and cleanup while scrolling. Other formats, iTerm2, unknown terminals,
 tmux and oversized images retain a text description and source path. Use an OS viewer for
 those files. Ink retains its existing inline-image path. Pixel graphics are not promised in
-saved scrollback. No automatic remote image fetching is performed by Snowfall.
+saved scrollback. No automatic remote image fetching is performed by Shadow.
 
 Mouse wheel scrolls the pane under the pointer; dragging selects text and release copies it.
 Use the terminal's own mouse-bypass modifier for native selection if needed. Search belongs
 to Ctrl+Shift+F; a terminal must forward that modified chord. Page keys and End work without it.
-Snowfall preserves your draft while you navigate. Search/picker typing cannot answer a
+Shadow preserves your draft while you navigate. Search/picker typing cannot answer a
 waiting permission dialog. Long approvals preserve both ends and label omitted characters;
 terminal controls and bidi characters are escaped only in the display projection.
 
@@ -142,11 +143,11 @@ working and approval states use words and shapes as well as color.
 
 Generated by \`npx tsx scripts/render-terminal-contract.ts\` from the shared capability catalog.
 
-| Command | Purpose | Snowfall (default) | Ink fallback |
+| Command | Purpose | Shadow (default) | Ink fallback |
 | --- | --- | --- | --- |
 ${commands}
 
-## Snowfall keys
+## Shadow keys
 
 Generated from the same inventory used by \`/help\` and \`/keybindings\`.
 
