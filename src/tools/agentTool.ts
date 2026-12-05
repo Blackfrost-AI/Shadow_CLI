@@ -938,7 +938,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
             releaseWorkspace();
           }
         })();
-        return ok('agent', 'read', Date.now() - start, `Background agent started as ${taskId}. Results will arrive as task-notification.${launchNotes ? ` ${launchNotes}` : ''}`, {
+        return ok('agent', 'read', Date.now() - start, `Background agent started as ${taskId}. Results will arrive automatically as a task-notification — do not busy-poll worktrees or processes waiting for it; either work on something independent or end your turn to wait.${launchNotes ? ` ${launchNotes}` : ''}`, {
           taskId: taskId!,
           jobId,
           status: 'started',

@@ -14,6 +14,7 @@ import type { EditorTheme, OverlayHandle, SelectListTheme, Terminal } from '@ear
 import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 
 import { AgentLoop } from '../agent/loop.js';
+import { BG_TASK_WAKE_LINE } from '../agent/busListeners.js';
 import { dropOneQueuedByText, queuedAhead } from '../agent/steerQueue.js';
 import { buildLoopDeps } from '../agent/loopDeps.js';
 import { Budget } from '../agent/budget.js';
@@ -1621,6 +1622,9 @@ export class ShadowApp {
     while (this.queued.length) {
       const next = this.queued.shift()!.trim();
       if (!next) continue;
+      // Background task notifications may have already been drained mid-turn inside AgentLoop;
+      // skip a stale empty synthetic wake so we do not run a pointless extra turn.
+      if (next === BG_TASK_WAKE_LINE && (this.opts.pendingNotifications?.size() ?? 0) === 0) continue;
       if (next.startsWith('/')) {
         const cls = classifySlashCommand(next, 'pi', this.discoverCommands());
         if (cls.kind !== 'message') {
@@ -1740,6 +1744,7 @@ export class ShadowApp {
         // Live facts index (11.6.0 B4) — the loop renders it per request (system on non-caching
         // providers, uncached message tail on caching ones). Bootstrap no longer bakes facts.
         factsProvider: this.opts.factsProvider,
+        pendingNotifications: this.opts.pendingNotifications,
         workspaceRoot: this.opts.workspaceRoot,
         additionalRoots: this.additionalRoots,
         forceConfirm: this.opts.forceConfirm,

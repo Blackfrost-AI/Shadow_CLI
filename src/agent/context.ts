@@ -726,7 +726,11 @@ export class Context {
           },
         ],
         tools: [],
-        maxOutputTokens: 2048,
+        // Reasoning-ON models spend hidden thinking tokens out of maxOutputTokens before emitting
+        // visible summary text; 2048 starved models like PermaFrost/Ergo into empty summaries.
+        // 8192 + effort:'low' gives enough headroom for brief reasoning + a full structured digest.
+        maxOutputTokens: 8192,
+        effort: 'low',
         temperature: countCtx?.temperature,
       })) {
         if (ev.type === 'text') summary += ev.delta;

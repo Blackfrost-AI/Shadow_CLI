@@ -43,6 +43,7 @@ import type { PlanModeState, PlanSnapshot } from './agent/planMode.js';
 import type { MissionSnapshot, MissionState } from './agent/mission.js';
 import { missionHudLine, missionPinnedRow } from './tui/missionHud.js';
 import { drainTurnInput } from './tui/turnInput.js';
+import { BG_TASK_WAKE_LINE } from './agent/busListeners.js';
 import { AgentLoop } from './agent/loop.js';
 import { buildLoopDeps } from './agent/loopDeps.js';
 import { createReadTracker } from './tools/readTracker.js';
@@ -2841,6 +2842,7 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
         // Live facts index (11.6.0 B4) — the loop renders it per request (system on non-caching
         // providers, uncached message tail on caching ones). Bootstrap no longer bakes facts.
         factsProvider: opts.factsProvider,
+        pendingNotifications: opts.pendingNotifications,
         workspaceRoot: opts.workspaceRoot,
         additionalRoots: additionalRootsRef.current,
         forceConfirm: opts.forceConfirm,
@@ -3148,6 +3150,7 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
       setQueued(rest);
       const task = (next?.text ?? '').trim();
       if (!task) continue;
+      if (task === BG_TASK_WAKE_LINE && (opts.pendingNotifications?.size() ?? 0) === 0) continue;
       if (tableRef.current) {
         handleTableInputRef.current?.(task);
         if (routeInFlightRef.current || runningRef.current) return;

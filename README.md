@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v12.1.0-7fb4d8?style=flat-square" alt="Release v12.1.0"></a>
+  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v12.1.1-7fb4d8?style=flat-square" alt="Release v12.1.1"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19.0-3c873a?style=flat-square" alt="Node ≥ 22.19.0">
   <img src="https://img.shields.io/badge/telemetry-zero-2ea043?style=flat-square" alt="Zero telemetry">
   <img src="https://img.shields.io/badge/providers-any-8b949e?style=flat-square" alt="Provider-neutral">
@@ -12,7 +12,7 @@
 
 # Shadow CLI
 
-Current build: **`v12.1.0`** — uniform CLI & TUI slash commands, expanded `/menu` search and shortcuts (`Ctrl+R` history search, `Alt+M`/`F1` command menu, `Ctrl+P` model cycling), new `shadow model` and `shadow completion` CLI subcommands, and full terminal rebrand from Snowfall to Shadow. Built on the v12 security ops graph (`ops_graph`, `ops_writeback`, `ops_dispatch`, `ops_enrich`) and toolbelt (`secrets_scan`, `osv_query`, `sast_scan`, `bin_recon`). Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
+Current build: **`v12.1.1`** — mid-turn background sub-agent `<task-notification>` delivery, Loop Guard v3 for repeated parallel polling batches and identical-output read cycles, boundary-safe `sk-` redaction (no more `ta[REDACTED]` mangling), and `8192`-token low-effort compaction headroom for always-thinking models. Built on v12.1.0's uniform CLI & TUI slash commands (`shadow model`, `shadow completion`, `/menu` search, `Ctrl+R`, `Alt+M`/`F1`, `Ctrl+P`) and the v12 security ops graph (`ops_graph`, `ops_writeback`, `ops_dispatch`, `ops_enrich`) + toolbelt (`secrets_scan`, `osv_query`, `sast_scan`, `bin_recon`). Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
 
 Shadow is a local-first, provider-neutral security engineering agent. Its built-in Security
 foundation covers investigation, hardening, incident response, defensive automation, secure coding,
@@ -24,27 +24,25 @@ receipts stay under your control. Shadow requires no Shadow account and includes
 to the endpoint *you* configure; every network request is brokered, receipted, and can be switched
 off entirely with `--offline`. Nothing phones home.
 
-## What's new in v11.8.0
+## What's new in v12.1.1
 
-- **`secrets_scan` — masked credential sweep.** Finds hardcoded API keys, tokens, private keys,
-  and passwords across the workspace. Output is masked only (`file:line` + rule id + masked
-  preview); raw secret material never enters context. `.gitignore`-aware, no writes, no network.
-- **`osv_query` — known-vulnerability lookup.** Checks a package version against published
-  CVE/GHSA advisories via the fixed OSV.dev endpoint. Sends **package identity only** (never
-  workspace contents), brokered with the offline wall + receipts. User-initiated, never automatic.
-- **`sast_scan` — privacy-first static analysis.** A semgrep bridge with telemetry forced off,
-  local rules by default (registry rules need explicit `allowRegistry`), SARIF output under
-  `.shadow/sast/`, and optional import into the `security_findings` evidence store.
-- **`bin_recon` reads ELF and PE.** Magic-byte dispatch adds ELF (32/64, both endians) and PE
-  (PE32/PE32+) pure parsers with the same read-only action set; Mach-O behavior is unchanged.
-- **Three bundled security skills** — `security-review`, `security-bounty-hunter`, and
-  `agent-security-hardening` — ship in the prompt bundle, no plugin install or network fetch.
+- **Mid-turn `<task-notification>` delivery.** Background sub-agent completions (including
+  `max_iterations` stops) now land in the active parent loop at the next paired tool-result
+  boundary instead of waiting for the parent to end its turn, eliminating sub-agent polling
+  starvation while preserving strict Anthropic/OpenAI tool-result ordering.
+- **Loop Guard v3 for parallel and read-only polling cycles.** Detects and breaks repeated
+  succeeding multi-tool batches (`[A, B, C]`) and interleaved identical-output read/status loops
+  with zero mutating actions in between (nudge at 4, fatal stop at 8; resets cleanly on any write,
+  user steer, or incoming `<task-notification>`).
+- **Boundary-safe secret redaction.** Tightened the `sk-` provider-key pattern with a non-word
+  prefix boundary so `task-notification` tags and prose are never rewritten to `ta[REDACTED]`.
+- **Thinking-model compaction headroom.** Raised compaction summarizer `maxOutputTokens` to `8192`
+  with `effort: 'low'` so reasoning-ON models complete compaction reliably without empty summaries.
+- **Security toolbelt & v12 ops graph.** Includes `ops_graph`, `ops_writeback`, `ops_dispatch`,
+  `ops_enrich`, `secrets_scan`, `osv_query`, `sast_scan`, `bin_recon` (Mach-O, ELF, PE), and three
+  bundled security skills (`security-review`, `security-bounty-hunter`, `agent-security-hardening`).
 
-All four tools are deferred and discoverable by intent (`tool_search`: `secrets`, `cve`,
-`semgrep`, `elf`, `pe`). The new `api.osv.dev` destination was reviewed against the zero-telemetry
-host guard and documented in `docs/security/THREAT_MODEL.md` Appendix A and `doctor --privacy`.
-
-Recent releases also landed **TUI immersion** (clickable OSC 8 links, `proseMaxCols`, the `/menu`
+Recent releases also landed **uniform CLI/TUI slash commands** (`v12.1.0`), **TUI immersion** (clickable OSC 8 links, `proseMaxCols`, the `/menu`
 command browser, `/repo`, model roles + Ctrl+P cycling), **information survival** (completed background tasks wake idle sessions;
 compaction spills cleared tool output to recoverable locators), **live memory** (facts refresh
 mid-session without busting the prompt cache), and **injection-safe compaction** (untrusted tool
@@ -82,8 +80,8 @@ The public installers download standalone binaries and verify their signed check
 pinned public key) before anything is placed on your PATH.
 
 Shadow's website and installers are at [blackfrostai.com/shadow](https://blackfrostai.com/shadow).
-The latest signed binary release is [v12.0.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v12.0.0);
-newer tags are source-only. Existing standalone installations can upgrade with `shadow update`.
+The latest signed binary release is [v12.1.1](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v12.1.1).
+Existing standalone installations can upgrade with `shadow update`.
 
 macOS / Linux:
 

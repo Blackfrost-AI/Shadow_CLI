@@ -37,6 +37,9 @@ export interface PendingNotifications {
   size(): number;
 }
 
+/** Exact synthetic wakeup line queued by index.ts when a background sub-agent finishes. */
+export const BG_TASK_WAKE_LINE = '[wakeup: background task] pick up the task notification(s) and continue';
+
 /**
  * @param onTerminal Optional wake seam (11.6.0). Called once per coalesced batch of terminal
  * notifications so an IDLE session actually picks the results up — buffering alone left them

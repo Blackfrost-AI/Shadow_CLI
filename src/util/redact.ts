@@ -24,7 +24,8 @@ export function registerSecret(value: string | undefined | null): void {
 /** Ordered [pattern, replacement] passes applied to every string. */
 const PATTERNS: Array<[RegExp, string]> = [
   // Provider API keys: sk-…, sk-ant-… (Anthropic / OpenAI), sk-or-… (OpenRouter), sk_live_… (Stripe).
-  [/sk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]'],
+  // Require a non-word boundary before `sk-` so prose/tags like `task-notification` are not mangled into `ta[REDACTED]`.
+  [/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}/g, '[REDACTED]'],
   [/[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/g, '[REDACTED]'],
   // Bearer tokens in Authorization headers — keep the scheme, drop the token.
   [/Bearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer [REDACTED]'],
@@ -83,7 +84,7 @@ export interface SecretScanRule {
 
 export function getSecretScanRules(): SecretScanRule[] {
   return [
-    { id: 'provider-api-key', pattern: /sk-[A-Za-z0-9_-]{12,}/g, secretGroup: 0 },
+    { id: 'provider-api-key', pattern: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}/g, secretGroup: 0 },
     { id: 'stripe-key', pattern: /[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/g, secretGroup: 0 },
     { id: 'bearer-token', pattern: /Bearer\s+[A-Za-z0-9._-]{8,}/gi, secretGroup: 0 },
     { id: 'github-token', pattern: /gh[posur]_[A-Za-z0-9]{20,}/g, secretGroup: 0 },

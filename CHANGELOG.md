@@ -7,6 +7,33 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [12.1.1] — 2026-12-04
+
+### Fixed
+
+- **Mid-turn background `<task-notification>` delivery (`src/agent/loop.ts`, `src/agent/loopDeps.ts`, `src/app/app.ts`, `src/tui.tsx`, `src/index.ts`, `src/tools/agentTool.ts`).**
+  Buffered background sub-agent completions (including `max_iterations` partial stops) are now
+  drained into the active lead `AgentLoop` at the next paired tool-result boundary instead of
+  starving until the parent finishes its entire turn. Appended strictly after `tool_result` blocks
+  to preserve Anthropic and OpenAI wire ordering, resets polling loop-guard counters on delivery,
+  skips redundant stale empty wake turns once drained, and advises parent agents not to busy-poll
+  background worktrees.
+- **Repeated parallel-batch and identical-output read/polling loop guards (`src/agent/loop.ts`).**
+  Added Loop Guard v3 to catch two blind spots of v1/v2: consecutive identical succeeding mixed
+  multi-tool batches (where `uniform === false` previously reset v1 every turn) and interleaved
+  identical-output read-only/status polling calls (`read_file`, `grep`, `glob`, `list_dir`,
+  `web_fetch`, `web_search`, read-only `run_shell`) with zero mutating calls in between. Nudges on
+  the 4th attempt, stops cleanly on the 8th, and clears immediately on any succeeding write,
+  user steer, or incoming `<task-notification>`.
+- **Secret redactor false positive on `task-notification` (`src/util/redact.ts`).**
+  Required a non-word boundary before `sk-` (`/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}/g`) in both
+  `redactString` and `getSecretScanRules` so `task-notification` tags and prose are no longer
+  mangled into `ta[REDACTED]`, while preserving redaction of real provider API keys.
+- **Compaction summarizer headroom for reasoning-ON models (`src/agent/context.ts`).**
+  Raised compaction summarizer `maxOutputTokens` from `2048` to `8192` with `effort: 'low'` so
+  always-thinking models no longer exhaust the summary cap inside hidden reasoning and return an
+  empty summary.
+
 ## [12.1.0] — 2026-11-28
 
 ### Added

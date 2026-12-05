@@ -67,7 +67,7 @@ import {
   mcpListLines,
   saveGlobalMcpServers,
 } from './mcp/manage.js';
-import { attachBgAgentDelivery } from './agent/busListeners.js';
+import { attachBgAgentDelivery, BG_TASK_WAKE_LINE } from './agent/busListeners.js';
 import { exportSessionFile } from './state/chatExport.js';
 import { EventBus } from './agent/events.js';
 import { WorkCenter } from './app/workCenter.js';
@@ -2313,6 +2313,10 @@ async function main(): Promise<void> {
       }
     }
 
+    // Skip a stale synthetic bg-task wake if the preceding lead turn already drained every
+    // buffered task-notification mid-turn at a paired tool boundary.
+    if (task === BG_TASK_WAKE_LINE && pendingNotifications.size() === 0) return;
+
     sessionLog.record({ kind: 'user', task });
     // See the matching emit in tui.tsx: this is for non-terminal subscribers (the `--web`
     // mirror). attachRenderer's switch has `default: break`, so the headless path ignores it.
@@ -2371,6 +2375,7 @@ async function main(): Promise<void> {
       // Live ops trigger feed (§7) — lead-only, capability-gated in bootstrap. Sub-agent
       // factories deliberately do NOT receive it (workers plan from their claimed intent).
       opsFeed: session.opsFeed,
+      pendingNotifications,
       workspaceRoot,
       additionalRoots,
       forceConfirm,

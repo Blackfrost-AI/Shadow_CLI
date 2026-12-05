@@ -10,6 +10,7 @@ import type { Context } from './context.js';
 import type { TodoList } from './todo.js';
 import type { PlanModeState } from './planMode.js';
 import type { MissionState } from './mission.js';
+import type { PendingNotifications } from './busListeners.js';
 import type { SessionLog as SessionLogType } from '../state/session.js';
 import { resolveParallelTools } from '../config/familyProfiles.js';
 import { sandboxToolAvailable } from '../safety/sandbox.js';
@@ -68,6 +69,8 @@ export interface LoopDepsInput {
   factsProvider?: LoopDeps['factsProvider'];
   /** LIVE ops trigger feed — LEAD loop only (sub-agent factories omit it, like facts). */
   opsFeed?: LoopDeps['opsFeed'];
+  /** Queued background sub-agent notifications — LEAD loop only, drained at paired tool boundaries. */
+  pendingNotifications?: PendingNotifications;
   resolveFallback?: LoopDeps['resolveFallback'];
   /** The previous run's stop reason when the caller tracks it (honest empty-response diagnosis — P1A-08). */
   priorStopReason?: LoopDeps['priorStopReason'];
@@ -104,6 +107,7 @@ export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
     continuityState: input.continuityState,
     factsProvider: input.factsProvider,
     opsFeed: input.opsFeed,
+    pendingNotifications: input.pendingNotifications,
     resolveFallback: input.resolveFallback,
     priorStopReason: input.priorStopReason,
 

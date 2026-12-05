@@ -252,5 +252,7 @@ Permission decisions remain: `y` once, `n` deny, `s` session, `f` shell prefix, 
 `a` raise autonomy where offered. Questions use Up/Down, Space for multi-select, and Enter.
 
 Ink's key file and Vim mode retain their prior behavior. Its external editor uses Ctrl+X then
-Ctrl+E; model picker Ctrl+X then M; draft history search Ctrl+R; last-answer copy Alt+C;
-clipboard paste Ctrl+V. Consult `/keybindings` in Ink for its active customized mapping.
+Ctrl+E; model picker Ctrl+X then M; draft copy Ctrl+X then C; draft history search Ctrl+R
+(again walks older matches, Enter accepts, Esc cancels); last-answer copy Alt+C; clipboard
+paste Ctrl+V; activity inspector Ctrl+O; latest activity detail Alt+O; work center Ctrl+N.
+Consult `/keybindings` in Ink for its active customized mapping.

@@ -40,6 +40,7 @@ import { SessionLog, type SessionLog as SessionLogType } from '../state/session.
 import type { TodoList } from './todo.js';
 import type { PlanModeState } from './planMode.js';
 import type { MissionState } from './mission.js';
+import type { PendingNotifications } from './busListeners.js';
 import { createReadTracker, type ReadTracker } from '../tools/readTracker.js';
 import type { FormatterConfig } from './formatter.js';
 import { redactString } from '../util/redact.js';
@@ -233,6 +234,12 @@ export interface LoopDeps {
    * worker must never see (or consume) the lead's chaining queue. Absent = no feed.
    */
   opsFeed?: () => string;
+  /**
+   * Buffered background sub-agent `<task-notification>` messages (LEAD loop only). Drained at
+   * paired tool-result boundaries so an active parent turn sees finished/max_iterations sub-agents
+   * immediately instead of starving until the parent ends its turn.
+   */
+  pendingNotifications?: PendingNotifications;
   /** Session-local check selection/evidence; execution still passes the run_shell guards. */
   checks?: ProjectCheckStore;
   /**
@@ -282,6 +289,23 @@ const RECURRING_FAIL_FATAL_LIMIT = 8;
 /** Bound on distinct failing keys tracked (LRU-evict oldest); pathological arg-churn must not grow memory. */
 const RECURRING_FAIL_KEYS_MAX = 64;
 /**
+ * Loop guard v3 — repeated parallel-batch & identical-output read/polling cycle guard.
+ * Catches two blind spots of v1+v2:
+ *  - A repeating multi-tool batch [A, B, C] has `uniform === false`, resetting v1 every turn.
+ *  - Succeeding (`ok: true`) read-only/status polls never enter `recurringFailures` (v2).
+ * Cleared whenever a mutating tool succeeds, the user steers, or a task-notification arrives.
+ */
+const RECURRING_NOOP_NUDGE_LIMIT = 4;
+const RECURRING_NOOP_FATAL_LIMIT = 8;
+const POLLING_READ_TOOLS: ReadonlySet<string> = new Set([
+  'read_file',
+  'grep',
+  'glob',
+  'list_dir',
+  'web_fetch',
+  'web_search',
+]);
+/**
  * Loop guard v2 residual risks, recorded where the next engineer will look:
  * - KEY MUTATION BYPASS: the key is (resolved tool name, JSON of args). A model that churns
  *   args (whitespace, key order — JSON.stringify is insertion-order sensitive) gets fresh
@@ -325,6 +349,11 @@ export class AgentLoop {
   private recurringFailuresMax = RECURRING_FAIL_KEYS_MAX;
   private recurringFailNudgeLimit = RECURRING_FAIL_NUDGE_LIMIT;
   private recurringFailFatalLimit = RECURRING_FAIL_FATAL_LIMIT;
+  /** Loop guard v3: repeated multi-call batch & interleaved identical-output polling trackers. */
+  private lastBatchSig: string | null = null;
+  private consecutiveBatchRepeats = 0;
+  private lastBatchAllOk = false;
+  private readonly recurringNoopCalls = new Map<string, { sameOutCount: number; lastOut: string; denied: number }>();
   /**
    * Read-before-edit tracker. Session-scoped when the caller passes one (same reason as
    * `approvals`: a loop is built per user message, so a per-loop instance forgot every read from
@@ -548,10 +577,18 @@ export class AgentLoop {
       content: [{ type: 'text', text: texts.join('\n\n') }],
     });
     for (const text of texts) this.deps.bus.emit({ type: 'steer_applied', text });
-    // Loop guard v2: a genuine user steer is the authority on whether to keep trying — the
-    // cumulative per-key failure records are stale advice now. Clear them wholesale.
+    // Loop guard v2/v3: a genuine user steer is the authority on whether to keep trying — the
+    // cumulative per-key failure and polling records are stale advice now. Clear them wholesale.
     this.recurringFailures.clear();
+    this.resetPollingLoopGuards();
     return true;
+  }
+
+  private resetPollingLoopGuards(): void {
+    this.lastBatchSig = null;
+    this.consecutiveBatchRepeats = 0;
+    this.lastBatchAllOk = false;
+    this.recurringNoopCalls.clear();
   }
 
 
@@ -1281,15 +1318,67 @@ export class AgentLoop {
         }
         return { blocks, fatal: false };
       };
+      // Loop guard v3a — consecutive identical succeeding multi-call batch detection.
+      // A mixed batch [A, B, C] has `uniform === false`, so v1 resets `consecutiveRepeats` to 1
+      // every turn, and failing batches belong to v2 (recurringFailures). Track succeeding mixed
+      // batches (like parallel `git status`/`ps`/`find` polls) and nudge at 4 / fatal at 8.
+      let batchDenied = false;
+      let currentBatchSig: string | null = null;
+      if (turn.toolCalls.length > 1) {
+        const callSigs = turn.toolCalls.map((c) => this.canonicalCallSig(c));
+        const allSame = callSigs.every((s) => s === callSigs[0]);
+        if (!allSame) {
+          currentBatchSig = callSigs.slice().sort().join('\0');
+          if (currentBatchSig === this.lastBatchSig && this.lastBatchAllOk) {
+            this.consecutiveBatchRepeats += 1;
+            if (this.consecutiveBatchRepeats >= RECURRING_NOOP_NUDGE_LIMIT) {
+              batchDenied = true;
+              const isFatalBatch = this.consecutiveBatchRepeats >= RECURRING_NOOP_FATAL_LIMIT;
+              const msg =
+                `You have repeated this exact ${turn.toolCalls.length}-tool batch ${this.consecutiveBatchRepeats} times in a row with no other action between. ` +
+                (isFatalBatch
+                  ? 'Shadow stopped this repeated-batch loop; stop polling and report status or choose a different approach on the next user turn.'
+                  : 'Do NOT repeat the same polling batch. If waiting on background agents, end your turn to receive task-notifications, or take a genuinely different action.');
+              for (const call of turn.toolCalls) {
+                bus.emit({
+                  type: 'tool_denied',
+                  call,
+                  reason: isFatalBatch
+                    ? 'repeated identical tool batch persisted after loop guard v3'
+                    : 'repeated identical tool batch (loop guard v3)',
+                });
+                resultBlocks.push(this.resultBlock(call.id, false, msg));
+              }
+              if (isFatalBatch) fatal = true;
+            }
+          } else if (currentBatchSig !== this.lastBatchSig) {
+            this.lastBatchSig = currentBatchSig;
+            this.consecutiveBatchRepeats = 1;
+            this.lastBatchAllOk = false;
+          }
+        } else {
+          this.lastBatchSig = null;
+          this.consecutiveBatchRepeats = 0;
+          this.lastBatchAllOk = false;
+        }
+      } else {
+        this.lastBatchSig = null;
+        this.consecutiveBatchRepeats = 0;
+        this.lastBatchAllOk = false;
+      }
+
       const gateTools = new Set(['enter_plan_mode', 'exit_plan_mode', 'ask_user_question']);
       const parallelOk =
+        !batchDenied &&
         this.deps.parallelTools !== false &&
         turn.toolCalls.length > 1 &&
         !this.deps.planMode?.active &&
         !turn.toolCalls.some((c) => gateTools.has(c.name)) &&
         // Serialize permission-gated calls so approve-for-session applies before siblings run.
         !turn.toolCalls.some((c) => this.mayNeedPermissionPrompt(c));
-      if (parallelOk) {
+      if (batchDenied) {
+        // Synthetic denial blocks already added above; skip execution.
+      } else if (parallelOk) {
         // F04-07 + F04-10: sequential ADMISSION, parallel EXECUTION. The old dispatch
         // (Promise.all(map(executeCall))) ran every call's start-time check inside ONE
         // synchronous tick, so once the batch was underway no steer, interrupt, or budget
@@ -1375,6 +1464,10 @@ export class AgentLoop {
           this.steerRequested && !this.deps.signal.aborted ? STEERED_RESULT : INTERRUPTED_RESULT,
         ),
       );
+      // Track whether every call in this mixed batch succeeded (failing batches belong to v2).
+      if (!batchDenied && currentBatchSig !== null && resultBlocks.length === turn.toolCalls.length) {
+        this.lastBatchAllOk = resultBlocks.every((b) => b.type === 'tool_result' && b.ok === true);
+      }
       // A mixed turn (some calls ran, some had malformed JSON) silently dropped the bad
       // ones — tell the model so it can resend them, alongside the good calls' results.
       if (turn.badCalls.length > 0) {
@@ -1384,6 +1477,18 @@ export class AgentLoop {
             `Note: ${turn.badCalls.length} tool call(s) in your last message could not be run ` +
             `(${turn.badCalls.join('; ')}). Re-send those calls correctly.`,
         });
+      }
+      // Drain completed background sub-agent notifications at this paired tool-result boundary
+      // instead of stranding them until the parent ends its turn. Placed AFTER all tool_result
+      // blocks so Anthropic (tool_results-first) and OpenAI (tool messages then user message)
+      // wire contracts both remain strictly valid.
+      const midTurnNotifications = this.deps.pendingNotifications?.drain() ?? [];
+      if (midTurnNotifications.length > 0) {
+        resultBlocks.push({ type: 'text', text: midTurnNotifications.join('\n') });
+        // New information arrived from finished sub-agent(s) — reset polling/repeat counters.
+        this.lastCallSig = null;
+        this.consecutiveRepeats = 0;
+        this.resetPollingLoopGuards();
       }
       // Images loaded by view_image ride the same user turn, after the tool_result blocks.
       if (turnImages.length > 0) resultBlocks.push(...turnImages);
@@ -2012,6 +2117,52 @@ export class AgentLoop {
       }
     }
 
+    // Loop guard v3b — interleaved identical-output read/polling guard.
+    // Catches succeeding read-only calls (`git status`, `ps`, `find`, `read_file`) repeated with
+    // byte-identical output and zero mutating actions in between (even when interleaved).
+    if (!delegatedCheck && this.isPollingNoopCandidate(call)) {
+      const noopKey = this.canonicalCallSig(call);
+      const noopRec = this.recurringNoopCalls.get(noopKey);
+      if (noopRec && noopRec.sameOutCount >= RECURRING_NOOP_NUDGE_LIMIT - 1) {
+        const attempts = noopRec.sameOutCount + noopRec.denied + 1;
+        if (attempts >= RECURRING_NOOP_FATAL_LIMIT) {
+          bus.emit({
+            type: 'tool_denied',
+            call,
+            reason: `repeated unchanged read/poll persisted after loop guard v3 (${attempts} attempts)`,
+          });
+          return {
+            block: this.resultBlock(
+              call.id,
+              false,
+              `Shadow stopped this call: ${call.name} with these exact arguments already returned identical output ` +
+                `${noopRec.sameOutCount} times with no state changes in between (${attempts} attempts). ` +
+                `Stop polling and synthesize what you have or end your turn.`,
+            ),
+            isFatal: true,
+          };
+        }
+        noopRec.denied += 1;
+        this.recurringNoopCalls.delete(noopKey);
+        this.recurringNoopCalls.set(noopKey, noopRec);
+        bus.emit({
+          type: 'tool_denied',
+          call,
+          reason: `repeated unchanged read/poll (loop guard v3, ${noopRec.sameOutCount} identical results)`,
+        });
+        return {
+          block: this.resultBlock(
+            call.id,
+            false,
+            `Shadow refused to re-run ${call.name} with identical arguments: it already returned the exact same output ` +
+              `${noopRec.sameOutCount} times with no edits or state changes in between. ` +
+              `Use the results you already have, end your turn if waiting on background task-notifications, or take a genuinely different action.`,
+          ),
+          isFatal: false,
+        };
+      }
+    }
+
     const preview = previewOf(call);
 
     // enter_plan_mode — user must approve before plan mode activates.
@@ -2425,8 +2576,10 @@ export class AgentLoop {
     if (invalidatesChecks) this.deps.checks?.invalidate();
     this.emitToolEnd(call, result);
 
+    const serialized = this.serialize(result, call.name, call.id);
+    this.recordPollingNoop(call, result, serialized);
     const isFatal = !result.ok && result.error?.recoverable === false;
-    return { block: this.resultBlock(call.id, result.ok, this.serialize(result, call.name, call.id)), isFatal, images: result.images };
+    return { block: this.resultBlock(call.id, result.ok, serialized), isFatal, images: result.images };
   }
 
   private invalidInput(call: ToolCall, risk: ToolRisk, msg: string): { block: ContentBlock; isFatal: boolean } {
@@ -2502,6 +2655,51 @@ export class AgentLoop {
     // Map iteration order = insertion order; delete+set moves the touched key to the end.
     this.recurringFailures.delete(key);
     this.recurringFailures.set(key, rec);
+  }
+
+  /** Canonical (tool, sorted-args) signature used by batch and read/poll loop guards. */
+  private canonicalCallSig(call: ToolCall): string {
+    const normalized = normalizeForeignTool({ name: call.name, input: call.input });
+    const resolvedName = this.deps.registry.get(normalized.name)?.name ?? normalized.name;
+    return `${resolvedName}:${canonicalJson(normalized.input) ?? ''}`;
+  }
+
+  /** True only for strictly read-only inspection calls (pure read tools or read-only shell commands). */
+  private isPollingNoopCandidate(call: ToolCall): boolean {
+    if (POLLING_READ_TOOLS.has(call.name)) return true;
+    if (call.name === 'run_shell') {
+      const cmd = typeof (call.input as { command?: unknown })?.command === 'string'
+        ? (call.input as { command: string }).command
+        : '';
+      return cmd.length > 0 && isBashReadOnly(cmd);
+    }
+    return false;
+  }
+
+  /**
+   * Loop guard v3b bookkeeping: track repeated identical-output read/polling calls; any succeeding
+   * non-read (mutating) call clears the table so edit → inspect → edit cycles never trip.
+   */
+  private recordPollingNoop(call: ToolCall, result: ToolResult, serializedOut: string): void {
+    if (!result.ok) return;
+    if (!this.isPollingNoopCandidate(call)) {
+      this.recurringNoopCalls.clear();
+      return;
+    }
+    const key = this.canonicalCallSig(call);
+    const rec = this.recurringNoopCalls.get(key);
+    if (rec && rec.lastOut === serializedOut) {
+      rec.sameOutCount += 1;
+      this.recurringNoopCalls.delete(key);
+      this.recurringNoopCalls.set(key, rec);
+    } else {
+      if (this.recurringNoopCalls.size >= this.recurringFailuresMax && !this.recurringNoopCalls.has(key)) {
+        const oldestKey = this.recurringNoopCalls.keys().next().value;
+        if (oldestKey !== undefined && oldestKey !== key) this.recurringNoopCalls.delete(oldestKey);
+      }
+      this.recurringNoopCalls.delete(key);
+      this.recurringNoopCalls.set(key, { sameOutCount: 1, lastOut: serializedOut, denied: 0 });
+    }
   }
 
   /**
@@ -3244,6 +3442,25 @@ function safeJson(v: unknown): string | null {
     return JSON.stringify(v);
   } catch {
     return null;
+  }
+}
+
+function canonicalJson(v: unknown): string | null {
+  const sortValue = (x: unknown): unknown => {
+    if (Array.isArray(x)) return x.map(sortValue);
+    if (x !== null && typeof x === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(x as Record<string, unknown>).sort()) {
+        out[k] = sortValue((x as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return x;
+  };
+  try {
+    return JSON.stringify(sortValue(v));
+  } catch {
+    return safeJson(v);
   }
 }
 
