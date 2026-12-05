@@ -28,6 +28,7 @@ import { atMentionToken, rankFileCandidates } from '../fileMentions.js';
 import { leadsWithBlock, stripTrailingNewlines } from '../streamCommit.js';
 import { C } from '../theme.js';
 import { cycleAutonomy } from '../../safety/permissions.js';
+import { saveGlobalConfig } from '../../state/globalStore.js';
 import type { ContextName } from '../keybindings/types.js';
 import type { SlashMenuItem } from '../slashMenu.js';
 import { pushHistory, queuedTaskKind } from './common.js';
@@ -228,6 +229,7 @@ function handleComposer(env: KeyEnv, ch: string, key: InkKey): boolean {
       }
       if (pm.active) {
         pm.exit(); // leaving plan restarts at the cautious end of the ring
+        void saveGlobalConfig({ planMode: false });
         env.setAutonomy('manual');
         env.loopRef.current?.setAutonomy('manual');
       } else {
@@ -245,6 +247,7 @@ function handleComposer(env: KeyEnv, ch: string, key: InkKey): boolean {
     const pm = env.planMode;
     if (pm?.active) {
       pm.exit(); // leave plan mode → back to the start of the autonomy ring
+      void saveGlobalConfig({ planMode: false });
       env.setAutonomy('manual');
       env.loopRef.current?.setAutonomy('manual');
     } else if (pm?.available && env.autonomyRef.current === 'full') {

@@ -92,7 +92,10 @@ export function runReplSlash(raw: string, host: ReplSlashHost): ReplSlashOutcome
     case '/clear':
       host.context.reset();
       host.todoList?.write([]);
-      host.planMode?.exit();
+      if (host.planMode?.active || host.cfg.planMode) {
+        host.planMode?.exit();
+        void saveGlobalConfig({ planMode: false });
+      }
       host.clearSession?.();
       host.write('Conversation reset.\n');
       return 'handled';
@@ -164,6 +167,7 @@ export function runReplSlash(raw: string, host: ReplSlashHost): ReplSlashOutcome
         host.write('Plan mode ON — reads free, writes held (/plan off to resume).\n');
       } else {
         pm.exit();
+        void saveGlobalConfig({ planMode: false });
         host.setAutonomy('manual');
         host.write('Plan mode off — writes allowed, autonomy → manual.\n');
       }

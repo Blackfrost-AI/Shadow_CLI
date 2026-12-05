@@ -90,12 +90,13 @@ test('/goal <text> starts the mission, plan mode, and a kickoff turn', async () 
   }
 });
 
-test('/goal with no args prints mission status; /goal clear ends it', async () => {
+test('/goal with no args prints mission status; /goal clear ends it and exits plan mode', async () => {
   const { ws, opts, mission } = makeHarness();
   try {
     const { stdin, frames, unmount } = render(React.createElement(TuiApp, { opts }));
     await tick();
     mission.begin('fix the flaky test');
+    opts.planMode?.enter();
     mission.onPlanApproved({ tasks: ['isolate', 'fix'] });
     await tick();
     stdin.write('/goal');
@@ -114,6 +115,7 @@ test('/goal with no args prints mission status; /goal clear ends it', async () =
     out = strip(frames.join('\n'));
     assert.match(out, /Mission cleared/);
     assert.equal(mission.snapshot().active, false);
+    assert.equal(opts.planMode?.active, false, '/goal clear also exits plan mode so session is never stuck');
     unmount();
   } finally {
     rmSync(ws, { recursive: true, force: true });

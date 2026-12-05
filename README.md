@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v13.0.0-7fb4d8?style=flat-square" alt="Release v13.0.0"></a>
+  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v13.0.1-7fb4d8?style=flat-square" alt="Release v13.0.1"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19.0-3c873a?style=flat-square" alt="Node ≥ 22.19.0">
   <img src="https://img.shields.io/badge/telemetry-zero-2ea043?style=flat-square" alt="Zero telemetry">
   <img src="https://img.shields.io/badge/providers-any-8b949e?style=flat-square" alt="Provider-neutral">
@@ -12,7 +12,7 @@
 
 # Shadow CLI
 
-Current build: **`v13.0.0`** — full architectural upgrade across engine, transport, context, sub-agents, tools, and terminal UI: `@earendil-works/pi-tui@1.8.0` with Kitty CSI-u & inline approval diffs, 1M self-hosted context auto-scaling with server-governed sampling (no forced `temperature: 1`), KV prefix caching & wire-observed reasoning replay, an O(1) in-stream repetition loop breaker, live sub-agent iteration telemetry & race-free reviewer completion, patched session deltas eliminating multi-GB `.jsonl` bloat, minified `0.11s` standalone binaries, and unified pure-Shadow branding (`/theme shadow` default). Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
+Current build: **`v13.0.1`** — fixes `/goal` and plan-mode deadlocks (permitting `plans/*.md` writes, normalizing model `plan_write`/`exit_plan_mode` schemas, showing rich plan previews in the approval dialog, making `/plan` & `/goal` live-safe mid-turn, and syncing `/goal clear` + `planMode: false` persistence) on top of the full `v13.0.0` architectural upgrade (`@earendil-works/pi-tui@1.8.0`, 1M self-hosted context auto-scaling with server-governed sampling, KV prefix caching, O(1) in-stream loop breaker, live sub-agent telemetry, patched session deltas, minified `0.11s` binaries, and pure-Shadow branding). Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
 
 Shadow is a local-first, provider-neutral security, coding, and ML engineering agent. Its built-in
 Security foundation covers investigation, hardening, incident response, defensive automation, secure
@@ -24,6 +24,19 @@ telemetry service.
 **Built for security, coding, and ML engineers who want zero telemetry and full control.** Every
 model call goes to the endpoint *you* configure; every network request is brokered, receipted, and
 can be switched off entirely with `--offline`. Nothing phones home.
+
+## What's new in v13.0.1
+
+- **`/goal` and plan-mode deadlock fix.** Plan mode now allows `write_file`, `edit_file`, and
+  `multi_edit` strictly inside `<workspace>/plans/*.md` (while keeping path traversal, config edits,
+  and all non-plan writes blocked) and automatically parses `# Title` and `- [ ]` / `## Tasks` into
+  `PlanModeState` and mission tasks. `plan_write` tolerates common model parameter aliases
+  (`content`/`plan`/`markdown`/`text`, `steps`, object tasks, >24 tasks, missing `title`, long
+  titles), falls back cleanly to in-memory recording if disk writes fail, and `exit_plan_mode`
+  accepts inline plan fields while rendering the real plan title, path, summary, and tasks in the
+  approval dialog instead of `exit_plan_mode {}`. `/plan` and `/goal` are now `liveSafe` mid-turn
+  on both Pi and Ink renderers, `/goal clear` exits active plan mode, and `/plan off`, `Shift+Tab`,
+  `/goal clear`, and `/clear` persist `planMode: false`.
 
 ## What's new in v13.0.0
 
@@ -94,7 +107,7 @@ The public installers download standalone binaries and verify their signed check
 pinned public key) before anything is placed on your PATH.
 
 Shadow's website and installers are at [blackfrostai.com/shadow](https://blackfrostai.com/shadow).
-The latest signed binary release is [v13.0.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v13.0.0).
+The latest signed binary release is [v13.0.1](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v13.0.1).
 Existing standalone installations can upgrade with `shadow update`.
 
 macOS / Linux:

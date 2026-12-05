@@ -1712,6 +1712,7 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
     }
     if (pm.active) {
       pm.exit();
+      void saveGlobalConfig({ planMode: false });
       setAutonomy('manual'); // leaving plan restarts at the cautious end of the ring
       loopRef.current?.setAutonomy('manual');
     } else {

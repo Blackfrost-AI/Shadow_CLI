@@ -53,8 +53,9 @@ import { envelopeSafeSlice } from '../safety/envelope.js';
 import { hasKnownReasoningMarker } from '../provider/openai.js';
 import { DEFAULT_EFFORT, effortDirective } from './effort.js';
 import { factsSection, opsFeedSection } from './system.js';
-import { resolve as resolvePath, join, dirname, basename } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { resolve as resolvePath, join, dirname, basename, relative, sep } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { extractMarkdownPlan, normalizePlanWriteInput } from '../tools/planModeTools.js';
 import { GLOBAL_DIR } from '../state/globalStore.js';
 import { CompletionGuard, completionAwaitsUser, completionPrompt, type CompletionPolicy } from './completion.js';
 import type { ProjectCheckStore, CheckSelection } from '../checks/store.js';
@@ -2279,12 +2280,19 @@ export class AgentLoop {
     if (this.preExecutionCancelled()) return this.cancelledCall(call);
     if (planDecision) return planDecision;
 
+    const planWriteAllowed =
+      this.deps.planMode?.active === true &&
+      (call.name === 'plan_write' || isPlanFileWriteCall(call, this.deps.workspaceRoot));
+
     // Permission rules — evaluated before coarse autonomy.
     const ruleAction =
       this.deps.permissionRules && this.deps.permissionRules.length > 0
         ? resolvePermissionRule(call, preview, this.deps.permissionRules)
         : null;
-    if (ruleAction === 'deny') {
+    const explicitPlanWriteDeny =
+      planWriteAllowed &&
+      (this.deps.permissionRules ?? []).some((r) => r.action === 'deny' && r.tool === call.name);
+    if (ruleAction === 'deny' && (!planWriteAllowed || explicitPlanWriteDeny)) {
       const reason = `permission rule denied: ${call.name}`;
       bus.emit({ type: 'tool_denied', call, reason });
       return {
@@ -2331,7 +2339,6 @@ export class AgentLoop {
     // run_shell in the NEXT response would otherwise inherit an approved plan-exit's id and skip
     // the ENTIRE gate, denylist suppression included. Only the exit call may match its approval.
     const planExitApproved = call.name === 'exit_plan_mode' && this.approvedPlanExitIds.has(call.id);
-    const planWriteAllowed = this.deps.planMode?.active === true && call.name === 'plan_write';
     const planReadLikeAllowed = this.deps.planMode?.active === true && isPlanModeReadLikeCall(call);
     const ruleAllow = ruleAction === 'allow';
     const ruleAsk = ruleAction === 'ask';
@@ -2456,8 +2463,24 @@ export class AgentLoop {
       }
     }
 
-    // Validate input.
-    const parsed = tool.inputSchema.safeParse(call.input);
+    // Validate input (normalize common model aliases on plan_write / exit_plan_mode first so
+    // plan mode never deadlocks on `content`/`plan`/`steps` or object-shaped task lists).
+    const fallbackPlanTitle = this.deps.mission?.snapshot().mission || this.deps.planMode?.snapshot().title || 'Plan';
+    const normalizedInput =
+      call.name === 'plan_write'
+        ? normalizePlanWriteInput(call.input, fallbackPlanTitle)
+        : call.name === 'exit_plan_mode' && call.input && typeof call.input === 'object'
+          ? {
+              ...(call.input as Record<string, unknown>),
+              ...(() => {
+                const n = normalizePlanWriteInput(call.input, fallbackPlanTitle);
+                const rawObj = call.input as Record<string, unknown>;
+                const hasTasks = Array.isArray(rawObj.tasks) || Array.isArray(rawObj.steps);
+                return hasTasks && n.tasks ? { tasks: n.tasks } : {};
+              })(),
+            }
+          : call.input;
+    const parsed = tool.inputSchema.safeParse(normalizedInput);
     if (!parsed.success) return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
 
     const hooks = this.deps.hooks;
@@ -2601,6 +2624,22 @@ export class AgentLoop {
     if (hookNote) result.summary += `\n\nAdditional context (user hook):\n${hookNote}`;
 
     if (invalidatesChecks) this.deps.checks?.invalidate();
+    // If the model wrote/edited a plans/*.md file directly during plan mode (instead of calling
+    // plan_write), record it onto PlanModeState so exit_plan_mode shows it and seeds mission tasks.
+    if (result.ok && !this.deps.dryRun && this.deps.planMode?.active && isPlanFileWriteCall(call, this.deps.workspaceRoot)) {
+      const rawPath = (call.input as { path?: unknown } | undefined)?.path;
+      if (typeof rawPath === 'string' && rawPath.trim()) {
+        const absPath = resolvePath(this.deps.workspaceRoot, rawPath.trim());
+        try {
+          const content = readFileSync(absPath, 'utf8').slice(0, 65_536);
+          const fallback = this.deps.mission?.snapshot().mission || basename(absPath, '.md') || 'Plan';
+          const extracted = extractMarkdownPlan(content, fallback);
+          this.deps.planMode.recordPlan(extracted.title, absPath, extracted.tasks);
+        } catch {
+          /* best-effort recording; the file write itself already succeeded */
+        }
+      }
+    }
     this.emitToolEnd(call, result);
 
     const serialized = this.serialize(result, call.name, call.id);
@@ -2751,21 +2790,41 @@ export class AgentLoop {
     const planMode = this.deps.planMode;
     if (!planMode?.active) return null;
 
-    if (call.name === 'plan_write' || isPlanModeReadLikeCall(call)) return null;
+    if (call.name === 'plan_write' || isPlanModeReadLikeCall(call) || isPlanFileWriteCall(call, this.deps.workspaceRoot)) {
+      return null;
+    }
 
     if (call.name === 'exit_plan_mode') {
+      const snap = planMode.snapshot();
+      const rawIn = call.input && typeof call.input === 'object' ? (call.input as Record<string, unknown>) : {};
+      const inlineSummary = typeof rawIn.summary === 'string' && rawIn.summary.trim() ? rawIn.summary.trim() : '';
+      const inlineTitle = typeof rawIn.title === 'string' && rawIn.title.trim() ? rawIn.title.trim() : '';
+      const planTitle = snap.title || inlineTitle || this.deps.mission?.snapshot().mission || '';
+      const relPath = snap.path ? relative(this.deps.workspaceRoot, snap.path) || snap.path : '';
+      const tasks = snap.tasks?.length ? snap.tasks : normalizePlanWriteInput(rawIn, planTitle || 'Plan').tasks;
+      const previewParts: string[] = [];
+      if (planTitle) previewParts.push(planTitle);
+      if (relPath) previewParts.push(`(${relPath})`);
+      if (inlineSummary && inlineSummary !== planTitle) previewParts.push(`— ${inlineSummary}`);
+      if (tasks?.length) {
+        const shown = tasks.slice(0, 3).map((t, i) => `${i + 1}. ${t}`).join('; ');
+        previewParts.push(`— ${tasks.length} task${tasks.length === 1 ? '' : 's'}: ${shown}${tasks.length > 3 ? '; …' : ''}`);
+      }
+      const planPreview = previewParts.length > 0
+        ? approvalText(previewParts.join(' '))
+        : 'Exit plan mode and enable implementation tools';
       const decision = await this.requestApproval({
         kind: 'plan_exit',
         call,
         risk: 'write',
         reason: 'approve the current plan and exit plan mode before implementation tools can run',
-        preview: previewOf(call),
+        preview: planPreview,
       });
       if (this.preExecutionCancelled()) return this.cancelledCall(call);
       if (typeof decision === 'object' && 'setAutonomy' in decision) {
         this.setAutonomy(decision.setAutonomy);
         this.approvedPlanExitIds.add(call.id);
-        this.seedMissionFromPlan();
+        this.seedMissionFromPlan(rawIn);
         return null;
       }
       if (decision === 'deny') {
@@ -2776,13 +2835,13 @@ export class AgentLoop {
         };
       }
       this.approvedPlanExitIds.add(call.id);
-      this.seedMissionFromPlan();
+      this.seedMissionFromPlan(rawIn);
       return null;
     }
 
     if (risk === 'read') return null;
 
-    const reason = `plan mode blocks ${risk} tool ${call.name}; call plan_write, then exit_plan_mode for approval before implementing`;
+    const reason = `plan mode blocks ${risk} tool ${call.name}; call plan_write({ title, body, tasks }) or write to plans/<name>.md, then call exit_plan_mode for approval before implementing`;
     this.deps.bus.emit({ type: 'tool_denied', call, reason });
     return {
       block: this.resultBlock(call.id, false, reason),
@@ -2791,11 +2850,16 @@ export class AgentLoop {
   }
 
   /** Approved plan exit → seed the mission's tasks (planning → executing). Never blocks the exit. */
-  private seedMissionFromPlan(): void {
+  private seedMissionFromPlan(exitInput?: Record<string, unknown>): void {
     if (!this.deps.mission) return;
     try {
       const plan = this.deps.planMode?.snapshot();
-      if (plan) this.deps.mission.onPlanApproved({ title: plan.title, path: plan.path, tasks: plan.tasks });
+      const extra = exitInput ? normalizePlanWriteInput(exitInput, plan?.title || 'Plan') : undefined;
+      const tasks = plan?.tasks?.length ? plan.tasks : extra?.tasks;
+      const title = plan?.title || (extra?.title !== 'Plan' ? extra?.title : undefined);
+      if (plan || tasks?.length || title) {
+        this.deps.mission.onPlanApproved({ title, path: plan?.path, tasks });
+      }
     } catch {
       // mission seeding is best-effort; a failure here must not taint the approved exit
     }
@@ -3504,4 +3568,22 @@ function isPlanModeReadLikeCall(call: ToolCall): boolean {
   if (call.name !== 'memory') return false;
   const input = call.input as { action?: unknown } | undefined;
   return input?.action === 'recall' || input?.action === 'list';
+}
+
+const PLAN_FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'multi_edit']);
+
+/**
+ * Allow writing or editing Markdown plan files strictly inside `<workspaceRoot>/plans/*.md`
+ * while plan mode is active, so models that reach for `write_file`/`edit_file` instead of
+ * `plan_write` never deadlock inside plan mode. Never allows path traversal or config edits.
+ */
+function isPlanFileWriteCall(call: ToolCall, workspaceRoot: string): boolean {
+  if (!PLAN_FILE_WRITE_TOOLS.has(call.name)) return false;
+  const rawPath = (call.input as { path?: unknown } | undefined)?.path;
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  if (writeTouchesConfigFile(call.name, call.input, [workspaceRoot])) return false;
+  const plansDir = resolvePath(workspaceRoot, 'plans');
+  const resolved = resolvePath(workspaceRoot, rawPath.trim());
+  if (!resolved.startsWith(plansDir + sep)) return false;
+  return /\.md$/i.test(resolved);
 }

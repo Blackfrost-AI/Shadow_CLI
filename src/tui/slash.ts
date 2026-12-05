@@ -505,7 +505,10 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
       // prompt and every write was denied afterwards with NO on-screen explanation, because
       // the UI had already stopped saying plan mode was on. Drive the state object and let its
       // bus event update the UI, so the two can't disagree again.
-      opts.planMode?.exit();
+      if (opts.planMode?.active || opts.cfg.planMode) {
+        opts.planMode?.exit();
+        void saveGlobalConfig({ planMode: false });
+      }
       setPlanMode({ mode: 'implement' }); // drop any stale plan title
       showBanner();
       pushLine({ text: 'Cleared — conversation reset. (mission kept — use /goal clear to drop it)', dimColor: true });
@@ -531,9 +534,14 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           break;
         }
         const had = missionRef.current?.active === true;
+        const hadPlan = opts.planMode?.active === true;
         opts.mission.clear();
-        if (had) pushLine({ text: 'Mission cleared.', dimColor: true });
-        else pushLine({ text: 'No mission active.', dimColor: true });
+        if (hadPlan || opts.cfg.planMode) {
+          opts.planMode?.exit();
+          void saveGlobalConfig({ planMode: false });
+        }
+        if (had) pushLine({ text: hadPlan ? 'Mission cleared — plan mode off.' : 'Mission cleared.', dimColor: true });
+        else pushLine({ text: hadPlan ? 'No mission active — plan mode off.' : 'No mission active.', dimColor: true });
       } else {
         if (!opts.mission) {
           pushLine({ text: 'Mission state unavailable in this session.', color: C.red });
@@ -1019,6 +1027,7 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
         showToast('Plan mode on — reads free, writes held (/plan off to resume)', 'ok');
       } else {
         pm.exit();
+        void saveGlobalConfig({ planMode: false });
         setAutonomy('manual'); // leaving plan restarts at the cautious end of the ring
         loopRef.current?.setAutonomy('manual');
         showToast('Plan mode off — writes allowed, autonomy → manual', 'ok');

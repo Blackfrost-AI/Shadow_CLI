@@ -7,6 +7,18 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [13.0.1] — 2026-12-05
+
+### Fixed
+
+- **`/goal` and plan-mode deadlock (`src/tools/planModeTools.ts`, `src/agent/loop.ts`, `src/tui/commandCatalog.ts`, `src/app/app.ts`, `src/tui/slash.ts`, `src/tui.tsx`, `src/tui/keys/composerOwner.ts`, `src/cli/replSlash.ts`).**
+  - Allowed `write_file`, `edit_file`, and `multi_edit` during plan mode strictly inside `<workspace>/plans/*.md` (still blocking `..` traversal, config edits, and all other workspace writes), and automatically extracted `# Title` + `- [ ]` / `## Tasks` into `PlanModeState` so `exit_plan_mode` sees the written plan and seeds mission tasks.
+  - Hardened `plan_write` against common model schema mismatches (`content`/`plan`/`markdown`/`text` aliases for `body`, `name`/`heading`/first `# Heading` or active mission title fallback, `steps` alias & `{ subject|title|text|content|description|step|task }` objects, clean 24-task capping instead of Zod rejection, 80-char slug cap preventing `ENAMETOOLONG`, randomized atomic temp suffix, and graceful in-memory fallback if disk persistence fails).
+  - Updated `exit_plan_mode` to accept optional inline `{ title, summary, tasks }` and rendered a rich human-readable plan preview (title, path, summary, first tasks) in the `Approve plan?` dialog instead of literal `exit_plan_mode {}`.
+  - Marked `/goal` and `/plan` as `liveSafe: true` so `/plan off` and `/goal clear` execute immediately mid-turn on both Pi and Ink renderers instead of queueing behind a stuck turn.
+  - Wired `/goal clear` to exit active plan mode immediately and synchronized `saveGlobalConfig({ planMode: false })` across `/plan off`, `/goal clear`, `/clear`, and `Shift+Tab` / `Tab` plan exits so plan mode never resurrects on restart.
+  - Added regression coverage in `test/plan-mode.test.ts` and `test/mission-tui.test.ts`.
+
 ## [13.0.0] — 2026-12-04
 
 ### Added

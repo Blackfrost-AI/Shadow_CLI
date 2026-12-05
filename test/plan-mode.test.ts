@@ -1,18 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { CompletionRequest, Provider, ProviderEvent, ToolCall } from '../src/provider/provider.js';
 import type { Tool, ToolContext, ToolResult } from '../src/tools/types.js';
 import { ok } from '../src/tools/types.js';
 import { ToolRegistry } from '../src/tools/registry.js';
 import { AgentLoop, type LoopDeps } from '../src/agent/loop.js';
 import { PlanModeState } from '../src/agent/planMode.js';
+import { MissionState } from '../src/agent/mission.js';
 import { makeEnterPlanModeTool, makeExitPlanModeTool, makePlanWriteTool } from '../src/tools/index.js';
 import { Budget } from '../src/agent/budget.js';
 import { Context } from '../src/agent/context.js';
 import { EventBus, type LoopEvent } from '../src/agent/events.js';
-import { AutoApproveGate, AutoDenyGate, ScriptedApprovalGate, type ApprovalGate } from '../src/agent/approval.js';
+import { AutoApproveGate, AutoDenyGate, ScriptedApprovalGate, type ApprovalGate, type ApprovalRequest } from '../src/agent/approval.js';
+import { isLiveSafeSlash } from '../src/tui/commandCatalog.js';
 import { z } from 'zod';
 
 function makeWorkspace(): string {
@@ -275,4 +277,140 @@ test('plan mode toggle: enter()/exit() preserve recorded plan tasks (a Shift+Tab
   const snap = planMode.snapshot();
   assert.equal(snap.mode, 'planning');
   assert.deepEqual(snap.tasks, ['write tests', 'implement']);
+});
+
+test('plan_write normalizes aliases, object tasks, >24 tasks, omitted title, and long slugs without deadlocking', async () => {
+  const workspace = makeWorkspace();
+  try {
+    const registry = new ToolRegistry();
+    const planMode = new PlanModeState(true);
+    registry.register(makePlanWriteTool(planMode));
+    const manySteps = Array.from({ length: 30 }, (_, i) => ({ subject: `Step ${i + 1}` }));
+    const longHeading = 'A'.repeat(260);
+    const provider = scriptedProvider([
+      [
+        {
+          type: 'tool_call',
+          call: {
+            id: 'pw1',
+            name: 'plan_write',
+            input: { content: `# ${longHeading}\n\nDetailed architecture.`, steps: [...manySteps, { subject: '' }] },
+          },
+        },
+        { type: 'done', stopReason: 'tool_use' },
+      ],
+      [{ type: 'done', stopReason: 'end_turn' }],
+    ]);
+    const { loop, events } = buildLoop(provider, registry, planMode, workspace, new AutoDenyGate());
+    await loop.run();
+
+    const end = events.find((e): e is Extract<LoopEvent, { type: 'tool_end' }> => e.type === 'tool_end' && e.call.id === 'pw1');
+    assert.ok(end && end.result.ok, 'plan_write succeeds with content/steps aliases and long title');
+    const snap = planMode.snapshot();
+    assert.equal(snap.title, longHeading);
+    assert.equal(snap.tasks?.length, 24, 'tasks capped cleanly at 24 instead of failing validation');
+    assert.ok((snap.path ?? '').length < workspace.length + 120, 'slug length capped to prevent ENAMETOOLONG');
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('plan mode allows write_file strictly inside plans/*.md, records tasks, and shows real plan preview on exit_plan_mode', async () => {
+  const workspace = makeWorkspace();
+  try {
+    const registry = new ToolRegistry();
+    const planMode = new PlanModeState(true);
+    const mission = new MissionState();
+    mission.begin('Harden auth flow');
+    registry.register(makePlanWriteTool(planMode));
+    registry.register(makeExitPlanModeTool(planMode, { persist: false }));
+    registry.register({
+      name: 'write_file',
+      description: 'write file',
+      risk: 'write',
+      inputSchema: z.object({ path: z.string(), content: z.string() }),
+      async run(input: { path: string; content: string }, ctx: ToolContext) {
+        const dest = resolve(ctx.workspaceRoot, input.path);
+        mkdirSync(resolve(dest, '..'), { recursive: true });
+        writeFileSync(dest, input.content);
+        return ok('write_file', 'write', 1, `wrote ${input.path}`, { path: dest });
+      },
+    });
+
+    const seenApprovals: ApprovalRequest[] = [];
+    const gate: ApprovalGate = {
+      async request(req) {
+        seenApprovals.push(req);
+        return 'approve';
+      },
+    };
+    const provider = scriptedProvider([
+      [
+        { type: 'tool_call', call: { id: 'escape', name: 'write_file', input: { path: 'plans/../src.ts', content: 'nope' } } },
+        { type: 'tool_call', call: { id: 'nonplan', name: 'write_file', input: { path: 'src/app.ts', content: 'nope' } } },
+        {
+          type: 'tool_call',
+          call: {
+            id: 'planfile',
+            name: 'write_file',
+            input: {
+              path: 'plans/auth-hardening.md',
+              content: '# Auth Hardening Plan\n\n## Tasks\n- [ ] Rotate session keys\n- [ ] Add rate limits\n',
+            },
+          },
+        },
+        { type: 'tool_call', call: { id: 'exit', name: 'exit_plan_mode', input: {} } },
+        { type: 'done', stopReason: 'tool_use' },
+      ],
+      [{ type: 'done', stopReason: 'end_turn' }],
+    ]);
+    const bus = new EventBus();
+    const events: LoopEvent[] = [];
+    bus.on((e) => events.push(e));
+    const context = new Context({ contextBudget: 1_000_000, triggerRatio: 0.75, keepLastTurns: 6 });
+    context.pinTask({ role: 'user', content: [{ type: 'text', text: 'plan auth' }] });
+    const loop = new AgentLoop(
+      {
+        provider,
+        registry,
+        gate,
+        bus,
+        budget: new Budget({ maxIterations: 8 }, 'mock', { mock: { input: 1, output: 1 } }, Date.now()),
+        context,
+        signal: new AbortController().signal,
+        model: 'mock',
+        system: 'base',
+        maxOutputTokens: 1024,
+        workspaceRoot: workspace,
+        dryRun: false,
+        maxToolResultChars: 16_384,
+        contextBudget: 1_000_000,
+        planMode,
+        mission,
+      },
+      'manual',
+    );
+    await loop.run();
+
+    const deniedIds = events.filter((e): e is Extract<LoopEvent, { type: 'tool_denied' }> => e.type === 'tool_denied').map((e) => e.call.id);
+    assert.ok(deniedIds.includes('escape'), 'path traversal out of plans/ stays blocked');
+    assert.ok(deniedIds.includes('nonplan'), 'regular source writes stay blocked in plan mode');
+    assert.ok(!deniedIds.includes('planfile'), 'plans/*.md write is allowed in plan mode');
+    assert.equal(planMode.active, false, 'exit_plan_mode exited plan mode');
+    const exitReq = seenApprovals.find((r) => r.kind === 'plan_exit');
+    assert.ok(exitReq, 'plan_exit approval was requested');
+    assert.match(exitReq.preview, /Auth Hardening Plan/, 'approval dialog shows real plan title instead of {}');
+    assert.match(exitReq.preview, /Rotate session keys/, 'approval dialog shows parsed tasks');
+    assert.equal(mission.snapshot().phase, 'executing');
+    assert.deepEqual(mission.snapshot().tasks.map((t) => t.subject), ['Rotate session keys', 'Add rate limits']);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('/plan and /goal are live-safe mid-turn on both renderers', () => {
+  assert.equal(isLiveSafeSlash('/plan off', 'pi'), true);
+  assert.equal(isLiveSafeSlash('/goal clear', 'pi'), true);
+  assert.equal(isLiveSafeSlash('/plan off', 'ink'), true);
+  assert.equal(isLiveSafeSlash('/goal clear', 'ink'), true);
 });

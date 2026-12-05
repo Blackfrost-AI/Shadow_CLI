@@ -2512,7 +2512,10 @@ export class ShadowApp {
         this.previousTurnInputTokens = 0;
         this.previousTurnOutputTokens = 0;
         this.lastUsage = null;
-        this.opts.planMode?.exit();
+        if (this.opts.planMode?.active || this.opts.cfg.planMode) {
+          this.opts.planMode?.exit();
+          void saveGlobalConfig({ planMode: false });
+        }
         this.planMode = false;
         this.first = true;
         this.autocomplete?.setCommands(this.commandSpecs());
@@ -2597,8 +2600,18 @@ export class ShadowApp {
             return;
           }
           const had = this.mission?.active === true;
+          const hadPlan = this.opts.planMode?.active === true;
           this.mission = this.opts.mission.clear();
-          this.pushLine({ text: had ? '  Mission cleared.' : '  No mission active.', dimColor: true });
+          if (hadPlan || this.opts.cfg.planMode) {
+            this.opts.planMode?.exit();
+            this.planMode = false;
+            this.bumpState();
+            void saveGlobalConfig({ planMode: false });
+          }
+          const msg = had
+            ? hadPlan ? '  Mission cleared — plan mode off.' : '  Mission cleared.'
+            : hadPlan ? '  No mission active — plan mode off.' : '  No mission active.';
+          this.pushLine({ text: msg, dimColor: true });
           return;
         }
         if (!this.opts.mission) {
@@ -2617,6 +2630,8 @@ export class ShadowApp {
         // Missions start with an approved plan; drive the state object (the bus event updates
         // the HUD, so UI and truth cannot disagree — the /plan lesson).
         this.opts.planMode?.enter();
+        this.planMode = this.opts.planMode?.active ?? false;
+        this.bumpState();
         this.pushLine({ text: `Mission started: ${arg}`, color: C.purple });
         this.pushLine({
           text: '  Plan mode on — write the plan (plan_write, include tasks), then exit_plan_mode for approval.',
@@ -3003,10 +3018,13 @@ export class ShadowApp {
         if (want) {
           pm.enter();
           this.planMode = true;
+          this.bumpState();
           this.pushLine({ text: '  Plan mode on — reads free, writes held (/plan off to resume)', color: C.yellow });
         } else {
           pm.exit();
           this.planMode = false;
+          this.bumpState();
+          void saveGlobalConfig({ planMode: false });
           // Leaving plan restarts at the cautious end of the ring — same rule as Ink.
           this.autonomy = 'manual';
           this.loopRef?.setAutonomy('manual');
