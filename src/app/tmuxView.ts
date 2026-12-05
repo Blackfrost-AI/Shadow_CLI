@@ -5,6 +5,7 @@ import { approvalText } from '../util/approvalText.js';
 import { C } from '../tui/theme.js';
 import { style } from './ansi.js';
 import { panelRows } from './panel.js';
+import { printableText } from './overlayInput.js';
 
 /** An explicit user-operated view of the existing process, separate from Shadow model context. */
 export class TmuxView implements Component {
@@ -145,10 +146,11 @@ export class TmuxView implements Component {
     }
     if (this.direct) { this.remoteKeys(data); return; }
     if (this.searching) {
+      const ch = printableText(data);
       if (matchesKey(data, 'escape')) this.searching = false;
       else if (matchesKey(data, 'enter')) { this.findNext(); this.searching = false; }
       else if (matchesKey(data, 'backspace')) this.query = [...this.query].slice(0, -1).join('');
-      else if (!/[\x00-\x1f\x7f]/.test(data)) this.query = (this.query + data).slice(0, 200);
+      else if (ch) this.query = (this.query + ch).slice(0, 200);
       this.options.repaint(); return;
     }
     if (matchesKey(data, 'escape')) { this.options.close(); return; }

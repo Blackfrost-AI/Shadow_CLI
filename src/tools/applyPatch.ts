@@ -139,15 +139,53 @@ function matchAt(hay: string[], needle: string[], at: number, eq: EqFn): boolean
   return true;
 }
 
-/** Find `needle` as a contiguous run in `hay` at/after `start`, exact then whitespace-fuzzy. -1 if none. */
-export function seekSequence(hay: string[], needle: string[], start: number): number {
-  if (needle.length === 0) return start;
-  for (const eq of EQ) {
+/** Find `needle` as a contiguous run in `hay` at/after `start`, returning position + match tier. */
+function seekSequenceWithTier(hay: string[], needle: string[], start: number): { at: number; tier: number } {
+  if (needle.length === 0) return { at: start, tier: 0 };
+  for (let tier = 0; tier < EQ.length; tier++) {
+    const eq = EQ[tier]!;
     for (let i = Math.max(0, start); i + needle.length <= hay.length; i++) {
-      if (matchAt(hay, needle, i, eq)) return i;
+      if (matchAt(hay, needle, i, eq)) return { at: i, tier };
     }
   }
-  return -1;
+  return { at: -1, tier: -1 };
+}
+
+/** Find `needle` as a contiguous run in `hay` at/after `start`, exact then whitespace-fuzzy. -1 if none. */
+export function seekSequence(hay: string[], needle: string[], start: number): number {
+  return seekSequenceWithTier(hay, needle, start).at;
+}
+
+/** Compute uniform indent delta when a full-trim fuzzy match (`tier === 2`) aligned an indented block. */
+function computeIndentDelta(origLines: string[], hunkOldLines: string[]): { addPrefix: string; stripLen: number } | null {
+  let addPrefix: string | null = null;
+  let stripLen: number | null = null;
+  for (let k = 0; k < hunkOldLines.length; k++) {
+    const orig = origLines[k]!;
+    const hunk = hunkOldLines[k]!;
+    if (orig.trim() === '' || hunk.trim() === '') continue;
+    const origIndent = orig.match(/^[ \t]*/)?.[0] ?? '';
+    const hunkIndent = hunk.match(/^[ \t]*/)?.[0] ?? '';
+    if (origIndent.startsWith(hunkIndent)) {
+      const extra = origIndent.slice(hunkIndent.length);
+      if (stripLen !== null && stripLen > 0) return null;
+      if (addPrefix === null) addPrefix = extra;
+      else if (addPrefix !== extra) return null;
+      stripLen = 0;
+    } else if (hunkIndent.startsWith(origIndent)) {
+      const rm = hunkIndent.length - origIndent.length;
+      if (addPrefix !== null && addPrefix.length > 0) return null;
+      if (stripLen === null) stripLen = rm;
+      else if (stripLen !== rm) return null;
+      addPrefix = '';
+    } else {
+      return null;
+    }
+  }
+  if ((addPrefix && addPrefix.length > 0) || (stripLen && stripLen > 0)) {
+    return { addPrefix: addPrefix ?? '', stripLen: stripLen ?? 0 };
+  }
+  return null;
 }
 
 export type ApplyResult = { ok: true; content: string } | { ok: false; error: string };
@@ -180,11 +218,14 @@ export function applyHunks(content: string, hunks: Hunk[]): ApplyResult {
       continue;
     }
 
-    const at = seekSequence(lines, oldLines, cursor);
+    const { at, tier } = seekSequenceWithTier(lines, oldLines, cursor);
     if (at === -1) {
       const ctx = oldLines.slice(0, 3).join(' / ');
       return { ok: false, error: `could not locate context to patch (near: ${JSON.stringify(ctx)})` };
     }
+    // When full-trim fuzzy matching (`tier === 2`) aligned an indented block, shift added lines by
+    // the uniform leading-whitespace delta so Python/YAML/indented code doesn't lose indentation.
+    const indentDelta = tier === 2 ? computeIndentDelta(lines.slice(at, at + oldLines.length), oldLines) : null;
     // Rebuild the region: keep ORIGINAL context lines verbatim (preserve their whitespace),
     // drop removed lines, insert added lines. Only the +/- deltas change the file.
     const seg: string[] = [];
@@ -192,7 +233,17 @@ export function applyHunks(content: string, hunks: Hunk[]): ApplyResult {
     for (const hl of hunk.lines) {
       if (hl.type === 'context') seg.push(lines[p++]!);
       else if (hl.type === 'remove') p++;
-      else seg.push(hl.text);
+      else {
+        let addedText = hl.text;
+        if (indentDelta && addedText.trim() !== '') {
+          if (indentDelta.addPrefix) addedText = indentDelta.addPrefix + addedText;
+          else if (indentDelta.stripLen > 0 && /^[ \t]+/.test(addedText)) {
+            const lead = addedText.match(/^[ \t]*/)?.[0] ?? '';
+            addedText = addedText.slice(Math.min(indentDelta.stripLen, lead.length));
+          }
+        }
+        seg.push(addedText);
+      }
     }
     lines.splice(at, oldLines.length, ...seg);
     cursor = at + seg.length;
@@ -282,7 +333,7 @@ export const applyPatch: Tool<ApplyPatchInput, ApplyPatchData> = {
         if (!pending.has(abs) && ctx.readTracker && !ctx.readTracker.hasSeen(abs)) {
           return F(
             'read_required',
-            'You must use the read_file tool on this file before deleting it. (Exact string match alone is not sufficient — read it in this conversation first.)',
+            `You must use the read_file tool on "${op.path}" before deleting it. (Exact string match alone is not sufficient — read it in this conversation first.)`,
           );
         }
         actions.push({ kind: 'delete', abs, rel: op.path });
@@ -309,7 +360,7 @@ export const applyPatch: Tool<ApplyPatchInput, ApplyPatchData> = {
           if (ctx.readTracker && !ctx.readTracker.hasSeen(abs)) {
             return F(
               'read_required',
-              'You must use the read_file tool on this file before patching it. (Exact string match alone is not sufficient — read it in this conversation first.)',
+              `You must use the read_file tool on "${op.path}" before patching it. (Exact string match alone is not sufficient — read it in this conversation first.)`,
             );
           }
           const guard = ctx.readTracker?.check(abs);

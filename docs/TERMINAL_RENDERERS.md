@@ -5,8 +5,8 @@ conversation, a pinned composer and a compact status bar. Session activity sits 
 of the footer; task, agent, context and cost totals sit on the right as space allows. There
 is no sidebar. Use `/tasks`, `/agents`, `/context` and `/cost` for details; the workspace
 path remains in the header. Normal exit restores the complete conversation to the main
-terminal buffer. A saved theme is respected; new installations start with the ice palette
-(`/theme snowfall`).
+terminal buffer. A saved theme is respected; new installations start with the true-black Shadow
+palette (`/theme shadow`).
 
 From a source checkout, run `npm run build`, then `npm start`. Installed builds use `shadow`.
 

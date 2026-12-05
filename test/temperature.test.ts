@@ -37,10 +37,10 @@ async function drain(provider: Provider, req: CompletionRequest): Promise<void> 
   }
 }
 
-test('temperature config defaults to 1.0 and accepts the inclusive 0..2 range', () => {
+test('temperature config is unset by default so self-hosted servers govern sampling, and accepts the inclusive 0..2 range', () => {
   const workspace = mkdtempSync(join(tmpdir(), 'shadow-temperature-config-'));
   try {
-    assert.equal(loadConfig(workspace).temperature, 1.0);
+    assert.equal(loadConfig(workspace).temperature, undefined);
 
     for (const value of [0, 0.35, 1, 2]) {
       writeFileSync(join(workspace, 'shadow.config.json'), JSON.stringify({ temperature: value }));
@@ -206,8 +206,8 @@ test('Chat Completions emits temperature only when the provider proves it is sel
   );
   assert.equal(
     buildOpenAIBody(request('qwen3-coder'), 'qwen3-coder', true, { selfHosted: true }).temperature,
-    1.0,
-    'direct local probes without a config-bearing loop still get the documented default',
+    undefined,
+    'unset temperature is omitted so the self-hosted server generation_config governs sampling',
   );
 });
 

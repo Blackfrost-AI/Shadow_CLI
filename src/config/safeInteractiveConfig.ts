@@ -50,10 +50,14 @@ export function parseSafeConfig(
       : { ok: false, message: 'costWarnUSD must be a positive number (e.g. 5).' };
   }
   if (safeKey === 'temperature') {
+    const normalized = raw.trim().toLowerCase();
+    if (['default', 'unset', 'none', 'auto'].includes(normalized)) {
+      return { ok: true, key: safeKey, value: undefined };
+    }
     const value = Number(raw);
     return Number.isFinite(value) && value >= 0 && value <= 2
       ? { ok: true, key: safeKey, value }
-      : { ok: false, message: 'temperature must be a number from 0 to 2 (default 1.0).' };
+      : { ok: false, message: 'temperature must be a number from 0 to 2, or "default" to use server defaults.' };
   }
   if (safeKey === 'maxOutputTokens') {
     const value = Number(raw);
@@ -67,7 +71,8 @@ export function parseSafeConfig(
     : { ok: false, message: `${safeKey} must be a non-negative integer.` };
 }
 
-/** Keep the documented default visibly `1.0` while preserving useful fractional precision. */
-export function formatTemperature(value: number): string {
+/** Keep integer values visibly `1.0` while preserving useful fractional precision (or 'server default' when unset). */
+export function formatTemperature(value: number | undefined): string {
+  if (value === undefined) return 'server default';
   return Number.isInteger(value) ? value.toFixed(1) : String(value);
 }

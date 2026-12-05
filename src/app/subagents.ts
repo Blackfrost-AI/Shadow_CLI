@@ -13,12 +13,15 @@ import { C } from '../tui/theme.js';
 import { RESET, fgAnsi } from './ansi.js';
 import { fitLines } from './cells.js';
 
-/** The palette slots the structured colorIndex maps onto (deterministic, from subagentColorIndex). */
-const PALETTE = [C.cyan, C.purple, C.yellow, C.green, C.red];
+/** Live palette slots the structured colorIndex maps onto (reads C at render time so /theme updates live). */
+function palette(): readonly string[] {
+  return [C.cyan, C.purple, C.yellow, C.green, C.red];
+}
 
 /** Glyphs carry the shape cue; running rows get the bright tier, finished rows dim. */
 function lineToAnsi(l: SubAgentPanelLine): string {
-  const color = l.colorIndex >= 0 ? PALETTE[l.colorIndex % PALETTE.length] : undefined;
+  const pal = palette();
+  const color = l.colorIndex >= 0 ? pal[l.colorIndex % pal.length] : undefined;
   const prefix =
     l.kind === 'agent' || l.kind === 'summary' || l.kind === 'header'
       ? fgAnsi(l.running ? C.accent : C.dim)
@@ -56,16 +59,16 @@ export class SubAgentsCell implements Component {
     const sig = agents
       .map(
         (a) =>
-          `${a.taskId}:${a.done ? 1 : 0}:${a.queued ? 1 : 0}:${a.tool ?? ''}:${a.toolUseCount}:${
+          `${a.taskId}:${a.done ? 1 : 0}:${a.queued ? 1 : 0}:${a.tool ?? ''}:${a.toolUseCount}:${a.iteration ?? 0}/${a.maxIterations ?? 0}:${
             a.inputTokens + a.outputTokens
-          }`,
+          }:${C.cyan}:${C.accent}`,
       )
       .sort()
       .join('|');
     if (this.cachedLines && this.cachedWidth === width && this.cachedSig === sig) return this.cachedLines;
 
     const maxRows = Math.min(SUBAGENT_PANEL_MAX_ROWS, Math.max(1, Math.floor(this.getRows() / 4)));
-    const lines = renderSubAgentPanel(agents, maxRows, PALETTE.length);
+    const lines = renderSubAgentPanel(agents, maxRows, palette().length);
     const out = ['', ...lines.map(lineToAnsi)];
     this.cachedWidth = width;
     this.cachedSig = sig;

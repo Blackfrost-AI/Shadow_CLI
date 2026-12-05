@@ -7,6 +7,89 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [13.0.0] — 2026-12-04
+
+### Added
+
+- **In-stream repetition loop breaker (`src/provider/streamLoopBreaker.ts`, `src/provider/stream.ts`, `src/provider/responses.ts`, `src/provider/fallback.ts`).**
+  Added an O(1)-amortized in-flight detector for runaway JSON escape sequences (`tool_args`),
+  exact periodic block loops, and `<think>` hesitation loops (while ignoring decorative table
+  separators). Immediately aborts GPU generation via per-attempt `AbortController`, bypasses
+  non-stream fallback, prevents unintended endpoint failover (`repetition_loop` in
+  `STALL_CLASS_CODES`), and surfaces a clean actionable error.
+- **1M self-hosted context auto-scaling & explicit sampling controls (`src/config.ts`, `src/util/contextBudget.ts`, `src/gguf.ts`, `src/agent/bootstrap.ts`, `src/app/modelSwitch.ts`).**
+  Added optional `topP`, `presencePenalty`, and `repetitionPenalty` knobs; made `temperature`
+  optional so self-hosted servers' own `generation_config.json` governs sampling unless explicitly
+  overridden. Extended `detectServerContextWindow` to probe `/models`, `/props`, and `/v1/models`
+  with auth/extra headers for both local and remote `selfHosted: true` endpoints and auto-scale
+  unpinned context budgets up to 1M tokens.
+- **Pi-TUI 1.8.0 parity primitives (`src/tui/approvalDiff.ts`, `src/app/overlayInput.ts`, `src/app/liveTools.ts`, `src/app/appHelpers.ts`).**
+  Upgraded `@earendil-works/pi-tui` from `^0.85.1` to `^1.8.0`. Added inline unified diffs inside
+  fullscreen permission dialogs, Kitty CSI-u & mouse-wheel support across every overlay, a parallel
+  `LiveToolTracker` (with `tool_call_partial` and throttled `shell_output` tail), a 2s-TTL
+  `OpsHudCache` (eliminating the per-frame SQLite hot loop), OSC progress & program-status
+  reporting, terminal color-scheme sync, and argv-safe external editor launch.
+- **Live sub-agent iteration telemetry (`src/agent/events.ts`, `src/tools/agentTool.ts`, `src/app/subagents.ts`, `src/tui/subagentPanel.ts`).**
+  Emits `subagent_progress` (`iter N/M`) into the live sub-agent panel, stamps explicit terminal
+  `"NO LONGER RUNNING — do NOT wait or poll"` notices into `<task-notification>` payloads, and
+  cancels active sub-agents cleanly on session close (`cancel_subagent: '*'`).
+- **Regression test suite (`test/v12-deep-upgrade.test.ts`).**
+  Added 19 targeted unit and integration tests covering Waves 1–5.
+
+### Changed
+
+- **Pure Shadow branding & default theme (`src/tui/wordmark.ts`, `src/tui/brand.ts`, `src/tui/theme.ts`, `src/config.ts`, `src/app/app.ts`, `src/onboard/ui.ts`).**
+  Replaced the narrow-terminal radial snowflake fallback with a crisp 3-row box-drawing `SHADOW`
+  compact banner and `✦ shadow` compact mark; switched default theme to true-black `shadow`
+  (retaining `/theme snowfall` as an optional palette for backward compatibility).
+- **KV prefix caching & turn-scoped reasoning replay (`src/provider/openai.ts`, `src/provider/responses.ts`, `src/tools/registry.ts`, `src/agent/context.ts`).**
+  Enabled `promptCaching = true` on OpenAI Chat Completions and Responses adapters, delivered
+  `systemVolatileSuffix` on the trailing message without breaking Jinja `last_user_idx`, cached
+  monotonic append-only `ToolRegistry.toSchemas()`, defaulted `reasoningRoundtrip` to `'turn'` with
+  wire-observed self-hosted reasoning capture/replay for aliased models, coalesced consecutive
+  `user` messages, honored `req.toolChoice`, and added per-turn `call_0` pairing +
+  hysteresis-batched `microcompact()`.
+- **Patched session delta snapshots & zero-bloat persistence (`src/state/session.ts`, `src/state/rewind.ts`, `src/app/workCenter.ts`, `src/index.ts`, `src/agent/busListeners.ts`).**
+  In-place `microcompact()` edits now emit compact `patched` delta records with strict no-op
+  deduplication instead of rewriting full multi-MB transcripts. Decoupled `WorkCenter` from JSONL
+  `stateOwners` (hydrating from `.work.json`), silenced main-loop tool wakeups, capped retained
+  terminal items at 200 and `_subAgentTasks` at 100, and switched `listRewindableTurns()` to
+  incremental reads.
+- **Tool layer & rendering ergonomics (`src/tools/runShell.ts`, `src/tools/bgShell.ts`, `src/tools/shellLog.ts`, `src/tools/readFile.ts`, `src/tools/multiEdit.ts`, `src/tools/applyPatch.ts`, `src/util/diff.ts`, `src/util/markdown.ts`, `src/util/termImage.ts`, `src/util/clipboard.ts`).**
+  Added `headTailClamp()` (25% head + 75% tail + log path) and shell log pruning (200 newest),
+  bounded windowed `read_file` up to 100 MB with zero-alloc newline scanning, `nearestMatch()`
+  hints in `multi_edit`, indentation-preserving `EQ[2]` fuzzy patches, prefix/suffix stripping
+  before LCS cap in `diffLines`, intra-word `snake_case` protection + link metadata preservation in
+  `markdown.ts`, Kitty `f=100,t=d` image display, and `WAYLAND_DISPLAY`-gated clipboard with 2s
+  timeout.
+- **Cold startup latency & minified standalone binaries (`src/index.ts`, `scripts/build-binary.sh`).**
+  Lazy-loaded React/Ink (`./tui.js` only on `--renderer ink`) plus `onboard`, `web`, `doctor`,
+  `acp`, `chatExport`, and `claudeImport`; added early exit for bare `--version`/`--help`; enabled
+  `--minify` in Bun standalone builds (`-6.22 MB`, `0.11s` cold `--version`).
+
+### Fixed
+
+- **Sub-agent reviewer completion & salvage races (`src/tools/agentTool.ts`, `src/agent/steerQueue.ts`, `src/agent/loop.ts`).**
+  Removed premature `finishArtifact('failed')` before `await runPromise` on steer-promoted
+  background sub-agents, raised `salvageFinalAnswer` `maxOutputTokens` from `2048` to `8192`
+  (`effort: 'low'`), excluded wake lines from `queuedAhead()`, emitted `subagent_usage` on errors,
+  `.unref()`'d retry timers, and capped consecutive `pause_turn` rounds at 8.
+- **Explicit shell abort & background cleanup (`src/tools/runShell.ts`, `src/tools/bgShell.ts`).**
+  Explicit `Esc`/`Ctrl+C` now kills the foreground process group and returns `aborted` (promoting
+  to background only on `user_steer`), fixed `stopTails()` leak in `graceResolve()`, and added 3s
+  `SIGTERM → SIGKILL` escalation on background shells.
+- **Transport & tool-JSON bugs (`src/provider/stream.ts`, `src/provider/toolJson.ts`, `src/provider/nonStream.ts`).**
+  Fixed `parseToolArgs` repair so Python `True`/`False`/`None` and trailing commas inside code
+  strings are never corrupted; fixed `reasoning_content: ""` shadowing `reasoning`; mapped
+  `content_filter`/`refusal` stop reasons; bounded SSE error body reads (256 KiB / 15s); prevented
+  keepalive comments from masking dead streams; guarded dynamic output-cap discovery against
+  remaining context.
+- **TUI focus, rendering & parity bugs (`src/app/app.ts`, `src/app/activity.ts`, `src/app/cells.ts`, `src/tui/gate.ts`, `src/tui/flatten.ts`).**
+  Fixed pre-aborted `InteractiveGate` deadlock, `--yolo` `AutoApproveGate`, `ActivityPanel` 4-char
+  wrap deletion bug, live theme palette updates in `SubAgentsCell`/`ToastCell`, dead OSC 11
+  background probe on default configs, `Esc` autocomplete handling, busy slash queueing, overlay
+  focus restoration, and O(run_len) tail tool-run updates.
+
 ## [12.1.1] — 2026-12-04
 
 ### Fixed

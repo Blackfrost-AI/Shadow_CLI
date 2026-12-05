@@ -294,7 +294,7 @@ export class TerminalOnboardUI implements OnboardUI {
     private terminal: Terminal = new ProcessTerminal(),
     theme?: string,
   ) {
-    applyTheme(theme ?? 'snowfall');
+    applyTheme(theme ?? 'shadow');
     this.tui = new TuiAltScreen(terminal, false, undefined, { mouse: false });
     this.view = new OnboardScreen(
       () => this.tui.requestRender(),

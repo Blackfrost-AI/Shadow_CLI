@@ -65,6 +65,7 @@ TARGET_ARGS=()
 echo "→ compiling v$VERSION ${TARGET:+($TARGET) }→ $OUT"
 "$BUN" build ./src/index.ts \
   --compile \
+  --minify \
   ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
   --define "process.env.SHADOW_BUILD_VERSION=\"$VERSION\"" \
   --outfile "$OUT"

@@ -695,6 +695,20 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   let startBaseUrl = resolvedBaseUrl;
   let startApiKey = apiKey;
 
+  // Treat default 128k (including configInit's stock seed) as auto-scalable unless explicitly passed via CLI or set to a custom ceiling.
+  const explicitContextBudget =
+    flags.contextBudget != null ||
+    ((cfg.explicitKeys?.includes('contextBudget') ?? false) && cfg.contextBudget !== 128_000);
+  const selfHostedPreLaunch = resolveStartSelfHosted({
+    provider: startProvider,
+    baseUrl: startBaseUrl,
+    baseUrlOverridden: flags.baseUrl != null,
+    entrySelfHosted: activeModelEntry?.selfHosted,
+    entryBaseUrl: activeModelEntry?.baseUrl,
+    entrySelected: opts.lastPicked != null,
+    configSelfHosted: cfg.selfHosted,
+  });
+
   // Local .gguf/MLX model: the caller launches the server (the CLI path offers an interactive
   // `brew install`), then we connect to it.
   const local = await opts.launchLocalServer(activeModelEntry, offline);
@@ -702,28 +716,32 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     startProvider = local.provider;
     startBaseUrl = local.baseUrl;
     startApiKey = local.apiKey;
-    const budget = clampLocalContextBudget(cfg.contextBudget, local.ctxWindow);
+    const budget = clampLocalContextBudget(cfg.contextBudget, local.ctxWindow, { explicit: explicitContextBudget });
     cfg = {
       ...cfg,
       contextBudget: budget,
       keepLastTurns: keepLastTurnsForBudget(budget, cfg.keepLastTurns),
       summarizeTriggerRatio: triggerRatioForBudget(budget, cfg.summarizeTriggerRatio),
     };
-  } else if (isLocalBaseUrl(resolvedBaseUrl)) {
-    // OpenAI-compatible local URL without a managed launcher: ask the running server instead of
-    // making every model share an invented window. Explicit preset metadata is the fallback.
+  } else if (resolvedBaseUrl && (isLocalBaseUrl(resolvedBaseUrl) || (startProvider === 'openai' && selfHostedPreLaunch))) {
+    // OpenAI-compatible local or self-hosted URL without a managed launcher: ask the running server
+    // instead of locking 256k/1M servers to a 128k default. Explicit preset metadata is the fallback.
     const ctxWindow =
       auto.contextWindow ??
-      (await detectServerContextWindow(resolvedBaseUrl!)) ??
+      (await detectServerContextWindow(resolvedBaseUrl, {
+        apiKey: startApiKey,
+        extraHeaders: providerCred.extraHeaders,
+        model: wireModel,
+      })) ??
       configuredContextWindow(activeModelEntry);
     cfg = {
       ...cfg,
-      contextBudget: clampLocalContextBudget(cfg.contextBudget, ctxWindow),
+      contextBudget: clampLocalContextBudget(cfg.contextBudget, ctxWindow, { explicit: explicitContextBudget }),
     };
     cfg.keepLastTurns = keepLastTurnsForBudget(cfg.contextBudget, cfg.keepLastTurns);
     cfg.summarizeTriggerRatio = triggerRatioForBudget(cfg.contextBudget, cfg.summarizeTriggerRatio);
   } else if (activeModelEntry?.contextWindow) {
-    const budget = clampLocalContextBudget(cfg.contextBudget, activeModelEntry.contextWindow);
+    const budget = clampLocalContextBudget(cfg.contextBudget, activeModelEntry.contextWindow, { explicit: explicitContextBudget });
     cfg = {
       ...cfg,
       contextBudget: budget,

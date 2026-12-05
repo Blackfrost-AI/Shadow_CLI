@@ -176,11 +176,16 @@ export function* eventsFromOpenAICompletion(
   // carried tool calls (see the stopReason guard near the end).
   const toolCalls = message?.tool_calls ?? [];
   if (message) {
-    const reasoningField = typeof message.reasoning_content === 'string'
-      ? 'reasoning_content'
-      : typeof message.reasoning === 'string'
-        ? 'reasoning'
-        : undefined;
+    const reasoningField =
+      typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0
+        ? 'reasoning_content'
+        : typeof message.reasoning === 'string' && message.reasoning.length > 0
+          ? 'reasoning'
+          : typeof message.reasoning_content === 'string'
+            ? 'reasoning_content'
+            : typeof message.reasoning === 'string'
+              ? 'reasoning'
+              : undefined;
     const reasoning = reasoningField ? message[reasoningField] : undefined;
     if (typeof reasoning === 'string' && reasoning) {
       yield { type: 'thinking', delta: reasoning };
@@ -188,7 +193,9 @@ export function* eventsFromOpenAICompletion(
     }
 
     if (typeof message.content === 'string' && message.content) {
-      const structuredReasoning = capabilities?.reasoning !== 'interleaved' &&
+      const structuredReasoning =
+        capabilities?.reasoning !== 'interleaved' &&
+        capabilities?.reasoning !== 'inline' &&
         (reasoningField !== undefined || message.reasoning_content === null || message.reasoning === null);
       if (!splitInline || structuredReasoning) {
         yield { type: 'text', delta: message.content };
@@ -272,9 +279,10 @@ function mapAnthropicStop(reason: string): StopReason {
       return 'max_tokens';
     case 'pause_turn':
       return 'pause_turn';
+    case 'refusal':
+      return 'refusal';
     case 'end_turn':
     case 'stop_sequence':
-    case 'refusal':
     default:
       return 'end_turn';
   }
@@ -286,8 +294,9 @@ function mapOpenAIFinishLocal(reason: string): StopReason {
       return 'tool_use';
     case 'length':
       return 'max_tokens';
-    case 'stop':
     case 'content_filter':
+      return 'refusal';
+    case 'stop':
     default:
       return 'end_turn';
   }

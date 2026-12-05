@@ -40,10 +40,10 @@ export interface ProviderOptions {
   firstByteTimeoutMs?: number;
   /** SSE retry ceiling for 5xx / connection-reset storm suppression. */
   streamRetries?: number;
-  /** F06-08: reasoning round-trip mode from config. 'last' (default) replays preserved
-   *  provider reasoning only on the newest qualifying assistant turn; 'none' disables the
-   *  round trip entirely. */
-  reasoningRoundtrip?: 'last' | 'none';
+  /** F06-08: reasoning round-trip mode from config. 'turn' (default) replays preserved
+   *  provider reasoning within the current user turn's tool trajectory (KV-cache friendly);
+   *  'last' replays only on the newest qualifying assistant turn; 'none' disables capture+replay. */
+  reasoningRoundtrip?: 'turn' | 'last' | 'none';
 }
 
 /**

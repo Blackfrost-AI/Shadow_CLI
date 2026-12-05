@@ -85,6 +85,9 @@ export class Context {
    * death spiral on small local windows.
    */
   private rearmAtTokens = 0;
+  /** Hysteresis floor for microcompaction so it reclaims in clean batches instead of mutating
+   *  history (and busting KV prefix cache) on every single turn once above 70%. */
+  private microcompactRearmAtTokens = 0;
   /**
    * F06-12 estimation cache. `provider.estimateTokens` re-stringifies every tool input
    * (JSON.stringify on every tool_use block) on EACH call, and a single turn calls it several
@@ -369,22 +372,29 @@ export class Context {
   microcompact(provider: Provider, spillBody?: SpillBody): boolean {
     if (!this.microcompactOn) return false;
     const gate = this.opts.contextBudget * Math.min(this.microcompactRatio, this.opts.triggerRatio);
-    if (this.estimateTokens(provider) <= gate) return false;
+    const est = this.estimateTokens(provider);
+    if (est <= gate) return false;
+    if (this.microcompactRearmAtTokens > 0 && est < this.microcompactRearmAtTokens) return false;
 
     const cutoff = this.msgs.length - MICROCOMPACT_KEEP_RECENT;
     if (cutoff <= this.pinnedPrefix) return false;
 
-    // A tool_result carries only a toolCallId; the originating tool NAME lives on the matching
-    // tool_use block in an earlier assistant turn. Map id → name so we clear only reproducible
-    // read-only output.
-    const toolNameById = new Map<string, string>();
-    for (const m of this.msgs) {
-      for (const b of m.content) if (b.type === 'tool_use') toolNameById.set(b.id, b.name);
-    }
-
+    // Resolve each tool_result's toolCallId against the NEAREST preceding assistant turn's
+    // tool_use blocks (per-turn positional pairing), so positional IDs like `call_0` emitted by
+    // local/OpenAI-compat servers across multiple turns never collide across tools.
     let cleared = false;
-    for (let i = this.pinnedPrefix; i < cutoff; i++) {
+    const activeTurnTools = new Map<string, string>();
+    for (let i = 0; i < cutoff; i++) {
       const m = this.msgs[i]!;
+      if (m.role === 'assistant') {
+        const uses = m.content.filter((b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use');
+        if (uses.length > 0) {
+          activeTurnTools.clear();
+          for (const u of uses) activeTurnTools.set(u.id, u.name);
+        }
+        continue;
+      }
+      if (i < this.pinnedPrefix) continue;
       if (!m.content.some((b) => b.type === 'tool_result')) continue;
       let changed = false;
       const content = m.content.map((b) => {
@@ -394,7 +404,7 @@ export class Context {
         // output: …]`) is ALREADY reclaimed; re-clearing it would spill the sentinel text over
         // the original full body. Legacy exact sentinels from resumed sessions match too.
         if (isReclaimedContent(b.content)) return b;
-        const name = toolNameById.get(b.toolCallId);
+        const name = activeTurnTools.get(b.toolCallId);
         if (!name || !MICROCOMPACTABLE_TOOLS.has(name)) return b;
         changed = true;
         // Clear ONLY the body; type/toolCallId/ok/position are preserved for the healer.
@@ -412,6 +422,11 @@ export class Context {
       // is not floored at the stale pre-clear value (every sibling reclaim path does this; the
       // missing reset made maybeSummarize run the full summarizer on already-shrunk history).
       this.lastActualTokens = 0;
+      const after = this.estimateTokens(provider);
+      // Batch microcompaction with hysteresis when post-clear tokens stay above `gate`: wait for
+      // meaningful growth (~8% of budget) before mutating prefix messages again so KV cache hits.
+      const batchGap = Math.max(4_000, Math.floor(this.opts.contextBudget * 0.08));
+      this.microcompactRearmAtTokens = after > gate ? after + batchGap : 0;
     }
     return cleared;
   }
@@ -455,7 +470,7 @@ export class Context {
    * A message whose content would become empty gets a text placeholder instead — providers reject
    * empty assistant turns. Returns true when anything was reclaimed.
    */
-  shrinkForOverflow(): boolean {
+  shrinkForOverflow(spillBody?: SpillBody): boolean {
     let lastAssistant = -1;
     for (let i = this.msgs.length - 1; i >= 0; i--) {
       if (this.msgs[i]!.role === 'assistant') {
@@ -470,9 +485,10 @@ export class Context {
         if (b.type !== 'tool_result') return b;
         if (b.content.length <= OVERFLOW_TOOL_RESULT_CAP) return b;
         changed = true;
+        const loc = safeSpill(spillBody, 'tool', b.toolCallId, b.content);
         return {
           ...b,
-          content: `${envelopeSafeSlice(b.content, OVERFLOW_TOOL_RESULT_CAP)}\n…[truncated for overflow recovery]`,
+          content: `${envelopeSafeSlice(b.content, OVERFLOW_TOOL_RESULT_CAP)}\n…[truncated for overflow recovery${loc ? ` — full output: ${loc}` : ''}]`,
         };
       });
       if (i !== lastAssistant && content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking')) {
@@ -646,11 +662,25 @@ export class Context {
     // must keep the newest Qwen turn — stripping it because Kimi's is newer would permanently
     // lose the Qwen continuation thread.
     {
+      let lastRealUserIdx = -1;
+      for (let i = this.msgs.length - 1; i >= 0; i--) {
+        const mm = this.msgs[i]!;
+        const isToolOnly = mm.content.some((b) => b.type === 'tool_result') && !mm.content.some((b) => b.type === 'text' || b.type === 'image');
+        if (mm.role === 'user' && !mm.synthetic && !isToolOnly) {
+          lastRealUserIdx = i;
+          break;
+        }
+      }
       const keptModels = new Set<string>();
       let strippedReasoning = false;
       for (let i = this.msgs.length - 1; i >= 0; i--) {
         const m = this.msgs[i]!;
         if (m.role !== 'assistant' || !m.providerReasoning?.text) continue;
+        // Preserve all reasoning inside the active user turn (supports 'turn' roundtrip mode).
+        if (i > lastRealUserIdx) {
+          keptModels.add(m.providerReasoning.model);
+          continue;
+        }
         const model = m.providerReasoning.model;
         if (keptModels.has(model)) {
           delete m.providerReasoning; // in-place mutation of a KEPT message
@@ -675,13 +705,14 @@ export class Context {
       toSummarize.map((m) => `${m.role}: ${m.content.map(blockText).join(' ')}`),
       SUMMARIZER_OLD_CAP,
     );
-    // CURRENT WORK lives overwhelmingly in the tail we keep. The old implementation hid this
-    // from the summarizer while demanding CURRENT WORK/NEXT STEP, forcing it to invent a stale
-    // continuation from the oldest slice. Show the tail with an explicit "retained" label.
-    const recentTranscript = this.msgs
-      .slice(end)
-      .map((m) => `${m.role}: ${m.content.map(blockText).join(' ')}`)
-      .join('\n');
+    // CURRENT WORK lives overwhelmingly in the tail we keep. Cap recentTranscript too so a
+    // session with giant tool outputs in the tail cannot overflow the summarizer's own request.
+    const recentTranscript = capTranscript(
+      this.msgs
+        .slice(end)
+        .map((m) => `${m.role}: ${m.content.map(blockText).join(' ')}`),
+      48_000,
+    );
 
     const objectiveBlock =
       allInstructions.length > 0
@@ -692,6 +723,7 @@ export class Context {
       : '';
 
     let summary = '';
+    let streamError = '';
     try {
       countCtx?.beforeCompact?.();
       for await (const ev of provider.send({
@@ -734,6 +766,7 @@ export class Context {
         temperature: countCtx?.temperature,
       })) {
         if (ev.type === 'text') summary += ev.delta;
+        else if (ev.type === 'error' && ev.message) streamError = ev.message;
       }
     } catch (e) {
       // F04-11: the summarizer round trip failed. An abort is a user action, not a failure —
@@ -754,7 +787,9 @@ export class Context {
     if (signal?.aborted) return false;
     // An EMPTY summary is a failure too (a model that emitted nothing reclaimed nothing).
     if (!summary.trim()) {
-      this.lastFailureReason = 'summarizer returned an empty summary';
+      this.lastFailureReason = streamError
+        ? `summarizer stream error: ${streamError}`
+        : 'summarizer returned an empty summary';
       return this.truncateLocally(provider, end, trigger, countCtx?.spillBody);
     }
 
@@ -801,10 +836,11 @@ export class Context {
 
     // Keep recent messages; trim fat tool_result bodies so a single compact actually frees room
     // (otherwise rearm hysteresis is the only thing preventing thrash).
-    const kept = this.msgs.slice(end).map(trimKeptMessage);
+    const kept = this.msgs.slice(end).map((m) => trimKeptMessage(m, countCtx?.spillBody));
     this.msgs = [objectiveMsg, progressMsg, ...kept];
     this.pinnedPrefix = 1; // only the objective carrier is protected
     this.lastActualTokens = 0;
+    this.microcompactRearmAtTokens = 0;
     this.estimateDirty = true; // F06-12: history replaced
 
     // Rearm hysteresis only when compact clearly freed room under the trigger.
@@ -1168,15 +1204,25 @@ function mergeInstructions(primary: string[], secondary: string[]): string[] {
  *  open envelope in the context, exactly the gap a forged bare END inside it needs to read as
  *  "outside". envelopeSafeSlice keeps a prefix whose envelopes still close, and drops an envelope
  *  wholesale when its END would not fit. */
-function trimKeptMessage(m: Message): Message {
+function safeSpill(spillBody: SpillBody | undefined, toolName: string, toolCallId: string, body: string): string | null {
+  if (!spillBody) return null;
+  try {
+    return spillBody(toolName, toolCallId, body);
+  } catch {
+    return null;
+  }
+}
+
+function trimKeptMessage(m: Message, spillBody?: SpillBody): Message {
   let changed = false;
   const content = m.content.map((b) => {
     if (b.type !== 'tool_result') return b;
     if (b.content.length <= KEPT_TOOL_RESULT_CAP) return b;
     changed = true;
+    const loc = safeSpill(spillBody, 'tool', b.toolCallId, b.content);
     return {
       ...b,
-      content: `${envelopeSafeSlice(b.content, KEPT_TOOL_RESULT_CAP)}\n…[truncated after compact]`,
+      content: `${envelopeSafeSlice(b.content, KEPT_TOOL_RESULT_CAP)}\n…[truncated after compact${loc ? ` — full output: ${loc}` : ''}]`,
     };
   });
   return changed ? { ...m, content } : m;

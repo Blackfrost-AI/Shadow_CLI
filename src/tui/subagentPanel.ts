@@ -20,6 +20,9 @@ export interface SubAgentView {
   /** F06-10: true while the agent waits for a session concurrency slot (semaphore). Cleared by
    *  the admission re-announcement, which re-registers this taskId. */
   queued?: boolean;
+  /** Live iteration progress (1-based) and configured cap, emitted on each subagent turn. */
+  iteration?: number;
+  maxIterations?: number;
   /** Set once subagent_end arrives; the entry lingers (bg) until the next user turn clears it. */
   done?: boolean;
   ok?: boolean;
@@ -75,6 +78,9 @@ function agentStatus(a: SubAgentView): string {
 function counters(a: SubAgentView): string {
   const toks = a.inputTokens + a.outputTokens;
   const parts: string[] = [];
+  if (a.iteration != null && a.maxIterations != null && a.maxIterations > 0) {
+    parts.push(`iter ${a.iteration}/${a.maxIterations}`);
+  }
   if (a.toolUseCount > 0) parts.push(plural(a.toolUseCount, 'tool'));
   if (toks > 0) parts.push(`${formatTokens(toks)} tok`);
   return parts.length ? ` · ${parts.join(' · ')}` : '';

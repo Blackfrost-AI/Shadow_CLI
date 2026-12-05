@@ -923,7 +923,7 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           { text: `${currentRef.current.provider}/${currentRef.current.model}`, color: C.cyan },
           { text: `endpoint: ${connection?.kind === 'claude-code' ? 'official Claude Code account service' : baseUrl || '(provider default)'}`, dimColor: true },
           ...(target.selfHosted
-            ? [{ text: `temperature: ${formatTemperature(opts.cfg.temperature ?? 1.0)} · self-hosted sampling`, dimColor: true }]
+            ? [{ text: `temperature: ${formatTemperature(opts.cfg.temperature)} · self-hosted sampling`, dimColor: true }]
             : []),
           { text: connection ? 'auth: subscription connection configured (sign-in not checked)' : `auth: api key ${hasApiKey ? 'present' : 'missing'} · bearer ${hasAuthToken ? 'present' : 'missing'}`, dimColor: true },
           { text: `configured credential source: ${source}`, dimColor: true },
@@ -2013,7 +2013,7 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           // (same rule as formatUsage in the status strip).
           { text: `context ${pct}% of ${opts.cfg.contextBudget.toLocaleString()} · ${u ? (u.inputTokens + u.outputTokens).toLocaleString() : 0} tokens${u && u.costUSD > 0 ? ` · $${u.costUSD.toFixed(4)}` : ''}`, dimColor: true },
           ...(target.selfHosted
-            ? [{ text: `temperature ${formatTemperature(opts.cfg.temperature ?? 1.0)} · self-hosted only`, dimColor: true }]
+            ? [{ text: `temperature ${formatTemperature(opts.cfg.temperature)} · self-hosted only`, dimColor: true }]
             : []),
           { text: `workspace ${opts.workspaceRoot}`, dimColor: true },
           // P2-12 — the confinement state is session-critical security context; keep it visible.
@@ -2139,7 +2139,7 @@ export function runSlashCommand(ctx: SlashCtx, cmd: SlashCommand, rawLine?: stri
           { text: `provider/model: ${c.provider}/${c.model}`, color: C.cyan },
           { text: `autonomy ${autonomyRef.current} · autoClassifier ${c.autoClassifier ? 'on' : 'off'} · fastMode ${c.fastMode ? 'on' : 'off'}`, dimColor: true },
           { text: `effort ${c.effort} · cacheTtl ${c.cacheTtl} · parallelTools ${c.parallelTools ? 'on' : 'off'}${c.costWarnUSD != null ? ` · costWarn $${c.costWarnUSD}` : ''}`, dimColor: true },
-          { text: `temperature ${formatTemperature(c.temperature ?? 1.0)} · self-hosted models only`, dimColor: true },
+          { text: `temperature ${formatTemperature(c.temperature)} · self-hosted models only`, dimColor: true },
           { text: `maxIterations ${c.maxIterations || 'unlimited'} · contextBudget ${c.contextBudget.toLocaleString()}`, dimColor: true },
           { text: `${c.models?.length ?? 0} models configured · edit ~/.shadow/config.json (API keys hidden)`, dimColor: true },
           { text: `Editable here: ${SAFE_CONFIG_KEYS.join(', ')}`, dimColor: true },

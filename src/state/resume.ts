@@ -6,6 +6,7 @@ import {
   legacySessionStateFromBytes,
   type SessionStateSnapshot,
 } from './sessionState.js';
+import { readLatestWorkCenterSnapshot } from './workCenterPersistence.js';
 import {
   assertLegacySessionBindingDigest,
   assertSessionHarnessBinding,
@@ -165,10 +166,15 @@ function authenticatedSnapshot(
   if (!record) return undefined;
   const data = record.data as ContextSnapshotData | undefined;
   if (!data) return undefined;
+  const state = persistedSessionState(path, data.sessionState, options, legacyFile);
+  if (!state.workCenter) {
+    const sidecar = readLatestWorkCenterSnapshot(path);
+    if (sidecar) state.workCenter = sidecar;
+  }
   return {
     record,
     data,
-    state: persistedSessionState(path, data.sessionState, options, legacyFile),
+    state,
   };
 }
 

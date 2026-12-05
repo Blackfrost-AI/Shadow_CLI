@@ -1,11 +1,12 @@
 import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui';
-import type { Component } from '@earendil-works/pi-tui';
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
 import type { WorkItem } from './workCenter.js';
 import { formatWorkItemDetail } from '../tui/workCommand.js';
 import { approvalText } from '../util/approvalText.js';
 import { panelRows } from './panel.js';
 import { style } from './ansi.js';
 import { C } from '../tui/theme.js';
+import { digitInput, isKeyChar, printableText } from './overlayInput.js';
 
 interface WorkAction { label: string; command?: string; artifacts?: boolean; job?: boolean; confirm?: boolean }
 export function workActions(item: WorkItem): WorkAction[] {
@@ -92,10 +93,11 @@ export class WorkBrowser implements Component {
     const items = this.items();
     const item = items[this.index];
     if (this.searching) {
+      const ch = printableText(data);
       if (matchesKey(data, 'escape')) { this.searching = false; this.query = ''; }
       else if (matchesKey(data, 'enter')) this.searching = false;
       else if (matchesKey(data, 'backspace')) this.query = this.query.slice(0, -1);
-      else if (!/[\x00-\x1f\x7f]/.test(data)) this.query = (this.query + data).slice(0, 150);
+      else if (ch) this.query = (this.query + ch).slice(0, 150);
       this.index = 0; this.selectedId = undefined; this.options.repaint(); return;
     }
     if (matchesKey(data, 'escape')) {
@@ -112,18 +114,36 @@ export class WorkBrowser implements Component {
         if (action?.confirm) this.confirm = action;
         else if (action?.command) { this.message = this.options.command(action.command); this.actionIndex = null; }
       } else if (item) { this.detail = true; this.digits = ''; }
-    } else if (matchesKey(data, 'up') || matchesKey(data, 'down')) {
-      const delta = matchesKey(data, 'up') ? -1 : 1;
+    } else if (matchesKey(data, 'up') || matchesKey(data, 'down') || isKeyChar(data, 'k') || isKeyChar(data, 'j')) {
+      const delta = matchesKey(data, 'up') || isKeyChar(data, 'k') ? -1 : 1;
       if (this.actionIndex !== null && item) this.actionIndex = Math.max(0, Math.min(workActions(item).length - 1, this.actionIndex + delta));
       else if (this.detail) this.offset = Math.max(0, this.offset + delta);
       else { this.index = Math.max(0, Math.min(items.length - 1, this.index + delta)); this.selectedId = items[this.index]?.id; this.digits = ''; }
-    } else if (data === 'a' && this.detail) this.actionIndex = 0;
-    else if (data === '/' && !this.detail) this.searching = true;
-    else if (/^\d+$/.test(data) && !this.detail) {
-      this.digits = (this.digits + data).slice(0, 6);
+    } else if (isKeyChar(data, 'a') && this.detail) this.actionIndex = 0;
+    else if (isKeyChar(data, '/') && !this.detail) this.searching = true;
+    else if (digitInput(data) && !this.detail) {
+      this.digits = (this.digits + digitInput(data)!).slice(0, 6);
       const at = Number(this.digits) - 1;
       if (items[at]) { this.index = at; this.selectedId = items[at]!.id; }
     } else if (matchesKey(data, 'backspace') && !this.detail) this.digits = this.digits.slice(0, -1);
     this.options.repaint();
+  }
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const items = this.items();
+    const item = items[this.index];
+    if (event.type === 'wheel') {
+      const delta = event.wheelDelta ?? 0;
+      if (this.actionIndex !== null && item) {
+        this.actionIndex = Math.max(0, Math.min(workActions(item).length - 1, this.actionIndex + (delta >= 0 ? 1 : -1)));
+      } else if (this.detail) {
+        this.offset = Math.max(0, this.offset + delta);
+      } else if (items.length) {
+        this.index = Math.max(0, Math.min(items.length - 1, this.index + (delta >= 0 ? 1 : -1)));
+        this.selectedId = items[this.index]?.id;
+      }
+      this.options.repaint();
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 }

@@ -98,8 +98,11 @@ export interface LoopDeps {
   model: string;
   system: string;
   maxOutputTokens: number;
-  /** Sampling temperature for self-hosted OpenAI-compatible endpoints (default 1.0). */
+  /** Optional sampling overrides for self-hosted OpenAI-compatible endpoints (unset = server defaults). */
   temperature?: number;
+  topP?: number;
+  presencePenalty?: number;
+  repetitionPenalty?: number;
   /** Reasoning depth for adaptive-thinking models; ignored by providers without it. */
   effort?: Effort;
   /** Anthropic prompt-cache TTL for the stable prefix (default 5m). */
@@ -297,6 +300,7 @@ const RECURRING_FAIL_KEYS_MAX = 64;
  */
 const RECURRING_NOOP_NUDGE_LIMIT = 4;
 const RECURRING_NOOP_FATAL_LIMIT = 8;
+const MAX_CONSECUTIVE_PAUSE_TURNS = 8;
 const POLLING_READ_TOOLS: ReadonlySet<string> = new Set([
   'read_file',
   'grep',
@@ -304,6 +308,16 @@ const POLLING_READ_TOOLS: ReadonlySet<string> = new Set([
   'list_dir',
   'web_fetch',
   'web_search',
+  'bash_output',
+  'watcher',
+  'project_jobs',
+  'project_room',
+  'repository_context',
+  'project_checks',
+  'memory',
+  'worktree_list',
+  'ops_graph',
+  'tool_search',
 ]);
 /**
  * Loop guard v2 residual risks, recorded where the next engineer will look:
@@ -334,6 +348,7 @@ export class AgentLoop {
   private readonly now: () => number;
   private repairAttempts = 0; // malformed-JSON tool-arg retries
   private toolUseRetries = 0; // distinct budget: tool_use signaled but no call parsed
+  private consecutivePauseTurns = 0; // bounded pause_turn continuation guard
   private lastCallSig: string | null = null; // loop guard: signature of the previous tool call
   private consecutiveRepeats = 0; // loop guard: how many times that signature ran back-to-back
   /**
@@ -976,6 +991,9 @@ export class AgentLoop {
         tools: this.deps.registry.toSchemas(),
         maxOutputTokens: this.deps.maxOutputTokens,
         temperature: this.deps.temperature,
+        topP: this.deps.topP,
+        presencePenalty: this.deps.presencePenalty,
+        repetitionPenalty: this.deps.repetitionPenalty,
         effort: this.effort,
         cacheTtl: this.deps.cacheTtl,
         fastMode: this.deps.fastMode,
@@ -1262,8 +1280,13 @@ export class AgentLoop {
 
         // A paused long turn (server `pause_turn`): the partial assistant turn is
         // committed above — re-request to let the model continue rather than stop.
-        // budget.check (iterations/tokens/wall-clock) bounds any runaway pausing.
-        if (turn.stopReason === 'pause_turn') continue;
+        // Cap consecutive pauses so a stuck server cannot spin endlessly under unlimited iterations.
+        if (turn.stopReason === 'pause_turn') {
+          this.consecutivePauseTurns += 1;
+          if (this.consecutivePauseTurns <= MAX_CONSECUTIVE_PAUSE_TURNS) continue;
+          return this.stop('pause_turn', finalAnswer);
+        }
+        this.consecutivePauseTurns = 0;
         // A refusal ends the turn, but not the way `end_turn` does: the endpoint declined to
         // produce the answer. Surface it as such so the user is not left staring at an empty
         // reply that looks like a normal finish — and so a retry/correction path can react.
@@ -1284,12 +1307,11 @@ export class AgentLoop {
       }
 
       // Execute tool calls (parallel when configured); collect results into one user turn.
-      // Forward progress: the model emitted VALID tool calls, so reset the malformed-call counters — a
-      // transient repair/retry earlier in a long run must not accumulate toward the fatal cap. This makes
-      // MAX_REPAIR_ATTEMPTS bound CONSECUTIVE failures (matching the loop guard) rather than lifetime ones,
-      // which otherwise kills healthy long sessions on flaky local/quantized models — the harness's target.
-      this.repairAttempts = 0;
+      // Forward progress: reset malformed-call counters only when the turn was clean (not mixed
+      // valid + malformed calls, which would otherwise keep resetting repairAttempts forever).
+      if (!turn.badJsonMsg) this.repairAttempts = 0;
       this.toolUseRetries = 0;
+      this.consecutivePauseTurns = 0;
       bus.emit({ type: 'mode', mode: 'acting' });
       const resultBlocks: ContentBlock[] = [];
       // Images a tool (view_image) loaded this turn — appended AFTER all tool_result blocks
@@ -1565,8 +1587,13 @@ export class AgentLoop {
     // rung-1 failure that just returns would die on the same bare 400 every turn forever.
     const rung2Reclaim = async (): Promise<{ recovered: boolean; why: string }> => {
       overflowRung = 2;
+      const spillSessionId = this.deps.sessionLog
+        ? SessionLog.sessionIdFromPath(this.deps.sessionLog.path)
+        : undefined;
+      const spillBody = (toolName: string, toolCallId: string, body: string): string | null =>
+        spillReclaimedBody({ workspaceRoot: this.deps.workspaceRoot, sessionId: spillSessionId, toolName, toolCallId, body });
       const stripped = this.deps.context.stripImageBlocks();
-      const shrank = this.deps.context.shrinkForOverflow();
+      const shrank = this.deps.context.shrinkForOverflow(spillBody);
       let recompacted = false;
       try {
         recompacted = await this.maybeCompact(activeProvider, model, this.deps.system, true, true);
@@ -1696,7 +1723,7 @@ export class AgentLoop {
           !turn.badJsonMsg &&
           isFallbackEligible(err.code, err.message, parseHttpStatus(err.code))
         ) {
-          const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel);
+          const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, { provider: activeProvider.name });
           if (
             !req.signal?.aborted &&
             !this.fallbackUsed &&
@@ -1724,7 +1751,7 @@ export class AgentLoop {
         if (req.signal?.aborted) return interruptedTurn();
         const e = err as Error;
         const code = e.message.split(':')[0]?.trim() ?? 'error';
-        const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel);
+        const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, { provider: activeProvider.name });
         if (
           attempt === 0 &&
           activeProvider.allowAutomaticFallback !== false &&
@@ -2019,7 +2046,7 @@ export class AgentLoop {
     // distinct result so it changes course, instead of spinning to the iteration cap.
     // Count only CONSECUTIVE identical calls — any different tool call in between
     // resets the counter, so a legitimate edit→test→edit cycle is never tripped.
-    const sig = `${call.name}:${safeJson(call.input) ?? ''}`;
+    const sig = this.canonicalCallSig(call);
     const delegatedCheck = call.name === 'project_checks' && this.deps.checks && (call.input as { action?: string })?.action === 'run';
     // A check wrapper must not reset the consecutive-command guard between identical shell
     // executions. The inner run_shell owns this count and all execution admission checks.
@@ -2687,8 +2714,9 @@ export class AgentLoop {
       return;
     }
     const key = this.canonicalCallSig(call);
+    const normalizedOut = normalizeVolatilePollingOutput(serializedOut);
     const rec = this.recurringNoopCalls.get(key);
-    if (rec && rec.lastOut === serializedOut) {
+    if (rec && rec.lastOut === normalizedOut) {
       rec.sameOutCount += 1;
       this.recurringNoopCalls.delete(key);
       this.recurringNoopCalls.set(key, rec);
@@ -2698,18 +2726,16 @@ export class AgentLoop {
         if (oldestKey !== undefined && oldestKey !== key) this.recurringNoopCalls.delete(oldestKey);
       }
       this.recurringNoopCalls.delete(key);
-      this.recurringNoopCalls.set(key, { sameOutCount: 1, lastOut: serializedOut, denied: 0 });
+      this.recurringNoopCalls.set(key, { sameOutCount: 1, lastOut: normalizedOut, denied: 0 });
     }
   }
 
   /**
-   * Stable identity for a failing call: the resolved tool name plus the normalized args —
-   * NOT the error code. The incident itself showed the error text SHIFT mid-loop (shell EOF
-   * error → different SyntaxError), so an error-code-keyed counter would have reset exactly
-   * then. Same args failing repeatedly is the loop signature, whatever the error says.
+   * Stable identity for a failing call: the resolved tool name plus canonical sorted-key args —
+   * NOT the error code and NOT insertion-order-sensitive JSON.
    */
   private recurringFailureKey(call: ToolCall): string {
-    return `${call.name}:${safeJson(call.input) ?? ''}`;
+    return this.canonicalCallSig(call);
   }
 
   private emitFindings(result: ToolResult, call: ToolCall): void {
@@ -3462,6 +3488,16 @@ function canonicalJson(v: unknown): string | null {
   } catch {
     return safeJson(v);
   }
+}
+
+function normalizeVolatilePollingOutput(raw: string): string {
+  // Strip ISO timestamps, HH:MM:SS clocks, elapsed durations, and unix-ms/heartbeat counters so
+  // status/watcher/ps polling loops that only tick a clock still trigger Loop Guard v3b.
+  return raw
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<TS>')
+    .replace(/\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<TIME>')
+    .replace(/\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|min|mins)\b/gi, '<DUR>')
+    .trim();
 }
 
 function isPlanModeReadLikeCall(call: ToolCall): boolean {

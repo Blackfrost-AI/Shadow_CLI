@@ -227,6 +227,8 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
   triggerCharacters = ['@'];
 
   private index: WorkspaceIndex;
+  private submitOnNextApply = false;
+  private lastAppliedShouldSubmit = false;
 
   constructor(
     private commands: SlashCommandSpec[],
@@ -268,6 +270,7 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
     cursorCol: number,
     _options: { signal: AbortSignal; force?: boolean },
   ): Promise<AutocompleteSuggestions | null> {
+    this.submitOnNextApply = false;
     const line = lines[cursorLine] ?? '';
     const before = line.slice(0, cursorCol);
 
@@ -311,10 +314,14 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
       if (cmd?.args) {
         const items = await cmd.args(argPrefix);
         if (_options.signal.aborted) return null;
-        if (items.length) return cmd.submitOnArgumentSelection
-          ? { items: displayItems(items.map((item) => ({ ...item, value: `${name} ${item.value}` }))), prefix: before }
-          : { items: displayItems(items), prefix: argPrefix };
+        if (items.length) {
+          this.submitOnNextApply = Boolean(cmd.submitOnArgumentSelection);
+          return cmd.submitOnArgumentSelection
+            ? { items: displayItems(items.map((item) => ({ ...item, value: `${name} ${item.value}` }))), prefix: before }
+            : { items: displayItems(items), prefix: argPrefix };
+        }
       }
+      this.submitOnNextApply = false;
       return null;
     }
 
@@ -343,6 +350,8 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
     item: AutocompleteItem,
     prefix: string,
   ): { lines: string[]; cursorLine: number; cursorCol: number } {
+    this.lastAppliedShouldSubmit = this.submitOnNextApply && prefix.startsWith('/') && /\s/.test(prefix);
+    this.submitOnNextApply = false;
     const line = lines[cursorLine] ?? '';
     const before = line.slice(0, cursorCol);
     const after = line.slice(cursorCol);
@@ -352,6 +361,12 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
     const nextLines = lines.slice();
     nextLines[cursorLine] = next;
     return { lines: nextLines, cursorLine, cursorCol: start + item.value.length };
+  }
+
+  consumeAppliedSubmit(): boolean {
+    const submit = this.lastAppliedShouldSubmit;
+    this.lastAppliedShouldSubmit = false;
+    return submit;
   }
 
   shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {

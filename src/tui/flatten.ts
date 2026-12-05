@@ -953,11 +953,15 @@ export function flattenItem(
       // the collapsed path already uses.) Settled+expanded still renders the complete original
       // for Ctrl+O. The complete text stays on the item either way.
       const previewChars = 4000;
+      const expandedMaxChars = 32_000;
       const compactProjection = collapsed || item.reasoningState === 'streaming';
-      const clipped = compactProjection && item.text.length > previewChars;
-      const text = (clipped ? item.text.slice(-previewChars) : item.text).split('\n').map(approvalText).join('\n').trim();
+      const clipped = compactProjection
+        ? item.text.length > previewChars
+        : item.text.length > expandedMaxChars;
+      const sliceLimit = compactProjection ? previewChars : expandedMaxChars;
+      const text = (clipped ? item.text.slice(-sliceLimit) : item.text).split('\n').map(approvalText).join('\n').trim();
       const body = wrapLine(`${kp}rb`, [{ text, color: theme.dim }], Math.max(1, cols - 4));
-      const hidden = collapsed && (clipped || body.length > 4);
+      const hidden = (collapsed && (clipped || body.length > 4)) || (!compactProjection && clipped);
       const shown = compactProjection ? body.slice(-4) : body;
       for (const line of shown) {
         const used = line.spans.reduce((n, span) => n + displayWidth(span.text), 0);

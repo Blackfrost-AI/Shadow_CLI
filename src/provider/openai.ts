@@ -32,6 +32,9 @@ const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 
 export class OpenAIProvider implements Provider {
   readonly name = 'openai';
+  /** Keep system + tools + prior history byte-stable across turns so vLLM/SGLang/OpenAI/DeepSeek
+   *  automatic KV prefix caching hits every turn; volatile state rides at the message tail. */
+  readonly promptCaching = true;
   private readonly apiKey: string | undefined;
   private readonly extraHeaders: Record<string, string> | undefined;
   private readonly baseUrl: string;
@@ -61,8 +64,12 @@ export class OpenAIProvider implements Provider {
   // under it instead of re-discovering the same number every turn. Instance-scoped: it describes
   // THIS endpoint. Only set by a real rejection, never inferred from a model id.
   private learnedOutputCap: number | undefined;
-  // F06-08: reasoning round-trip mode from config ('last' default, 'none' = capture+replay off).
-  private readonly reasoningRoundtrip: 'last' | 'none';
+  // F06-08: reasoning round-trip mode from config ('turn' default, 'last', or 'none' = off).
+  private readonly reasoningRoundtrip: 'turn' | 'last' | 'none';
+  // Self-hosted models served under arbitrary aliases (e.g. PermaFrost, Ergo, DeepSeek, GLM, Kimi)
+  // emit structured `reasoning_content`/`reasoning` on the wire even without a Qwen model-id marker.
+  // Once observed on this endpoint, replay it inside the current turn so KV prefix cache & CoT hold.
+  private observedReasoning = false;
 
   constructor(opts: {
     apiKey?: string;
@@ -75,8 +82,8 @@ export class OpenAIProvider implements Provider {
     firstByteTimeoutMs?: number;
     streamRetries?: number;
     capabilities?: ModelCapabilities;
-    /** F06-08 cfg knob — reasoning round-trip mode ('last' default; 'none' = fully off). */
-    reasoningRoundtrip?: 'last' | 'none';
+    /** F06-08 cfg knob — reasoning round-trip mode ('turn' default; 'last'; 'none' = fully off). */
+    reasoningRoundtrip?: 'turn' | 'last' | 'none';
   }) {
     this.apiKey = opts.apiKey;
     this.extraHeaders = opts.extraHeaders;
@@ -91,7 +98,7 @@ export class OpenAIProvider implements Provider {
     this.firstByteTimeoutMs = opts.firstByteTimeoutMs;
     this.streamRetries = opts.streamRetries;
     this.capabilities = opts.capabilities;
-    this.reasoningRoundtrip = opts.reasoningRoundtrip ?? 'last';
+    this.reasoningRoundtrip = opts.reasoningRoundtrip ?? 'turn';
   }
 
   estimateTokens(messages: Message[]): number {
@@ -106,6 +113,17 @@ export class OpenAIProvider implements Provider {
       capabilities: this.capabilities,
       reasoningRoundtrip: this.reasoningRoundtrip,
     });
+    // On self-hosted endpoints with roundtrip enabled, capture wire-observed structured reasoning
+    // even for custom --served-model-name aliases (PermaFrost, Ergo, DeepSeek, GLM, etc.) and
+    // replay once observed (or if history already holds reasoning stamped for this exact model).
+    const captureReasoning =
+      preserveReasoning || (this.selfHosted && this.reasoningRoundtrip !== 'none');
+    const replayReasoning =
+      preserveReasoning ||
+      (this.selfHosted &&
+        this.reasoningRoundtrip !== 'none' &&
+        (this.observedReasoning ||
+          req.messages.some((m) => m.role === 'assistant' && m.providerReasoning?.model === model && Boolean(m.providerReasoning.text))));
     const headers: Record<string, string> = { 'content-type': 'application/json', ...this.extraHeaders };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     const bodyOpts = {
@@ -116,15 +134,16 @@ export class OpenAIProvider implements Provider {
       stripParams: this.strippedParams as ReadonlySet<string>,
       learnedOutputCap: this.learnedOutputCap,
       reasoningRoundtrip: this.reasoningRoundtrip,
+      preserveProviderReasoning: replayReasoning,
     };
-    yield* streamWithRetry({
+    const stream = streamWithRetry({
       url: `${this.baseUrl}/chat/completions`,
       headers,
       body: buildOpenAIBody(req, model, true, bodyOpts),
-      parse: (lines) => parseOpenAISSE(lines, model, preserveReasoning, this.capabilities),
+      parse: (lines) => parseOpenAISSE(lines, model, captureReasoning, this.capabilities),
       signal: req.signal,
       nonStreamBody: buildOpenAIBody(req, model, false, bodyOpts),
-      parseNonStream: (obj) => eventsFromOpenAICompletion(obj, model, preserveReasoning, this.capabilities),
+      parseNonStream: (obj) => eventsFromOpenAICompletion(obj, model, captureReasoning, this.capabilities),
       // P1A-04: per-endpoint stream knobs. A local serve on a long prefill must never hit the 120s
       // watchdog as a silent re-POST hazard; the bus knows it's self-hosted so the rescue suppresses.
       idleTimeoutMs: this.idleTimeoutMs,
@@ -140,6 +159,10 @@ export class OpenAIProvider implements Provider {
       // 128k config would otherwise eat a 400 + shrink retry on EVERY turn for the whole session.
       onOutputCapDiscovered: (cap) => { this.learnedOutputCap = tighterOutputCap(this.learnedOutputCap, cap); },
     });
+    for await (const ev of stream) {
+      if (ev.type === 'reasoning_block' && ev.text) this.observedReasoning = true;
+      yield ev;
+    }
   }
 }
 
@@ -185,30 +208,76 @@ export function escapeMultimodalControlTokens(text: string): string {
 export function toOpenAIMessages(
   req: CompletionRequest,
   activeModel = req.model,
-  opts: { preserveProviderReasoning?: boolean; reasoningRoundtrip?: 'last' | 'none' } = {},
+  opts: { preserveProviderReasoning?: boolean; reasoningRoundtrip?: 'turn' | 'last' | 'none' } = {},
 ): OAIMessage[] {
   const clean = escapeMultimodalControlTokens;
-  const systemText = req.systemVolatileSuffix?.trim()
-    ? `${req.system}\n\n${req.systemVolatileSuffix}`
-    : req.system;
-  const out: OAIMessage[] = [{ role: 'system', content: clean(systemText) }];
+  // Keep system [0] byte-stable for KV prefix caching (vLLM/SGLang/OpenAI/DeepSeek/Kimi).
+  // Volatile per-turn state (systemVolatileSuffix) is appended at the message tail below.
+  const out: OAIMessage[] = [{ role: 'system', content: clean(req.system) }];
 
-  // F06-08: reasoning replay is a CONTINUATION contract — the model needs its own preserved
-  // thinking to keep the current tool-calling thread, not a replay of every turn's thinking.
-  // Replaying the whole history re-sent the entire reasoning budget of every past turn each
-  // request (unbounded growth on long sessions), so replay lands on the NEWEST assistant
-  // message that carries reasoning for this model, and nowhere else.
-  let lastReasoningIdx = -1;
-  if (opts.preserveProviderReasoning && (opts.reasoningRoundtrip ?? 'last') === 'last') {
+  // F06-08: reasoning replay strategy:
+  //  - 'turn': replay ALL qualifying assistant reasoning after the last real user turn boundary
+  //    so every tool step inside a multi-tool turn keeps an immutable KV prefix + coherent CoT,
+  //    while dropping older turns' reasoning cleanly once a new human turn starts.
+  //  - 'last': replay only on the newest qualifying assistant message.
+  //  - 'none': replay nothing.
+  const roundtrip = opts.reasoningRoundtrip ?? 'last';
+  const replayIndices = new Set<number>();
+  if (opts.preserveProviderReasoning && roundtrip === 'turn') {
+    let lastRealUserIdx = -1;
+    for (let i = req.messages.length - 1; i >= 0; i--) {
+      const mm = req.messages[i]!;
+      const isToolOnly = mm.content.some((b) => b.type === 'tool_result') && !mm.content.some((b) => b.type === 'text' || b.type === 'image');
+      if (mm.role === 'user' && !mm.synthetic && !isToolOnly) {
+        lastRealUserIdx = i;
+        break;
+      }
+    }
+    for (let i = lastRealUserIdx + 1; i < req.messages.length; i++) {
+      const mm = req.messages[i]!;
+      const r = mm.providerReasoning;
+      if (mm.role === 'assistant' && r?.text && r.model === activeModel) {
+        replayIndices.add(i);
+      }
+    }
+  } else if (opts.preserveProviderReasoning && roundtrip === 'last') {
     for (let i = req.messages.length - 1; i >= 0; i--) {
       const mm = req.messages[i]!;
       const r = mm.providerReasoning;
       if (mm.role === 'assistant' && r?.text && r.model === activeModel) {
-        lastReasoningIdx = i;
+        replayIndices.add(i);
         break;
       }
     }
   }
+
+  const pushUserMessage = (text: string, images: OAIContentPart[]): void => {
+    const prev = out[out.length - 1];
+    if (prev && prev.role === 'user') {
+      // Coalesce consecutive user turns (e.g. post-compaction objective + progress note + kept
+      // user prompt) so strict alternating-role chat templates never reject the request.
+      if (typeof prev.content === 'string' && images.length === 0) {
+        prev.content = prev.content ? (text ? `${prev.content}\n\n${text}` : prev.content) : text;
+        return;
+      }
+      const parts: OAIContentPart[] =
+        typeof prev.content === 'string'
+          ? (prev.content ? [{ type: 'text', text: prev.content }] : [])
+          : [...prev.content];
+      if (text) parts.push({ type: 'text', text });
+      parts.push(...images);
+      prev.content = parts;
+      return;
+    }
+    if (images.length > 0) {
+      const parts: OAIContentPart[] = [];
+      if (text) parts.push({ type: 'text', text });
+      parts.push(...images);
+      out.push({ role: 'user', content: parts });
+    } else if (text) {
+      out.push({ role: 'user', content: text });
+    }
+  };
 
   for (let i = 0; i < req.messages.length; i++) {
     const m = req.messages[i]!;
@@ -237,14 +306,10 @@ export function toOpenAIMessages(
         toolCalls.length > 0
           ? { role: 'assistant', content: text || null, tool_calls: toolCalls }
           : { role: 'assistant', content: text };
-      // Qwen 3.8 preserved thinking is message-level wire state. Replay it only to the exact
-      // model that produced it AND only when the active endpoint advertises that contract. This
-      // prevents a switch to a local/proxy preset with the same model id from receiving a
-      // DashScope-only field. Do not run it through `clean`: the provider contract requires the
-      // history byte-for-byte. lastReasoningIdx already encodes the preserve gate, the roundtrip
-      // mode, and the exact-model match — only the newest qualifying turn replays (F06-08).
+      // Preserve wire reasoning strictly for the active model when replay is enabled. Do not run
+      // through `clean`: provider templates consume the field verbatim.
       const reasoning = m.providerReasoning;
-      if (i === lastReasoningIdx && reasoning?.text) {
+      if (replayIndices.has(i) && reasoning?.text) {
         if (reasoning.field === 'reasoning') assistant.reasoning = reasoning.text;
         else assistant.reasoning_content = reasoning.text;
       }
@@ -259,15 +324,27 @@ export function toOpenAIMessages(
         else if (b.type === 'text') text += clean(b.text);
         else if (b.type === 'image') images.push({ type: 'image_url', image_url: { url: `data:${b.mediaType};base64,${b.data}` } });
       }
-      if (images.length > 0) {
-        // Multimodal: OpenAI/Gemini take an array of content parts (text first, then images).
-        const parts: OAIContentPart[] = [];
-        if (text) parts.push({ type: 'text', text });
-        parts.push(...images);
-        out.push({ role: 'user', content: parts });
-      } else if (text) {
-        out.push({ role: 'user', content: text });
+      if (images.length > 0 || text) pushUserMessage(text, images);
+    }
+  }
+
+  // Deliver volatile per-turn state (facts, todos, effort, iteration budget) at the message TAIL
+  // instead of mutating system[0]. Appending onto the trailing `tool` or `user` message keeps the
+  // entire prior prefix KV-cache-hot AND avoids injecting a synthetic `role: 'user'` after `tool`
+  // (which would reset `last_user_idx` in Qwen/DeepSeek/Ergo Jinja templates and strip `<think>`).
+  const volatileTail = req.systemVolatileSuffix?.trim() ? clean(req.systemVolatileSuffix.trim()) : undefined;
+  if (volatileTail) {
+    const last = out[out.length - 1];
+    if (last && last.role === 'tool') {
+      last.content = last.content ? `${last.content}\n\n${volatileTail}` : volatileTail;
+    } else if (last && last.role === 'user') {
+      if (typeof last.content === 'string') {
+        last.content = last.content ? `${last.content}\n\n${volatileTail}` : volatileTail;
+      } else {
+        last.content.push({ type: 'text', text: volatileTail });
       }
+    } else {
+      out.push({ role: 'user', content: volatileTail });
     }
   }
   return out;
@@ -381,7 +458,7 @@ export function shouldPreserveProviderReasoning(
     dashScope?: boolean;
     capabilities?: ModelCapabilities;
     /** F06-08 cfg knob: 'none' disables capture AND replay entirely (opt-out of the round trip). */
-    reasoningRoundtrip?: 'last' | 'none';
+    reasoningRoundtrip?: 'turn' | 'last' | 'none';
   },
 ): boolean {
   if (opts.reasoningRoundtrip === 'none') return false;
@@ -555,8 +632,10 @@ export function buildOpenAIBody(
      * first contact, so an untouched serve still receives its full reasoning floor.
      */
     learnedOutputCap?: number;
-    /** F06-08: reasoning round-trip mode ('last' default; 'none' = capture+replay off). */
-    reasoningRoundtrip?: 'last' | 'none';
+    /** F06-08: reasoning round-trip mode ('turn' | 'last' | 'none'). */
+    reasoningRoundtrip?: 'turn' | 'last' | 'none';
+    /** Explicit override from OpenAIProvider when structured reasoning was observed on a self-hosted endpoint. */
+    preserveProviderReasoning?: boolean;
   } = {},
 ): Record<string, unknown> {
   const model = req.model || fallbackModel;
@@ -567,15 +646,11 @@ export function buildOpenAIBody(
   // endpoint behind the MAX id, or an EXPLICIT capability block (P1A-06 — required for a
   // `--served-model-name` alias, which carries no Qwen marker in its id).
   const verifiedQwenMax = (opts.dashScope === true || opts.selfHosted === true) && isQwen38MaxModel(model);
-  // F10-06: `preserveThinking: true` ALONE declares the contract. It previously also required
-  // `reasoning != null`, an undocumented coupling that produced an inconsistent wire state: the
-  // replay gate (shouldPreserveQwenReasoning) accepted the lone field and replayed history, while
-  // this gate rejected it and never sent `preserve_thinking` — the endpoint saw replayed thinking
-  // it was never told to preserve. One declared field now yields one consistent contract.
+  // F10-06: `preserveThinking: true` ALONE declares the contract.
   const declaredQwenMax = caps?.preserveThinking === true;
   const qwenMaxContract = verifiedQwenMax || declaredQwenMax;
   const isQwenMaxId = isQwen38MaxModel(model);
-  const preserveReasoning = shouldPreserveProviderReasoning(model, opts);
+  const preserveReasoning = opts.preserveProviderReasoning ?? shouldPreserveProviderReasoning(model, opts);
   const body: Record<string, unknown> = {
     model,
     messages: toOpenAIMessages(req, model, {
@@ -606,6 +681,16 @@ export function buildOpenAIBody(
     (isQwenMaxId ? QWEN38_MAX_TOKENS : family?.minOutputTokens) ??
     (isReasoningModel(model) ? REASONING_MAX_TOKENS : undefined);
 
+  const attachSelfHostedSampling = (): void => {
+    if (!opts.selfHosted) return;
+    // Never invent a default temperature/top_p/penalty: let the server's generation_config.json
+    // control sampling unless the operator explicitly configured an override.
+    if (req.temperature !== undefined) body.temperature = req.temperature;
+    if (req.topP !== undefined) body.top_p = req.topP;
+    if (req.presencePenalty !== undefined) body.presence_penalty = req.presencePenalty;
+    if (req.repetitionPenalty !== undefined) body.repetition_penalty = req.repetitionPenalty;
+  };
+
   if (isOpenAIReasoningModel(model)) {
     // GPT-5/o-series reject `max_tokens` (use max_completion_tokens); the cap is reasoning+answer.
     body.max_completion_tokens = Math.max(req.maxOutputTokens, REASONING_MAX_TOKENS);
@@ -624,7 +709,7 @@ export function buildOpenAIBody(
     const wire = resolveEffortWire(req.effort, true, caps);
     if (wire != null) body.reasoning_effort = wire;
     body.preserve_thinking = true;
-    if (opts.selfHosted) body.temperature = req.temperature ?? 1.0;
+    attachSelfHostedSampling();
   } else {
     // Every other reasoning family (Gemini, Grok, DeepSeek-R1, Qwen-QwQ) takes `max_tokens` and
     // gets the SAME floor — one check, so a new reasoner can't silently run out. Non-reasoning
@@ -646,21 +731,30 @@ export function buildOpenAIBody(
       const wire = resolveEffortWire(req.effort, false, caps, familyScale);
       if (wire != null) body.reasoning_effort = wire;
     }
-    // Sampling controls are intentionally a self-hosted-only feature. Public/cloud providers
-    // have model-specific parameter rules (and OpenAI reasoning models reject temperature), so
-    // provider instances must explicitly prove their endpoint is local before this is emitted.
-    if (opts.selfHosted) body.temperature = req.temperature ?? 1.0;
+    attachSelfHostedSampling();
   }
   if (req.tools.length > 0) {
     body.tools = req.tools.map((t) => ({
       type: 'function',
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
-    // Normally "auto". A serve proven to reject auto tool choice (F11-01 — no vLLM/SGLang
-    // tool-parser flags) gets "none": tools still render in the prompt and a tool-trained model
-    // emits calls as text that Shadow's text-tool-call recovery parses. Tools stay attached either
-    // way so the model knows what's available.
-    body.tool_choice = opts.toolChoiceNone ? 'none' : 'auto';
+    // Honor caller toolChoice when provided; otherwise "auto" (or "none" when the serve proved
+    // it rejects auto tool choice — F11-01).
+    if (opts.toolChoiceNone) {
+      body.tool_choice = 'none';
+    } else if (req.toolChoice) {
+      body.tool_choice =
+        req.toolChoice.type === 'tool'
+          ? { type: 'function', function: { name: req.toolChoice.name } }
+          : req.toolChoice.type === 'any'
+            ? 'required'
+            : req.toolChoice.type;
+      if (req.toolChoice.disableParallelToolUse !== undefined) {
+        body.parallel_tool_calls = !req.toolChoice.disableParallelToolUse;
+      }
+    } else {
+      body.tool_choice = 'auto';
+    }
   }
   // A ceiling this endpoint TOLD us about in a prior 400 (`supports at most 65536 completion
   // tokens`). Applied after every emitter above so it wins over the reasoning floors, which are
@@ -814,14 +908,20 @@ export async function* parseOpenAISSE(
       if (!choice) continue;
       const delta = choice.delta;
       // Separate reasoning field (DeepSeek `reasoning_content`, some `reasoning`) → reasoning channel.
-      const reasoningField = typeof delta?.reasoning_content === 'string'
-        ? 'reasoning_content'
-        : typeof delta?.reasoning === 'string'
-          ? 'reasoning'
-          : undefined;
-      const hasStructuredReasoning = reasoningField !== undefined ||
-        delta?.reasoning_content === null || delta?.reasoning === null;
-      if (hasStructuredReasoning && capabilities?.reasoning !== 'interleaved' && !structuredReasoning) {
+      // Check non-empty strings first so an empty `reasoning_content: ""` never shadows `reasoning`.
+      const reasoningField =
+        typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0
+          ? 'reasoning_content'
+          : typeof delta?.reasoning === 'string' && delta.reasoning.length > 0
+            ? 'reasoning'
+            : typeof delta?.reasoning_content === 'string'
+              ? 'reasoning_content'
+              : typeof delta?.reasoning === 'string'
+                ? 'reasoning'
+                : undefined;
+      const hasStructuredReasoning =
+        reasoningField !== undefined || delta?.reasoning_content === null || delta?.reasoning === null;
+      if (hasStructuredReasoning && capabilities?.reasoning !== 'interleaved' && capabilities?.reasoning !== 'inline' && !structuredReasoning) {
         structuredReasoning = true;
         for (const span of splitter.flush()) {
           yield span.kind === 'thinking' ? { type: 'thinking', delta: span.text } : { type: 'text', delta: span.text };
@@ -1001,8 +1101,9 @@ function mapOpenAIFinish(reason: string): StopReason {
       return 'tool_use';
     case 'length':
       return 'max_tokens';
-    case 'stop':
     case 'content_filter':
+      return 'refusal';
+    case 'stop':
     default:
       return 'end_turn';
   }

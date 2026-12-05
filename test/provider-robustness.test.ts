@@ -152,7 +152,17 @@ test('parseSseResult (MCP Streamable HTTP) reassembles a multi-line JSON-RPC res
 // ── C. 400 param-strip ladder helpers (F01-05) ───────────────────────────────
 
 test('STRIPPABLE_PARAMS is exactly the documented ladder set', () => {
-  assert.deepEqual([...STRIPPABLE_PARAMS], ['stream_options', 'tool_choice', 'temperature']);
+  assert.deepEqual([...STRIPPABLE_PARAMS], [
+    'stream_options',
+    'tool_choice',
+    'temperature',
+    'top_p',
+    'presence_penalty',
+    'repetition_penalty',
+    'preserve_thinking',
+    'reasoning_effort',
+    'chat_template_kwargs',
+  ]);
 });
 
 test('rejectedParamsInMessage reads the named params out of real-world 400 shapes', () => {
@@ -347,6 +357,7 @@ const baseReq: CompletionRequest = {
   messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   tools: [{ name: 'echo', description: 'e', parameters: { type: 'object' } }],
   maxOutputTokens: 64,
+  temperature: 1.0,
 };
 
 test('buildOpenAIBody strips remembered-rejected params LAST (wins over every emitter)', () => {

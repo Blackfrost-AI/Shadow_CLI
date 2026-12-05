@@ -32,7 +32,7 @@ export function looksBinary(buf: Buffer): boolean {
 export function atomicWrite(absPath: string, content: string, mode?: number): void {
   const dir = dirname(absPath);
   mkdirSync(dir, { recursive: true });
-  const tmp = join(dir, `.${basename(absPath)}.${process.pid}.${Date.now()}.tmp`);
+  const tmp = join(dir, `.${basename(absPath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
   try {
     // An edit must not change the file's permissions: the fresh temp file would otherwise land
     // with the umask default — a 0755 script going 0644 (and a 0600 secret going world-readable).

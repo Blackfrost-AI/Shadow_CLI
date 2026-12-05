@@ -10,8 +10,8 @@ import {
 } from '../src/tui/brand.js';
 import type { ViewportTheme } from '../src/tui/flatten.js';
 
-/** The icon's horizontal arm — a long ─ run that only the ART draws, never the compact mark. */
-const ICON_ARM = SHADOW_ICON_ART[7]!;
+/** The compact SHADOW banner's middle row — distinctive box glyphs that only the ART draws. */
+const ICON_ARM = SHADOW_ICON_ART[1]!;
 
 // The v2 palette (matches PIN_THEME): dim is the EXPLICIT ADA gray, never a faint attribute.
 const T: ViewportTheme = {
@@ -35,7 +35,7 @@ function assertNoFaint(rows: { text: string; dim?: boolean; color?: string }[][]
   }
 }
 
-test('renderBrand: flake-core mark, bright name, dim meta — no bordered card', () => {
+test('renderBrand: Shadow mark, bright name, dim meta — no bordered card', () => {
   const rows = renderBrand(
     { version: '1.0.0', providerModel: 'openai/LUMIX-35B', workspace: '~/app', help: '/help', yolo: false },
     T,
@@ -44,7 +44,7 @@ test('renderBrand: flake-core mark, bright name, dim meta — no bordered card',
   assert.equal(rows.length, 2, 'compact form (no art) → two rows when not yolo');
   // The compact symbol and name must come from the shared brand module.
   assert.equal(rows[0]![0]!.text, `${SHADOW_COMPACT_MARK} `);
-  assert.equal(SHADOW_COMPACT_MARK, '✻', 'the compact mark is the flake core');
+  assert.equal(SHADOW_COMPACT_MARK, '✦', 'the compact mark is the Shadow star');
   assert.equal(rows[0]![0]!.color, T.cyan);
   assert.equal(rows[0]![1]!.text, SHADOW_COMPACT_NAME);
   assert.equal(SHADOW_COMPACT_NAME, 'shadow');
@@ -81,20 +81,17 @@ test('renderBrand: two-column — wordmark left, meta right-aligned to the width
   assert.equal(metaLeft(0), 60 - Math.max(...['✦ v1.0.0', 'openai/LUMIX-35B', '~/app', '/help · /model', '⚠ yolo — all permission checks disabled'].map((s) => s.length)), 'meta hugs the right edge');
 });
 
-test('renderBrand: narrow terminal falls back to the compact ✻ form', () => {
+test('renderBrand: narrow terminal falls back to the compact ✦ form', () => {
   const art = ['████████████████████████████████████████████████████']; // 52 wide
   const rows = renderBrand({ version: '1', providerModel: 'p/m', workspace: '/w', help: '/h', art }, T, 20);
   assert.equal(rows[0]![1]!.text, SHADOW_COMPACT_NAME, 'compact form under a narrow width');
-  assert.equal(rows[0]![0]!.text, `${SHADOW_COMPACT_MARK} `, 'the flake core leads the compact form');
+  assert.equal(rows[0]![0]!.text, `${SHADOW_COMPACT_MARK} `, 'the Shadow star leads the compact form');
 });
 
-test('renderBrand: a mid-width terminal degrades to the ICON, not straight to compact', () => {
+test('renderBrand: a mid-width terminal degrades to the compact banner, not straight to one-line compact', () => {
   // The hole this closes: pre-v10 had two tiers, so a terminal too narrow for the
-  // full logotype but easily wide enough for the 25-col icon still fell all the
-  // way down to the one-line `✻ shadow` form. The icon tier has to be reachable
-  // THROUGH the shared renderer, or it is decoration rather than behaviour — which
-  // is exactly what the first draft of src/tui/brand.ts shipped (a pickBrandTier
-  // ladder with zero callers).
+  // full logotype but easily wide enough for the 23-col compact banner still fell all the
+  // way down to the one-line `✦ shadow` form.
   const brand = {
     version: '10.0.0',
     providerModel: 'p/m',
@@ -104,11 +101,11 @@ test('renderBrand: a mid-width terminal degrades to the ICON, not straight to co
   };
   const at = (cols: number) => renderBrand({ ...brand } as never, T as never, cols);
 
-  // 32 cols: the logotype (51) cannot fit even stacked, but the icon (25) can.
+  // 32 cols: the logotype (51) cannot fit even stacked, but the compact banner (23) can.
   const mid = at(32);
   assert.ok(
     mid.some((r) => r.some((s) => s.text.includes(ICON_ARM))),
-    'a 32-column terminal must still draw the snowflake icon, not the compact mark',
+    'a 32-column terminal must still draw the compact SHADOW banner, not the one-line mark',
   );
   assert.ok(
     !mid.some((r) => r.some((s) => s.text === SHADOW_COMPACT_NAME)),

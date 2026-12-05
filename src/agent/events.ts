@@ -102,6 +102,7 @@ export type LoopEvent =
       model?: string;
       jobId?: string;
     }
+  | { type: 'subagent_progress'; taskId: string; iteration: number; maxIterations: number }
   | {
       type: 'subagent_end'; taskId: string; ok: boolean; subagentType?: string;
       status?: 'completed' | 'partial' | 'failed' | 'cancelled';

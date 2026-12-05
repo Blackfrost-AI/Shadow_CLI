@@ -65,17 +65,29 @@ export class ToolRegistry {
    * for the rest of the session.
    */
   private revealed = new Set<string>();
+  /** Monotonic reveal order so promoted tools append at the end of tools[] (preserving KV cache). */
+  private revealedOrder: string[] = [];
+  /** Cached JSON-Schema exports, invalidated only when the tool set/denials/reveals change. */
+  private schemaByName = new Map<string, ToolSchema>();
+  private cachedSchemas: ToolSchema[] | null = null;
 
   register(tool: Tool): void {
     if (this.tools.has(tool.name)) {
       throw new Error(`duplicate tool registered: ${tool.name}`);
     }
     this.tools.set(tool.name, tool);
+    this.schemaByName.delete(tool.name);
+    this.cachedSchemas = null;
   }
 
   /** Remove an exact registered entry when its connector is disabled or replaced. */
   unregister(name: string): boolean {
-    return this.tools.delete(name);
+    const deleted = this.tools.delete(name);
+    if (deleted) {
+      this.schemaByName.delete(name);
+      this.cachedSchemas = null;
+    }
+    return deleted;
   }
 
   /**
@@ -85,6 +97,7 @@ export class ToolRegistry {
    */
   setDenied(names: Iterable<string>): void {
     this.denied = new Set([...names].map((name) => canonicalToolName(name)));
+    this.cachedSchemas = null;
   }
 
   isDenied(name: string): boolean {
@@ -105,9 +118,16 @@ export class ToolRegistry {
   list(opts?: { includeDeferred?: boolean }): Tool[] {
     const all = [...this.tools.values()].filter((tool) => !this.isDenied(tool.name));
     if (opts?.includeDeferred) return all;
-    // A revealed tool is no longer hidden: it was already shown to the model, so keeping it out
-    // of the schema would force a blind call.
-    return all.filter((t) => !t.deferred || this.revealed.has(t.name));
+    // Keep base (non-deferred) tools in stable registration order, then append revealed deferred
+    // tools strictly in monotonic reveal order so revealing a tool never shifts earlier schema
+    // positions or busts provider KV prefix caches.
+    const base = all.filter((t) => !t.deferred);
+    const appended: Tool[] = [];
+    for (const name of this.revealedOrder) {
+      const tool = this.tools.get(name);
+      if (tool && tool.deferred && !this.isDenied(tool.name)) appended.push(tool);
+    }
+    return appended.length ? [...base, ...appended] : base;
   }
 
   /** Deferred tools not yet revealed (i.e. currently hidden from the schema). */
@@ -132,10 +152,16 @@ export class ToolRegistry {
    * resurrect a capability the session subtracted.
    */
   reveal(names: Iterable<string>): void {
+    let added = false;
     for (const name of names) {
       const tool = this.getUnscoped(name);
-      if (tool?.deferred && !this.isDenied(tool.name)) this.revealed.add(tool.name);
+      if (tool?.deferred && !this.isDenied(tool.name) && !this.revealed.has(tool.name)) {
+        this.revealed.add(tool.name);
+        this.revealedOrder.push(tool.name);
+        added = true;
+      }
     }
+    if (added) this.cachedSchemas = null;
   }
 
   /** Tools revealed so far this session (for diagnostics and tests). */
@@ -197,14 +223,21 @@ export class ToolRegistry {
 
   /** Export each tool as {name, description, parameters: JSONSchema} for the model. */
   toSchemas(): ToolSchema[] {
-    return this.list().map((t) => {
-      const json = zodToJsonSchema(t.inputSchema, {
-        target: 'jsonSchema7',
-        $refStrategy: 'none',
-      }) as Record<string, unknown>;
-      // strip the top-level $schema key; providers want a bare object schema
-      delete json.$schema;
-      return { name: t.name, description: t.description, parameters: json };
+    if (this.cachedSchemas) return this.cachedSchemas;
+    this.cachedSchemas = this.list().map((t) => {
+      let cached = this.schemaByName.get(t.name);
+      if (!cached) {
+        const json = zodToJsonSchema(t.inputSchema, {
+          target: 'jsonSchema7',
+          $refStrategy: 'none',
+        }) as Record<string, unknown>;
+        // strip the top-level $schema key; providers want a bare object schema
+        delete json.$schema;
+        cached = { name: t.name, description: t.description, parameters: json };
+        this.schemaByName.set(t.name, cached);
+      }
+      return cached;
     });
+    return this.cachedSchemas;
   }
 }

@@ -437,10 +437,21 @@ export class SessionLog {
       digests: string[];
       /** Snapshots written since this lineage's last full — full forced at FULL_EVERY_N_SNAPSHOTS. */
       snapsSinceFull: number;
-      /** Delta payload bytes since this lineage's last full — full forced past FULL_AFTER_DELTA_BYTES. */
+      /** Delta message payload bytes since this lineage's last full — full forced past FULL_AFTER_DELTA_BYTES. */
       deltaBytesSinceFull: number;
+      /** Digest of non-message snapshot state (pinnedPrefix/sessionState/sources) for no-op dedupe. */
+      stateDigest: string;
+      /** Turn number stamped on the previous snapshot for no-op dedupe. */
+      turn: number | undefined;
     }
   >();
+
+  private _lastSnapshotTurn: number | undefined;
+
+  /** Latest main snapshot turn recorded by this instance, without scanning the file tail. */
+  get lastSnapshotTurn(): number | undefined {
+    return this._lastSnapshotTurn;
+  }
 
   private constructor(public readonly path: string, public readonly persistent = true) {}
 
@@ -617,6 +628,7 @@ export class SessionLog {
   private rememberSnapshot(ts: string, turn: unknown, offset: number): void {
     const st = statOrNull(this.path);
     const turnNum = typeof turn === 'number' ? turn : undefined;
+    if (turnNum !== undefined) this._lastSnapshotTurn = turnNum;
     const prev = manifestCache.get(this.path);
     const prevCount = prev?.hasSnapshot ? prev.snapshotCount : 0;
     manifestCache.set(this.path, {
@@ -660,6 +672,11 @@ export class SessionLog {
     // Base for chaining = THIS context's own last snapshot (not merely the last line written —
     // sub-agents interleave their snapshots on the same log; see snapState).
     const base = this.snapState.get(ctx) ?? null;
+    const metaPayload: Record<string, unknown> = { ...(data as unknown as Record<string, unknown>) };
+    delete metaPayload.messages;
+    const stateDigest = msgDigest(metaPayload);
+
+    const changedIndices: number[] = [];
     let chainable =
       base !== null &&
       msgs.length >= base.length &&
@@ -668,17 +685,42 @@ export class SessionLog {
     if (chainable && base) {
       for (let i = 0; i < base.length; i++) {
         if (digests[i] !== base.digests[i]) {
-          chainable = false; // prefix mutated in place → lineage diverged → re-base with a full
-          break;
+          changedIndices.push(i);
+          // Microcompaction mutates a handful of older tool_result entries in place; represent
+          // small patch sets as `patched` deltas instead of rewriting a multi-MB full snapshot.
+          // Compaction or wholesale rewrites touch many entries and cleanly re-base as a full.
+          if (changedIndices.length > 32) {
+            chainable = false;
+            break;
+          }
         }
       }
     }
 
+    // Skip strictly identical no-op snapshots (same messages, same state metadata, same turn)
+    // so rapid control callbacks never pile up empty delta records on disk.
+    if (
+      chainable &&
+      base &&
+      changedIndices.length === 0 &&
+      msgs.length === base.length &&
+      base.stateDigest === stateDigest &&
+      base.turn === turn
+    ) {
+      return;
+    }
+
     let offset: number | undefined;
+    let deltaMessageBytes = 0;
     if (chainable && base) {
-      const payload: Record<string, unknown> = { ...(data as unknown as Record<string, unknown>) };
-      delete payload.messages;
-      payload.appended = msgs.slice(base.length);
+      const appended = msgs.slice(base.length);
+      const patched = changedIndices.length > 0
+        ? changedIndices.map((index) => ({ index, message: msgs[index] }))
+        : undefined;
+      const payload: Record<string, unknown> = { ...metaPayload, appended, ...(patched ? { patched } : {}) };
+      deltaMessageBytes =
+        Buffer.byteLength(JSON.stringify(appended), 'utf8') +
+        (patched ? Buffer.byteLength(JSON.stringify(patched), 'utf8') : 0);
       offset = this.record({
         kind,
         format: 'delta',
@@ -701,10 +743,20 @@ export class SessionLog {
         length: msgs.length,
         digests,
         snapsSinceFull: base.snapsSinceFull + 1,
-        deltaBytesSinceFull: base.deltaBytesSinceFull + (this.bytesWritten - offset),
+        deltaBytesSinceFull: base.deltaBytesSinceFull + deltaMessageBytes,
+        stateDigest,
+        turn,
       });
     } else {
-      this.snapState.set(ctx, { offset, length: msgs.length, digests, snapsSinceFull: 0, deltaBytesSinceFull: 0 });
+      this.snapState.set(ctx, {
+        offset,
+        length: msgs.length,
+        digests,
+        snapsSinceFull: 0,
+        deltaBytesSinceFull: 0,
+        stateDigest,
+        turn,
+      });
     }
   }
 
@@ -827,8 +879,8 @@ export class SessionLog {
       const baseData = base.data as Record<string, unknown> | undefined;
       const baseMessages = Array.isArray(baseData?.messages) ? baseData.messages : null;
       if (!baseData || !baseMessages || baseMessages.length > MAX_AUTHENTICATED_MESSAGES) continue;
-      const parts: unknown[][] = [baseMessages];
-      let messageCount = baseMessages.length;
+      const messages: unknown[] = [...baseMessages];
+      let messageCount = messages.length;
       for (let index = chain.length - 2; index >= 0; index--) {
         const delta = chain[index]!;
         const deltaData = delta.data as Record<string, unknown> | undefined;
@@ -836,6 +888,19 @@ export class SessionLog {
         if (!deltaData || !appended) {
           valid = false;
           break;
+        }
+        if (deltaData.patched !== undefined) {
+          if (!Array.isArray(deltaData.patched)) { valid = false; break; }
+          for (const patch of deltaData.patched) {
+            if (!patch || typeof patch !== 'object') { valid = false; break; }
+            const p = patch as { index?: unknown; message?: unknown };
+            if (typeof p.index !== 'number' || !Number.isInteger(p.index) || p.index < 0 || p.index >= messageCount) {
+              valid = false;
+              break;
+            }
+            messages[p.index] = p.message;
+          }
+          if (!valid) break;
         }
         if (appended.length > MAX_AUTHENTICATED_MESSAGES - messageCount) {
           valid = false;
@@ -846,17 +911,13 @@ export class SessionLog {
           valid = false;
           break;
         }
-        parts.push(appended);
+        for (const message of appended) messages.push(message);
       }
       if (!valid) continue;
-      const messages = new Array<unknown>(messageCount);
-      let cursor = 0;
-      for (const part of parts) {
-        for (const message of part) messages[cursor++] = message;
-      }
       const latestData = candidate.data as Record<string, unknown>;
       const data: Record<string, unknown> = { ...latestData, messages };
       delete data.appended;
+      delete data.patched;
       return { ...candidate, format: 'full', data };
     }
     return null;
@@ -900,8 +961,22 @@ export class SessionLog {
     // edited) is not validated.
     const claimed = delta.messageCount;
     if (typeof claimed === 'number' && baseMsgs.length + appended.length !== claimed) return null;
-    const data: Record<string, unknown> = { ...deltaData, messages: [...baseMsgs, ...appended] };
+    const messages = [...baseMsgs];
+    if (deltaData.patched !== undefined) {
+      if (!Array.isArray(deltaData.patched)) return null;
+      for (const patch of deltaData.patched) {
+        if (!patch || typeof patch !== 'object') return null;
+        const p = patch as { index?: unknown; message?: unknown };
+        if (typeof p.index !== 'number' || !Number.isInteger(p.index) || p.index < 0 || p.index >= messages.length) {
+          return null;
+        }
+        messages[p.index] = p.message;
+      }
+    }
+    for (const m of appended) messages.push(m);
+    const data: Record<string, unknown> = { ...deltaData, messages };
     delete data.appended;
+    delete data.patched;
     return { ...delta, format: 'full', data };
   }
 

@@ -71,12 +71,19 @@ function onPath(bin: string): boolean {
 }
 
 /** Resolve the first actually-installed copy helper for this platform. */
-export function resolveClipboardBin(platform: NodeJS.Platform = process.platform): CopySpec | null {
+export function resolveClipboardBin(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): CopySpec | null {
+  if (platform === 'linux' || platform === 'freebsd') {
+    const wayland: CopySpec = { bin: 'wl-copy', args: [] };
+    // Only prefer wl-copy when a Wayland compositor is actually active; on X11 sessions where
+    // wl-clipboard happens to be installed, wl-copy fails immediately with "Failed to connect".
+    const candidates = env.WAYLAND_DISPLAY ? [wayland, ...LINUX_FALLBACKS] : [...LINUX_FALLBACKS];
+    return candidates.find((c) => onPath(c.bin)) ?? null;
+  }
   const primary = pickCopySpec(platform);
-  const candidates = [primary, ...(platform === 'linux' || platform === 'freebsd' ? LINUX_FALLBACKS : [])].filter(
-    Boolean,
-  ) as CopySpec[];
-  return candidates.find((c) => onPath(c.bin)) ?? null;
+  return primary && onPath(primary.bin) ? primary : null;
 }
 
 /** True if any platform clipboard helper is available. */
@@ -109,12 +116,17 @@ const LINUX_PASTE_FALLBACKS: PasteSpec[] = [
 ];
 
 /** Resolve the first actually-installed paste helper for this platform. */
-export function resolvePasteBin(platform: NodeJS.Platform = process.platform): PasteSpec | null {
+export function resolvePasteBin(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): PasteSpec | null {
+  if (platform === 'linux' || platform === 'freebsd') {
+    const wayland: PasteSpec = { bin: 'wl-paste', args: ['--no-newline'] };
+    const candidates = env.WAYLAND_DISPLAY ? [wayland, ...LINUX_PASTE_FALLBACKS] : [...LINUX_PASTE_FALLBACKS];
+    return candidates.find((c) => onPath(c.bin)) ?? null;
+  }
   const primary = pastePrimary(platform);
-  const candidates = [primary, ...(platform === 'linux' || platform === 'freebsd' ? LINUX_PASTE_FALLBACKS : [])].filter(
-    Boolean,
-  ) as PasteSpec[];
-  return candidates.find((c) => onPath(c.bin)) ?? null;
+  return primary && onPath(primary.bin) ? primary : null;
 }
 
 /** Cap on clipboard reads — a runaway clipboard (screen recording buffer, huge log copy)
@@ -194,14 +206,30 @@ export function copyToClipboard(text: string): Promise<boolean> {
       resolve(false);
       return;
     }
-    child.on('error', () => resolve(false));
-    child.on('close', (code) => resolve(code === 0));
+    let done = false;
+    const finish = (ok: boolean): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* already gone */
+      }
+      finish(false);
+    }, 2000);
+    timer.unref?.();
+    child.on('error', () => finish(false));
+    child.on('close', (code) => finish(code === 0));
     // Broken-pipe / closed-stdin on a fast helper is an async 'error', not a throw.
-    child.stdin?.on('error', () => resolve(false));
+    child.stdin?.on('error', () => finish(false));
     try {
       child.stdin?.end(text);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }

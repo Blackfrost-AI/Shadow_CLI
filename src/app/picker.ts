@@ -1,10 +1,11 @@
 import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui';
-import type { Component } from '@earendil-works/pi-tui';
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
 import { approvalText } from '../util/approvalText.js';
 import { GLYPHS } from '../tui/glyphs.js';
 import { C } from '../tui/theme.js';
 import { style } from './ansi.js';
 import { panelRows } from './panel.js';
+import { digitInput, isKeyChar, printableText } from './overlayInput.js';
 
 /** A choice is committed only by Enter, including multi-digit numbered choices. */
 export class ChoicePicker<T> implements Component {
@@ -49,20 +50,32 @@ export class ChoicePicker<T> implements Component {
       return;
     }
     if (this.searching && !matchesKey(data, 'up') && !matchesKey(data, 'down')) {
+      const ch = printableText(data);
       if (matchesKey(data, 'backspace')) this.query = this.query.slice(0, -1);
-      else if (!/[\x00-\x1f\x7f]/.test(data)) this.query = (this.query + data).slice(0, 150);
+      else if (ch) this.query = (this.query + ch).slice(0, 150);
       this.cursor = 0; this.typed = '';
-    } else if (data === '/') { this.searching = true; this.typed = ''; }
-    else if (/^\d+$/.test(data)) {
-      this.typed = (this.typed + data).slice(0, 6);
+    } else if (isKeyChar(data, '/')) { this.searching = true; this.typed = ''; }
+    else if (digitInput(data)) {
+      this.typed = (this.typed + digitInput(data)!).slice(0, 6);
       const i = Number(this.typed) - 1;
       if (items[i] !== undefined) this.cursor = i;
-    } else if (matchesKey(data, 'up') || data === 'k') {
+    } else if (matchesKey(data, 'up') || isKeyChar(data, 'k')) {
       this.cursor = (this.cursor - 1 + items.length) % Math.max(1, items.length); this.typed = '';
-    } else if (matchesKey(data, 'down') || data === 'j') {
+    } else if (matchesKey(data, 'down') || isKeyChar(data, 'j')) {
       this.cursor = (this.cursor + 1) % Math.max(1, items.length); this.typed = '';
     } else if (matchesKey(data, 'backspace')) this.typed = this.typed.slice(0, -1);
     else return;
     this.options.repaint();
+  }
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const items = this.filtered();
+    if (event.type === 'wheel' && items.length) {
+      const delta = (event.wheelDelta ?? 0) >= 0 ? 1 : -1;
+      this.cursor = Math.max(0, Math.min(items.length - 1, this.cursor + delta));
+      this.typed = '';
+      this.options.repaint();
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 }

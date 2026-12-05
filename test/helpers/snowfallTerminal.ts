@@ -31,6 +31,7 @@ export class HeadlessTerminal implements PiTerminal {
   clearScreen(): void { this.write('\x1b[2J'); }
   setTitle(title: string): void { this.write(`\x1b]2;${title}\x07`); }
   setProgress(): void {}
+  setProgramStatus(): void {}
   resize(columns: number, rows: number): void {
     this.columns = columns; this.rows = rows;
     this.screen.resize(columns, rows); this.onResize();

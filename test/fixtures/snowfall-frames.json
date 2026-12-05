@@ -161,7 +161,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "6326e75a88a0a8ec5739ec6270257f55f6d0b42a26ff27e08cb20e17e6840499"
+    "attributes": "a957936c7d5291a15408ca378b1f9676ca3f751fba36dfd0e360fa4a1a72e524"
   },
   "og/120": {
     "lines": [
@@ -202,7 +202,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "9642c62358638d43f26721ac5c5f112d9b98bb5dc3c624987eccb3869023e672"
+    "attributes": "82ff8fc99f172f313d02ce75b794c9d3ad92c7b3bf0602ff1074fc3395188e35"
   },
   "og/200": {
     "lines": [
@@ -243,7 +243,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "710fca77e7c6e9ff3dfdebc00f8e42a1e20e85b9cff0f3be403573e08b6ff856"
+    "attributes": "55195e76b18298ad880f3f50c16e6f86f03ca9a1d05cdb885071f4869a8397b7"
   },
   "shadow/80": {
     "lines": [
@@ -284,7 +284,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "c9be5ce98d648bb21ae49e66fe808b9bd102aeefa76f41770f75be89694248a9"
+    "attributes": "b23ec45c36d8743b5a0cd2b4fe19fc1e627f68dd5c373e88b4b5869408348954"
   },
   "shadow/120": {
     "lines": [
@@ -325,7 +325,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "add7796c0aa75b66da8fb8a64fe85d8da39bcd4ce0aab8836c6419216c58921d"
+    "attributes": "63262e29448866c7836a008e470c2b3a515087a6219bbca385c0371277f2fda3"
   },
   "shadow/200": {
     "lines": [
@@ -366,7 +366,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "8af73e60ce986e9c7f1d84d6c6b5d0b7f1e7d527b998d8431f9a56e55bbbbed6"
+    "attributes": "af7c2d51358dd9f537093be784e2eac75f9aa07fbd2bfd4ffcbd24720da0a72e"
   },
   "pipboy/80": {
     "lines": [
@@ -407,7 +407,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "22273ff2ccf7733b616cc963d2bb447acd9eeb6a9678a2780ee34f1ba4510d40"
+    "attributes": "f7e48ad5ec9cd9672267e59dac204760569c8d7a3ed32f557e6ec55bca800a46"
   },
   "pipboy/120": {
     "lines": [
@@ -448,7 +448,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "0c00d820ac51cc0999033f58f261d0ad2bd5de88309ded16bd102cf45833db6c"
+    "attributes": "d270704d944a44b4bd98364c1f144ab1e63af94f71dd2360b6c0f646040affb1"
   },
   "pipboy/200": {
     "lines": [
@@ -489,7 +489,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "570e19ec94553673b9e3bf7dfa08a73a41f2ed006788d887df15e9d5949de445"
+    "attributes": "cbe89d1da127664baf3d7d725d3225b5144c7a16517a9f302d99a3494ed88fbd"
   },
   "cyberpunk/80": {
     "lines": [
@@ -530,7 +530,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "e73fa682f8b7265f926f2f225814bb4c005bb69520cce3c37d97b4461ea41c55"
+    "attributes": "761b38894eca64b188ffe1cc1e2a64e038a958bd117e96ccaa233ded8cdba2b0"
   },
   "cyberpunk/120": {
     "lines": [
@@ -571,7 +571,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "eff1e45aed5ca9f925f39f00ee6432cee26f9e0caac503d94cca91ba1b012b9f"
+    "attributes": "f3742a93ebcd6b9f8bb7e88534becb115a43cba5d4977162cb8d26a4fa091a9a"
   },
   "cyberpunk/200": {
     "lines": [
@@ -612,7 +612,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "6035bb3b7ebc468003d967e8e9435bcf572c53ca053fda92cb03017b4902d457"
+    "attributes": "eca1745fceede05cbb3b5a06ce260feabdd4cc74c2227f19d778ba88c04abf6f"
   },
   "coder-chick/80": {
     "lines": [
@@ -653,7 +653,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "36ef901c28af44e1109dec17c28917139ea2e228c80b41478a63c8b8c787e03b"
+    "attributes": "98c87308640cb7f3bf429d1637f00c963b4ae97b72911b629f993ebd6de22d7d"
   },
   "coder-chick/120": {
     "lines": [
@@ -694,7 +694,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "08d53cc4e121fc0f08d0f08f0a1a15d4749773aa030447149844c4ea66a00528"
+    "attributes": "513a6488399985018a6a90a0a94dc41e483f533da4986b015241639c0a8cc39a"
   },
   "coder-chick/200": {
     "lines": [
@@ -735,7 +735,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "42f3730da1e4bd61caa639a6b385fafb9dcae51618a7cfd30bf11d987b357720"
+    "attributes": "83addea8c56f0442a81e90f6965df58ac6fb454b99440f711f448add4475d65d"
   },
   "matrix/80": {
     "lines": [
@@ -776,7 +776,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "af5b3cc49ac6e4bd371bf6902ec5c9ff08798f8d0be4d78689ae0d3b33579cdc"
+    "attributes": "28a1516a3df30461f5d6d472a6cdf045bb5a6a5bf2fc07cce74caab9275061ad"
   },
   "matrix/120": {
     "lines": [
@@ -817,7 +817,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "2eae472c03a2096a3ba2881184991fcb88e71b49362ade4af47a1a618b4e8506"
+    "attributes": "7797efbeef669bf9d647c57f6acc00129793b9f0f6243c4b93095180755096bd"
   },
   "matrix/200": {
     "lines": [
@@ -858,7 +858,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "856863dfc9ec57884e25c254a115100d4a0a6f427e21b7b3e5c14e69cc3e645c"
+    "attributes": "a3502c760763a567a36798dfea490cd7ea733b31f552b82a30780ae9951344f1"
   },
   "mono/80": {
     "lines": [
@@ -899,7 +899,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "ccfbbc18a178cbe94c59a54ca458ff63832c76cef06c93e53082b65f68836310"
+    "attributes": "91b47db0b869406532989b714f54a6bacf4e9e7ae7a7d287d1b874831eec5d64"
   },
   "mono/120": {
     "lines": [
@@ -940,7 +940,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "6b2f08cc672fd78b329c82ee9d36b1cda6c52161ec5c1aad401fb4ef10d8f595"
+    "attributes": "5eb18ee40a8fb34cfcd75cf84e223b38af2059634a6e64c7c708d4d040b7835d"
   },
   "mono/200": {
     "lines": [
@@ -981,7 +981,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "b7fdef8155f1cfc7d0d18416e40e42927dfa5badc1023682c15dd2f9a513d8e6"
+    "attributes": "92d46cda2e28b6433f7371ac7443960d45fdfa0966f61292deb69ad3c69e609b"
   },
   "light/80": {
     "lines": [
@@ -1022,7 +1022,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "9da802b019c1b40f34235ca53a58413c96ee9057134e711e1c5b71265f8b4ea9"
+    "attributes": "38f493441c119e625a631145e6da4cbbdfe2e7c6043a2f8a300b329f4beca92e"
   },
   "light/120": {
     "lines": [
@@ -1063,7 +1063,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "02cccbb4b6694b619865182dd64adbc1347f29391b2017fc5a8917439b1b9398"
+    "attributes": "25d18944a5a5956559b9f160c4b4a16dda16f06e8150c4d377bf4eca760fae93"
   },
   "light/200": {
     "lines": [
@@ -1104,7 +1104,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "d671a86a8dff9d89465482eb1e9129c975a9bd80016667f0ab0b0d6faeee8266"
+    "attributes": "0a30b7c7aa3e3e7b17876a4b26a0cb44efb86a3edcad3c8b078beef3065b86ea"
   },
   "colorblind/80": {
     "lines": [
@@ -1145,7 +1145,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "aa5827e2d9ed6caf038c925a01ccd4f17793b9d6dfa25ea36203e860c756fb84"
+    "attributes": "adee920dfaf0221aac025de62d50f349c3817f0e0ccbdc89d4012bbb5a7d4164"
   },
   "colorblind/120": {
     "lines": [
@@ -1186,7 +1186,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "f9e8005f339cbd5c466dc9616d40d2773ad48da619291ebb9353089d6ba87507"
+    "attributes": "c1c169df2c4980e59cbdd4bebb2f6eaadacbe6d1377fec47c75f24477ec9a662"
   },
   "colorblind/200": {
     "lines": [
@@ -1227,7 +1227,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "317eae4243baf18be563b09ee24993741f390dd52d0285703665d490a13b713b"
+    "attributes": "6e95de16d3eafc013e0d9a079312d2712d80a1833a18b624c47db734c294d52a"
   },
   "high-contrast/80": {
     "lines": [
@@ -1268,7 +1268,7 @@
       "",
       "  auto-read · local / frost-coder                1 agent · 1/3 tasks · ctx 28%  "
     ],
-    "attributes": "a890c98fcd82939598dfe84015c54f20c7e96cb8e80bfa5c7d54fbbb4a3224a5"
+    "attributes": "70396b844e620755d4d856a4ee114eb80ce81f5c3ec9c5118771d6906de82206"
   },
   "high-contrast/120": {
     "lines": [
@@ -1309,7 +1309,7 @@
       "",
       "  auto-read  ·  local / frost-coder                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "083698e511076630a66d44d1187bf87532caca051ad9d292d2a68d9c1800f422"
+    "attributes": "5c8235e7a37f8b10050d317158205d9382a24db1b657725e91e997dc0f4bf66b"
   },
   "high-contrast/200": {
     "lines": [
@@ -1350,6 +1350,6 @@
       "",
       "  auto-read  ·  local / frost-coder                                                                                                                      1 agent  ·  1/3 tasks  ·  ctx 28%  ·  $0.0123  "
     ],
-    "attributes": "78f7683f69e558b09a91ff38cb68c222cb816ef21abb495bcd3b5ce6efdbdee8"
+    "attributes": "eb8d16c0ce8c71434eb437edaea06ed527548dac035d09e847b21e3747601294"
   }
 }

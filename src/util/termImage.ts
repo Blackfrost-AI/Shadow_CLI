@@ -10,7 +10,7 @@
  * durable text placeholder + offer save/open, so an image is never truly lost when it scrolls away.
  * See the `image` TranscriptItem render in flatten.ts.
  */
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -92,8 +92,9 @@ function itermImage(bytes: Buffer, cols: number, name: string): string {
 }
 
 /**
- * Kitty graphics APC, chunked (Kitty caps a single transmission's base64 at ~4096 chars). The image
- * bytes are sent as a file (`t=f` → Kitty decodes PNG/JPEG/GIF/WebP); display width set in cells.
+ * Kitty graphics APC, chunked (Kitty caps a single transmission's base64 at ~4096 chars). Raw PNG
+ * bytes are sent directly (`f=100,t=d` — NOT `t=f`, which expects a base64-encoded filesystem path);
+ * display width set in cells.
  */
 function kittyImage(bytes: Buffer, cols: number): string {
   const b64 = bytes.toString('base64');
@@ -104,7 +105,7 @@ function kittyImage(bytes: Buffer, cols: number): string {
     const slice = b64.slice(i, i + CHUNK);
     const more = i + CHUNK < b64.length;
     // First chunk carries the action/format; m=1 on every chunk that has another following it.
-    const opts = i === 0 ? `${colOpt}a=T,t=f${more ? ',m=1' : ''}` : more ? 'm=1' : '';
+    const opts = i === 0 ? `${colOpt}a=T,f=100,t=d${more ? ',m=1' : ''}` : more ? 'm=1' : '';
     // APC introducer is ESC _ (0x1b 0x5f), then 'G'. This emitted a bare `ESC G` (0x1b 0x47) —
     // not a recognised escape at all, so Kitty rendered no image AND slice-ansi counted the base64
     // as visible text, letting the row's wrap="truncate" shred it into ~100 chars of garbage in
@@ -197,7 +198,11 @@ export function saveAndOpen(bytes: Buffer, mediaType: string, name?: string): st
   if (!canOpenViewer()) return path; // nobody is watching — never launch a GUI
   const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
   try {
-    execFileSync(opener, [path], { stdio: 'ignore' });
+    const child = spawn(opener, [path], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {
+      // No viewer available — the file is still on disk; the returned path lets the user open it.
+    });
+    child.unref();
   } catch {
     // No viewer available — the file is still on disk; the returned path lets the user open it.
   }

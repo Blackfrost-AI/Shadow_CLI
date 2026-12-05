@@ -83,6 +83,8 @@ export interface LoopDepsInput {
  */
 export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
   const { cfg } = input;
+  const activePreset = cfg.models?.find((m) => m.model === input.model && m.provider === input.provider.name)
+    ?? cfg.models?.find((m) => m.model === input.model);
   return {
     provider: input.provider,
     registry: input.registry,
@@ -113,7 +115,10 @@ export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
 
     // --- derived from cfg; identical at every call site ---
     maxOutputTokens: cfg.maxOutputTokens,
-    temperature: cfg.temperature,
+    temperature: activePreset?.temperature ?? cfg.temperature,
+    topP: activePreset?.topP ?? cfg.topP,
+    presencePenalty: activePreset?.presencePenalty ?? cfg.presencePenalty,
+    repetitionPenalty: activePreset?.repetitionPenalty ?? cfg.repetitionPenalty,
     effort: cfg.effort,
     cacheTtl: cfg.cacheTtl,
     fastMode: cfg.fastMode,

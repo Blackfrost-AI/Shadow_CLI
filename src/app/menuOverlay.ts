@@ -7,10 +7,11 @@
  *  - Esc clears search first, then goes back one level, then closes at root
  *  - ← / Backspace goes back one level (when not typing a search query)
  */
-import type { Component, OverlayHandle, TuiAltScreen } from '@earendil-works/pi-tui';
+import type { Component, OverlayHandle, TuiAltScreen, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
 import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { C } from '../tui/theme.js';
 import { style } from './ansi.js';
+import { digitInput, isKeyChar, printableText } from './overlayInput.js';
 import {
   buildMenuTree,
   flattenMenuLeaves,
@@ -129,15 +130,16 @@ export class MenuOverlay implements Component {
         this.tui.requestRender();
         return;
       }
-      if (!/[\x00-\x1f\x7f]/.test(data)) {
-        this.query = (this.query + data).slice(0, 80);
+      const ch = printableText(data);
+      if (ch) {
+        this.query = (this.query + ch).slice(0, 80);
         this.selected = 0;
         this.scroll = 0;
         this.tui.requestRender();
       }
       return;
     }
-    if (data === '/') {
+    if (isKeyChar(data, '/')) {
       this.searching = true;
       this.selected = 0;
       this.scroll = 0;
@@ -148,20 +150,21 @@ export class MenuOverlay implements Component {
       if (this.goBack()) this.tui.requestRender();
       return;
     }
-    if (matchesKey(data, 'up') || matchesKey(data, 'ctrl+p') || data === 'k') {
+    if (matchesKey(data, 'up') || matchesKey(data, 'ctrl+p') || isKeyChar(data, 'k')) {
       this.selected = Math.max(0, this.selected - 1);
       this.clampScroll(nodes.length);
       this.tui.requestRender();
       return;
     }
-    if (matchesKey(data, 'down') || matchesKey(data, 'ctrl+n') || data === 'j') {
+    if (matchesKey(data, 'down') || matchesKey(data, 'ctrl+n') || isKeyChar(data, 'j')) {
       this.selected = Math.min(Math.max(0, nodes.length - 1), this.selected + 1);
       this.clampScroll(nodes.length);
       this.tui.requestRender();
       return;
     }
-    if (/^[1-9]$/.test(data)) {
-      const idx = Number(data) - 1;
+    const dig = digitInput(data);
+    if (dig && /^[1-9]$/.test(dig)) {
+      const idx = Number(dig) - 1;
       if (nodes[idx]) {
         this.selected = idx;
         this.clampScroll(nodes.length);
@@ -173,6 +176,18 @@ export class MenuOverlay implements Component {
       this.activateNode(nodes[this.selected]);
       return;
     }
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const nodes = this.level();
+    if (event.type === 'wheel' && nodes.length) {
+      const delta = (event.wheelDelta ?? 0) >= 0 ? 1 : -1;
+      this.selected = Math.max(0, Math.min(nodes.length - 1, this.selected + delta));
+      this.clampScroll(nodes.length);
+      this.tui.requestRender();
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 
   private activateNode(node: MenuNode | undefined): void {

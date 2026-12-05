@@ -267,13 +267,13 @@ export const THEMES = {
   },
 } as const;
 export type ThemeName = keyof typeof THEMES;
-export const THEME_NAMES = ['snowfall', 'og', 'shadow', 'pipboy', 'cyberpunk', 'coder-chick', 'matrix', 'mono', 'light', 'colorblind', 'high-contrast'] as const;
+export const THEME_NAMES = ['shadow', 'og', 'snowfall', 'pipboy', 'cyberpunk', 'coder-chick', 'matrix', 'mono', 'light', 'colorblind', 'high-contrast'] as const;
 export type CanonicalThemeName = (typeof THEME_NAMES)[number];
 
 export const THEME_DESCRIPTIONS: Record<CanonicalThemeName, string> = {
-  snowfall: 'Cold midnight, pale ice and crystal marks. The default Shadow palette.',
+  shadow: 'Default Shadow palette: true black with high-contrast colorblind-safe accents.',
   og: 'Original Shadow palette: calm dark terminal with cyan/violet accents.',
-  shadow: 'True black. Sets the terminal background itself for a focused session; colorblind-safe accents.',
+  snowfall: 'Cold midnight, pale ice and crystal marks.',
   pipboy: 'Soft green phosphor with amber warnings; retro but low-glare.',
   cyberpunk: 'Cyan, magenta, and yellow accents on a high-contrast dark base.',
   'coder-chick': 'Rose/pink accent palette with neutral text and readable status colors.',
@@ -335,7 +335,7 @@ export interface Palette {
   selection?: string;
 }
 
-export const C: Palette = { ...THEMES.snowfall };
+export const C: Palette = { ...THEMES.shadow };
 
 export function normalizeThemeName(name: string | undefined): CanonicalThemeName | null {
   if (!name) return null;
@@ -346,7 +346,7 @@ export function normalizeThemeName(name: string | undefined): CanonicalThemeName
 
 /** Swap the active palette in place. Caller must trigger a re-render to repaint. */
 export function applyTheme(name: ThemeName | string): void {
-  const theme = normalizeThemeName(name) ?? 'snowfall';
+  const theme = normalizeThemeName(name) ?? 'shadow';
   // Reset BEFORE assigning: Object.assign only copies keys the new theme DEFINES, so a theme
   // that omits an optional token silently inherits the previous theme's value — `light` was
   // painted with `og`'s user band and paletteSnapshot() then reported a palette not in use.
@@ -380,6 +380,6 @@ export function backgroundSequence(bg: string | null, isTTY: boolean, env: NodeJ
 
 /** The background the named theme asserts (null = inherit the terminal's own). */
 export function themeBackground(name: string | undefined): string | null {
-  const theme = normalizeThemeName(name) ?? 'snowfall';
+  const theme = normalizeThemeName(name) ?? 'shadow';
   return THEMES[theme].bg;
 }

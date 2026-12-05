@@ -27,6 +27,11 @@ export function dropOneQueuedByText<T extends { text: string }>(queue: readonly 
  * `queue` must already contain the entry being submitted as its LAST element (both frontends push
  * before asking).
  */
+import { BG_TASK_WAKE_LINE } from './busListeners.js';
+
 export function queuedAhead<T extends { text: string }>(queue: readonly T[]): number {
-  return queue.slice(0, -1).filter((entry) => entry.text.trim()).length;
+  return queue.slice(0, -1).filter((entry) => {
+    const trimmed = entry.text.trim();
+    return Boolean(trimmed) && trimmed !== BG_TASK_WAKE_LINE;
+  }).length;
 }

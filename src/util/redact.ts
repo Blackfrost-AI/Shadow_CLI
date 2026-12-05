@@ -101,6 +101,17 @@ export function getSecretScanRules(): SecretScanRule[] {
   ];
 }
 
+const ENV_KEY_SECRET_CACHE = new Map<string, boolean>();
+
+function isSensitiveEnvKey(key: string): boolean {
+  let hit = ENV_KEY_SECRET_CACHE.get(key);
+  if (hit === undefined) {
+    hit = ENV_KEY_RE.test(key);
+    if (ENV_KEY_SECRET_CACHE.size < 2048) ENV_KEY_SECRET_CACHE.set(key, hit);
+  }
+  return hit;
+}
+
 export function redactString(s: string): string {
   if (!s) return s;
   let out = s;
@@ -114,9 +125,11 @@ export function redactString(s: string): string {
   // 1. Redact the literal values of sensitive environment variables. Skip
   //    empty/trivial values: a 1–3 char value (e.g. "1", "on") would otherwise
   //    cause pathological over-redaction of ordinary text.
-  for (const [key, value] of Object.entries(process.env)) {
+  const env = process.env;
+  for (const key in env) {
+    if (!isSensitiveEnvKey(key)) continue;
+    const value = env[key];
     if (!value || value.length < 4) continue;
-    if (!ENV_KEY_RE.test(key)) continue;
     if (out.includes(value)) out = out.split(value).join('[REDACTED]');
   }
 

@@ -1,6 +1,6 @@
 // Fullscreen composition. Components read live state; layout owns the available space.
-import { CURSOR_MARKER, Editor, ScrollView, Spacer, VStack, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
-import type { Component, EditorTheme, TUI, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
+import { CURSOR_MARKER, Editor, ScrollView, Spacer, VStack, getKeybindings, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import type { AutocompleteProvider, Component, EditorTheme, TUI, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
 import type { TodoItem } from '../agent/todo.js';
 import type { SubAgentView } from '../tui/subagentPanel.js';
 import { BORDER, GLYPHS, SPACING } from '../tui/glyphs.js';
@@ -133,8 +133,21 @@ export class SnowfallStatus implements Component {
  * and map mouse coordinates back to those original rows so clicks still edit the visible text. */
 export class SnowfallEditor extends Editor {
   private rowMap: number[] = [];
+  private shadowAutocomplete: (AutocompleteProvider & { consumeAppliedSubmit?: () => boolean }) | null = null;
   constructor(tui: TUI, theme: EditorTheme, private getState: () => SnowfallState, private rows: () => number) {
     super(tui, theme, { paddingX: SPACING.page, autocompleteMaxVisible: 8 });
+  }
+  override setAutocompleteProvider(provider: AutocompleteProvider): void {
+    this.shadowAutocomplete = provider as AutocompleteProvider & { consumeAppliedSubmit?: () => boolean };
+    super.setAutocompleteProvider(provider);
+  }
+  override handleInput(data: string): void {
+    const confirmingAutocomplete =
+      this.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm');
+    super.handleInput(data);
+    if (confirmingAutocomplete && !this.isShowingAutocomplete() && this.shadowAutocomplete?.consumeAppliedSubmit?.()) {
+      super.handleInput(data);
+    }
   }
   protected override renderTopBorder(width: number, hidden: number): string {
     const s = this.getState();

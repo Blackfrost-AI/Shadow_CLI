@@ -69,11 +69,12 @@ function repairJson(input: string): string | null {
   const last = Math.max(t.lastIndexOf('}'), t.lastIndexOf(']'));
   if (first !== Infinity && last > first) t = t.slice(first, last + 1);
 
-  // 3. Python / JS literals → JSON.
-  t = t.replace(/\bTrue\b/g, 'true').replace(/\bFalse\b/g, 'false').replace(/\bNone\b/g, 'null');
-
-  // 4. Remove trailing commas before a closing } or ].
-  t = t.replace(/,(\s*[}\]])/g, '$1');
+  // 3 & 4. String-aware repair OUTSIDE JSON string literals:
+  //        - Python literals (True/False/None → true/false/null)
+  //        - Trailing commas before a closing } or ]
+  // Running regexes blindly across the whole payload corrupted Python/JS source code inside
+  // write_file / edit_file arguments whenever step 6 (raw newline escaping) triggered repairJson.
+  t = repairStructuralTokensOutsideStrings(t);
 
   // 5. Single-quoted → double-quoted, but ONLY when there are no double quotes to
   //    mangle (a whole object quoted with ' instead of "). Best-effort, conservative.
@@ -134,6 +135,60 @@ function escapeControlCharsInStrings(input: string): string {
     out += ch;
   }
   return changed ? out : input;
+}
+
+/**
+ * Rewrite Python boolean/null literals and trailing commas ONLY outside JSON string literals,
+ * leaving string values (such as Python/JS code payloads) byte-for-byte untouched.
+ */
+function repairStructuralTokensOutsideStrings(input: string): string {
+  const isWord = (c: string | undefined): boolean => !!c && /[A-Za-z0-9_$]/.test(c);
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    // Trailing comma before closing } or ] (skipping whitespace only).
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j]!)) j++;
+      if (input[j] === '}' || input[j] === ']') continue;
+      out += ch;
+      continue;
+    }
+    // Python literals outside strings on word boundaries.
+    if (!isWord(input[i - 1])) {
+      if (input.startsWith('True', i) && !isWord(input[i + 4])) {
+        out += 'true';
+        i += 3;
+        continue;
+      }
+      if (input.startsWith('False', i) && !isWord(input[i + 5])) {
+        out += 'false';
+        i += 4;
+        continue;
+      }
+      if (input.startsWith('None', i) && !isWord(input[i + 4])) {
+        out += 'null';
+        i += 3;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
 }
 
 function idx(s: string, ch: string): number {

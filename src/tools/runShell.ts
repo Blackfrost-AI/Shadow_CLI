@@ -15,6 +15,23 @@ const MAX_CAPTURE = 8 * 1024 * 1024; // cap retained stdout/stderr per stream
 const STDOUT_CLAMP = 16_000;
 const STDERR_CLAMP = 8_000;
 
+/**
+ * Head+tail clamp for shell output: errors, stack traces, and test summaries almost always live
+ * at the END of stdout/stderr, whereas a pure head-clamp discards them. Keep ~25% head + ~75%
+ * tail and point to the full on-disk log when available.
+ */
+export function headTailClamp(text: string, limit: number, logPath?: string): string {
+  if (text.length <= limit) return text;
+  const omitted = text.length - limit;
+  const pathNote = logPath ? `; full log: ${logPath}` : '';
+  const marker = `\n... [truncated ${omitted} chars${pathNote}] ...\n`;
+  if (limit <= marker.length + 32) return clamp(text, limit);
+  const avail = limit - marker.length;
+  const headLen = Math.floor(avail * 0.25);
+  const tailLen = avail - headLen;
+  return text.slice(0, headLen) + marker + text.slice(text.length - tailLen);
+}
+
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -531,16 +548,19 @@ export function makeRunShell(
         // swallowed by killTree), the 'close' event never fires and this Promise would never settle,
         // hanging the WHOLE agent turn on ESC/timeout. After a kill, arm a grace timer that force-resolves
         // with the aborted/timeout result so control always returns to the user.
+        let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
         const graceResolve = (): void => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           if (graceTimer) clearTimeout(graceTimer);
+          if (sigkillTimer) clearTimeout(sigkillTimer);
+          stopTails();
           ctx.signal.removeEventListener('abort', onAbort);
           const data: RunShellData = {
             command: input.command,
-            stdout: clamp(stdout, STDOUT_CLAMP),
-            stderr: clamp(stderr, STDERR_CLAMP),
+            stdout: headTailClamp(stdout, STDOUT_CLAMP, log.outPath),
+            stderr: headTailClamp(stderr, STDERR_CLAMP, log.errPath),
             exitCode: null,
             signal: 'SIGKILL',
             timedOut,
@@ -570,18 +590,27 @@ export function makeRunShell(
 
         const onAbort = (): void => {
           aborted = true;
-          // Same reasoning as the timeout: interrupt the TURN, not the user's work.
-          if (opts.bg) {
+          // Distinguish steering from an explicit user interrupt (Esc / Ctrl+C / shutdown):
+          //   - `user_steer`: the operator is redirecting the turn without asking to kill in-flight
+          //     work, so promote the detached shell to the background registry.
+          //   - explicit abort (Esc / Ctrl+C): the operator wants the runaway command STOPPED.
+          //     Send SIGTERM first, escalate to SIGKILL after 1.5s, and fail cleanly as aborted.
+          if (opts.bg && ctx.signal.reason === 'user_steer') {
             promoteToBackground();
             return;
           }
-          killTree(child, 'SIGKILL');
+          killTree(child, 'SIGTERM');
+          sigkillTimer = setTimeout(() => {
+            if (!settled) killTree(child, 'SIGKILL');
+          }, 1500);
+          sigkillTimer.unref?.();
           graceTimer = setTimeout(graceResolve, GRACE_MS);
         };
 
         const cleanup = (): void => {
           clearTimeout(timer);
           if (graceTimer) clearTimeout(graceTimer);
+          if (sigkillTimer) clearTimeout(sigkillTimer);
           ctx.signal.removeEventListener('abort', onAbort);
         };
 
@@ -616,8 +645,8 @@ export function makeRunShell(
             : `Command exceeded ${reason}, so it was NOT killed.`;
           const data: RunShellData = {
             command: input.command,
-            stdout: clamp(stdout, STDOUT_CLAMP),
-            stderr: clamp(stderr, STDERR_CLAMP),
+            stdout: headTailClamp(stdout, STDOUT_CLAMP, log.outPath),
+            stderr: headTailClamp(stderr, STDERR_CLAMP, log.errPath),
             exitCode: null,
             signal: null,
             // NOT reported as timedOut/aborted: the work is alive and is meant to be resumed, and
@@ -662,8 +691,8 @@ export function makeRunShell(
           cleanup();
           const data: RunShellData = {
             command: input.command,
-            stdout: clamp(stdout, STDOUT_CLAMP),
-            stderr: clamp(stderr, STDERR_CLAMP),
+            stdout: headTailClamp(stdout, STDOUT_CLAMP, log.outPath),
+            stderr: headTailClamp(stderr, STDERR_CLAMP, log.errPath),
             exitCode: code,
             signal: sig,
             timedOut,

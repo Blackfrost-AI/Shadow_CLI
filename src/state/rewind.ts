@@ -1,5 +1,5 @@
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { existsSync, readFileSync, rmSync, lstatSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rmSync, lstatSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveWithin } from '../safety/workspaceJail.js';
 import { atomicWrite } from '../tools/util.js';
@@ -354,114 +354,147 @@ type SnapshotLine = {
   turn?: number;
   format?: string;
   baseOffset?: number;
-  data?: ContextSnapshotData & { appended?: Message[] };
+  data?: ContextSnapshotData & { appended?: Message[]; patched?: Array<{ index: number; message: Message }> };
 };
 
 /**
  * F08-07: the rewindable turns of a session, NEWEST FIRST, each carrying the prompt that
  * produced it. Feeds the /rewind picker menu (labels) and the post-rewind composer prefill
  * (full prompts). A missing/empty log yields [] — the menu then says "nothing to rewind to".
+ *
+ * Uses incremental fd reads from `cached.offset` so calling `/rewind` on a multi-megabyte log
+ * reads only the newly appended bytes instead of `readFileSync`ing the entire file every time.
  */
 export function listRewindableTurns(sessionPath: string): RewindableTurn[] {
-  let buf: Buffer;
+  let fd: number;
   try {
-    buf = readFileSync(sessionPath);
+    fd = openSync(sessionPath, 'r');
   } catch {
     return [];
   }
-  const head = buf.toString('utf8', 0, Math.min(buf.length, 128));
-  // Never consume a trailing partial line — the writer may still be appending it.
-  const safeLen = buf.length > 0 && buf[buf.length - 1] === 0x0a ? buf.length : buf.lastIndexOf(0x0a) + 1;
-  const cached = turnListCache.get(sessionPath);
-  const warm = cached && cached.head === head && cached.offset <= safeLen;
-  // shrank/rotated OR replaced (different head) → reparse from the start
+  let head = '';
+  let fileSize = 0;
+  const readSlice = (offset: number, length: number): Buffer => {
+    if (length <= 0) return Buffer.alloc(0);
+    const out = Buffer.allocUnsafe(length);
+    let done = 0;
+    while (done < length) {
+      const n = readSync(fd, out, done, length - done, offset + done);
+      if (n <= 0) break;
+      done += n;
+    }
+    return done === length ? out : out.subarray(0, done);
+  };
+  try {
+    fileSize = fstatSync(fd).size;
+    head = readSlice(0, Math.min(fileSize, 128)).toString('utf8');
+    const cached = turnListCache.get(sessionPath);
+    const warm = cached !== undefined && cached.head === head && cached.offset <= fileSize;
 
-  /** Parse snapshot lines in buf[from, to), resolving deltas against `bases` (offset → resolved
-   *  messages of every earlier snapshot, same semantics as SessionLog.loadSnapshotRecords — a
-   *  delta may point at ANY earlier snapshot line, though the writer normally chains onto the
-   *  immediately previous one). `reparse` is true on the from-0 pass: a base miss there marks
-   *  the chain broken instead of triggering another reparse. */
-  const parseRange = (
-    from: number,
-    to: number,
-    state: { turns: RewindableTurn[]; bases: Map<number, Message[]>; broken: boolean },
-    reparse: boolean,
-  ): { missedBase: boolean } => {
-    let missedBase = false;
-    let start = from;
-    for (let i = from; i <= to; i++) {
-      if (i < to && buf[i] !== 0x0a) continue;
-      const lineOffset = start;
-      const seg = buf.subarray(start, i);
-      start = i + 1;
-      if (!seg.length) continue;
-      let e: SnapshotLine;
-      try {
-        e = JSON.parse(seg.toString('utf8')) as SnapshotLine;
-      } catch {
-        continue; // a corrupt/partial line is skipped, never fatal to the menu
-      }
-      if (e.kind !== 'context_snapshot' || !e.data) continue;
-      let messages: Message[] | undefined;
-      if (e.format === 'delta') {
-        const appended = Array.isArray(e.data.appended) ? e.data.appended : undefined;
-        const baseMsgs = typeof e.baseOffset === 'number' ? state.bases.get(e.baseOffset) : undefined;
-        if (appended && baseMsgs) {
-          messages = [...baseMsgs, ...appended];
-        } else if (appended) {
-          if (!reparse && !state.broken) missedBase = true; // one-shot reparse from 0
-          else state.broken = true; // truly unresolvable — skipped until the next full re-bases
+    const parseSlice = (
+      slice: Buffer,
+      baseFileOffset: number,
+      state: { turns: RewindableTurn[]; bases: Map<number, Message[]>; broken: boolean },
+      reparse: boolean,
+    ): { missedBase: boolean; consumedLen: number } => {
+      const safeLocal = slice.length > 0 && slice[slice.length - 1] === 0x0a
+        ? slice.length
+        : slice.lastIndexOf(0x0a) + 1;
+      let missedBase = false;
+      let start = 0;
+      for (let i = 0; i <= safeLocal; i++) {
+        if (i < safeLocal && slice[i] !== 0x0a) continue;
+        const lineOffset = baseFileOffset + start;
+        const seg = slice.subarray(start, i);
+        start = i + 1;
+        if (!seg.length) continue;
+        let e: SnapshotLine;
+        try {
+          e = JSON.parse(seg.toString('utf8')) as SnapshotLine;
+        } catch {
+          continue; // a corrupt/partial line is skipped, never fatal to the menu
         }
-      } else if (Array.isArray(e.data.messages)) {
-        messages = e.data.messages; // full-form (or legacy — no `format` field — which is full)
+        if (e.kind !== 'context_snapshot' || !e.data) continue;
+        let messages: Message[] | undefined;
+        if (e.format === 'delta') {
+          const appended = Array.isArray(e.data.appended) ? e.data.appended : undefined;
+          const baseMsgs = typeof e.baseOffset === 'number' ? state.bases.get(e.baseOffset) : undefined;
+          if (appended && baseMsgs) {
+            const nextMsgs = [...baseMsgs];
+            let patchOk = true;
+            if (Array.isArray(e.data.patched)) {
+              for (const p of e.data.patched) {
+                if (typeof p?.index !== 'number' || p.index < 0 || p.index >= nextMsgs.length) {
+                  patchOk = false;
+                  break;
+                }
+                nextMsgs[p.index] = p.message;
+              }
+            }
+            if (patchOk) messages = [...nextMsgs, ...appended];
+          } else if (appended) {
+            if (!reparse && !state.broken) missedBase = true; // one-shot reparse from 0
+            else state.broken = true; // truly unresolvable — skipped until the next full re-bases
+          }
+        } else if (Array.isArray(e.data.messages)) {
+          messages = e.data.messages; // full-form (or legacy — no `format` field — which is full)
+        }
+        if (!messages) continue;
+        state.bases.set(lineOffset, messages);
+        state.broken = false; // a resolved snapshot heals whatever came before it
+        const prompt = promptOfSnapshot({ ...e.data, messages });
+        const firstLine = (prompt.split(/\r?\n/, 1)[0] ?? '').trim();
+        state.turns.push({
+          turn: typeof e.turn === 'number' ? e.turn : state.turns.length,
+          prompt,
+          label: firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine,
+        });
       }
-      if (!messages) continue;
-      state.bases.set(lineOffset, messages);
-      state.broken = false; // a resolved snapshot heals whatever came before it
-      const prompt = promptOfSnapshot({ ...e.data, messages });
-      const firstLine = (prompt.split(/\r?\n/, 1)[0] ?? '').trim();
-      state.turns.push({
-        turn: typeof e.turn === 'number' ? e.turn : state.turns.length,
-        prompt,
-        label: firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine,
-      });
-    }
-    return { missedBase };
-  };
+      return { missedBase, consumedLen: safeLocal };
+    };
 
-  // The warm pass seeds its base map with the ONE cached snapshot; deltas appended by the live
-  // writer chain onto it, so that single entry is normally enough. A miss triggers a full
-  // reparse with an empty map (a forward pass always meets a base before the deltas on it).
-  const warmBases = new Map<number, Message[]>();
-  if (warm && cached.lastSnap) warmBases.set(cached.lastSnap.offset, cached.lastSnap.messages);
-  const state = {
-    turns: warm ? cached.turns : [],
-    bases: warmBases,
-    broken: warm ? (cached.broken ?? false) : false,
-  };
-  if (safeLen > (warm ? cached.offset : 0)) {
-    const { missedBase } = parseRange(warm ? cached.offset : 0, safeLen, state, false);
-    if (missedBase) {
-      state.turns = [];
-      state.bases = new Map();
-      state.broken = false;
-      parseRange(0, safeLen, state, true);
+    const warmBases = new Map<number, Message[]>();
+    if (warm && cached.lastSnap) warmBases.set(cached.lastSnap.offset, cached.lastSnap.messages);
+    const state = {
+      turns: warm ? cached.turns : [],
+      bases: warmBases,
+      broken: warm ? (cached.broken ?? false) : false,
+    };
+    const startOffset = warm ? cached.offset : 0;
+    let nextOffset = startOffset;
+    if (fileSize > startOffset) {
+      const slice = readSlice(startOffset, fileSize - startOffset);
+      const { missedBase, consumedLen } = parseSlice(slice, startOffset, state, !warm);
+      if (missedBase) {
+        state.turns = [];
+        state.bases = new Map();
+        state.broken = false;
+        const fullBuf = readSlice(0, fileSize);
+        const fullRes = parseSlice(fullBuf, 0, state, true);
+        nextOffset = fullRes.consumedLen;
+      } else {
+        nextOffset = startOffset + consumedLen;
+      }
+    }
+    let lastSnap: { offset: number; messages: Message[] } | undefined;
+    for (const [offset, messages] of state.bases) lastSnap = { offset, messages };
+    if (!turnListCache.has(sessionPath) && turnListCache.size >= TURN_CACHE_MAX) {
+      const oldest = turnListCache.keys().next().value;
+      if (oldest !== undefined) turnListCache.delete(oldest);
+    }
+    turnListCache.set(sessionPath, {
+      offset: nextOffset,
+      head,
+      turns: state.turns,
+      lastSnap,
+      broken: state.broken,
+    });
+    return [...state.turns].reverse();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      /* best effort */
     }
   }
-  // Map iterates in insertion order — the last entry is the last resolved snapshot line.
-  let lastSnap: { offset: number; messages: Message[] } | undefined;
-  for (const [offset, messages] of state.bases) lastSnap = { offset, messages };
-  if (!turnListCache.has(sessionPath) && turnListCache.size >= TURN_CACHE_MAX) {
-    const oldest = turnListCache.keys().next().value;
-    if (oldest !== undefined) turnListCache.delete(oldest); // Map iterates in insertion order
-  }
-  turnListCache.set(sessionPath, {
-    offset: safeLen,
-    head,
-    turns: state.turns,
-    lastSnap,
-    broken: state.broken,
-  });
-  // Snapshots append oldest-first; the menu wants newest-first.
-  return [...state.turns].reverse();
 }

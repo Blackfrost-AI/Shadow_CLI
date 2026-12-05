@@ -207,12 +207,15 @@ async function salvageFinalAnswer(deps: LoopDeps): Promise<string | null> {
       ],
     });
     let text = '';
+    const salvageCap = 8192;
     for await (const ev of deps.provider.send({
       model: deps.model,
       system: deps.system,
       messages: deps.context.messages(),
       tools: [],
-      maxOutputTokens: Math.min(2048, remaining.maxTotalTokens === undefined ? 2048 : remaining.maxTotalTokens - inputEstimate),
+      maxOutputTokens: Math.min(salvageCap, remaining.maxTotalTokens === undefined ? salvageCap : remaining.maxTotalTokens - inputEstimate),
+      effort: 'low',
+      temperature: deps.temperature,
       signal: AbortSignal.any([deps.signal, deadline.signal]),
     })) {
       if (deps.signal.aborted) return null;
@@ -317,7 +320,7 @@ function agentOutcome(result: LoopResult, salvage: string | null, diagnostic: st
       ok: false,
       answer: withPartial(
         `INCOMPLETE — sub-agent stopped by its ${result.stopReason} ceiling${iterLabel}${axisLabel}${hasPartial ? '; the text below is partial coverage, not a finished result.' : ' before producing an answer.'}` +
-        `\n\nRecovery: this run is incomplete, not automatically resumed. An operator can retry it from the work center with /work retry <task_id> --confirm; use /consult to start a new consultation.`,
+        `\n\nThis sub-agent is NO LONGER RUNNING — do NOT wait or poll for it. Review the partial coverage below, continue yourself, or relaunch with a narrower scope. Recovery: an operator can retry it from the work center with /work retry <task_id> --confirm; use /consult to start a new consultation.`,
       ),
       status: 'partial',
       errorCode: 'agent_partial',
@@ -345,6 +348,14 @@ export interface AgentToolDeps {
   contextBudget: number;
   triggerRatio: number;
   keepLastTurns: number;
+  /** Optional live getter so sub-agents inherit post-/model-switch context policy + microcompact settings. */
+  getContextPolicy?: () => {
+    contextBudget: number;
+    triggerRatio: number;
+    keepLastTurns: number;
+    microcompact?: boolean;
+    microcompactRatio?: number;
+  };
   maxIterations: number;
   priceTable: PriceTable;
   /** F06-10: max sub-agents admitted at once (session-level semaphore). Default 4. */
@@ -465,6 +476,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
           bus.emit({ type: 'subagent_retry_link', taskId: newId, retryOf: event.taskId, retryCount });
         });
       }, delayMs);
+      timer.unref?.();
       retryTimers.add(timer);
     });
   };
@@ -561,8 +573,13 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
         }
       }
 
+      const livePolicy = deps.getContextPolicy?.();
       const subContext = consultation?.context ?? new Context(profile?.policy ?? {
-        contextBudget: deps.contextBudget, triggerRatio: deps.triggerRatio, keepLastTurns: deps.keepLastTurns,
+        contextBudget: livePolicy?.contextBudget ?? deps.contextBudget,
+        triggerRatio: livePolicy?.triggerRatio ?? deps.triggerRatio,
+        keepLastTurns: livePolicy?.keepLastTurns ?? deps.keepLastTurns,
+        ...(livePolicy?.microcompact !== undefined ? { microcompact: livePolicy.microcompact } : {}),
+        ...(livePolicy?.microcompactRatio !== undefined ? { microcompactRatio: livePolicy.microcompactRatio } : {}),
       });
       if (profile) subContext.setPolicy(profile.policy, true);
       const systemPrefix = def?.systemPrompt ? `${def.systemPrompt}\n\n` : '';
@@ -683,6 +700,10 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
       const priority = input.priority ?? 'normal';
       const parentId = ctx.currentWorkId;
       const workDepth = parentId ? (ctx.workDepth ?? 0) + 1 : 0;
+      if (retrySpecs.size >= 128) {
+        const oldestKey = retrySpecs.keys().next().value;
+        if (oldestKey !== undefined) retrySpecs.delete(oldestKey);
+      }
       retrySpecs.set(taskId, {
         input: { ...input },
         workspaceRoot: ctx.workspaceRoot,
@@ -705,11 +726,14 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
       // Keep the sub-loop's own diagnostic for failed results. Its error events are not an
       // answer, and the parent must receive the cause even when partial text arrived first.
       let lastStopError = '';
+      let subIter = 0;
       const offStopError = subBus.on((e) => {
         // A new model turn may follow successful recovery; its outcome must not inherit
         // an earlier turn's error. Local subscribers also see unforwarded mode events.
         if (e.type === 'mode' && e.mode === 'thinking') {
           lastStopError = '';
+          subIter += 1;
+          base.bus.emit({ type: 'subagent_progress', taskId, iteration: subIter, maxIterations: maxIter });
           try {
             const room = jobStore.get(jobId)?.room ?? 'project';
             const messages = jobStore.readMessages(room, jobId, { unread: true, limit: 8 });
@@ -927,6 +951,10 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
             const status = cancelled ? 'cancelled' : 'failed';
             const stopReason = cancelled ? 'interrupted' : 'provider_error';
             const output = finishArtifact(status, stopReason, queuedAbort ? 'agent cancelled while waiting for a slot' : `agent bg error: ${(e as Error).message}`);
+            if (budget.totalInputTokens + budget.totalOutputTokens > 0) {
+              const snap = budget.snapshot(Date.now());
+              base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens });
+            }
             base.bus.emit({ type: 'subagent_end', taskId, jobId, ok: false, subagentType: agentType, status, stopReason, ...output });
             base.bus.emit({ type: 'task_notification', taskId: taskId!, answer: withLaunchNotes(output.answer), fromSubagent: agentType, status, stopReason });
           } finally {
@@ -1010,11 +1038,11 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
             void (async () => {
               let status: 'completed' | 'partial' | 'failed' | 'cancelled' = 'failed';
               let stopReasonFinal: StopReasonExt = 'provider_error';
-              let output = finishArtifact('failed', 'provider_error', '');
+              let output: { answer: string; artifactIds?: string[] } = { answer: '' };
               try {
                 const result = await runPromise;
                 const salvage = result.stopReason === 'max_iterations' && !loopDeps.signal.aborted ? (await salvageFinalAnswer(loopDeps)) ?? null : null;
-                accrue(parentBudget);
+                accrue(bgAccrualTarget);
                 const outcome = agentOutcome(result, salvage, lastStopError, loopDeps.signal.aborted, budget);
                 status = outcome.status;
                 stopReasonFinal = outcome.status === 'cancelled' ? 'interrupted' : result.stopReason;
@@ -1025,10 +1053,14 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
                 { const snap = budget.snapshot(Date.now()); base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens }); }
                 base.bus.emit({ type: 'subagent_end', taskId, jobId, ok: outcome.status === 'completed', subagentType: agentType, status: outcome.status, stopReason: stopReasonFinal, ...output });
               } catch (e) {
-                accrue(parentBudget); // a thrown run still spent tokens/cost
+                accrue(bgAccrualTarget); // a thrown run still spent tokens/cost
                 status = loopDeps.signal.aborted ? 'cancelled' : 'failed';
                 stopReasonFinal = loopDeps.signal.aborted ? 'interrupted' : 'provider_error';
                 output = finishArtifact(status, stopReasonFinal, `agent error: ${(e as Error).message}`);
+                if (budget.totalInputTokens + budget.totalOutputTokens > 0) {
+                  const snap = budget.snapshot(Date.now());
+                  base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens });
+                }
                 base.bus.emit({ type: 'subagent_end', taskId, jobId, ok: false, subagentType: agentType, status, stopReason: stopReasonFinal, ...output });
               } finally {
                 offCancelSync?.();
@@ -1087,6 +1119,10 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
         const status = loopDeps.signal.aborted ? 'cancelled' : 'failed';
         const stopReason = loopDeps.signal.aborted ? 'interrupted' : 'provider_error';
         const output = finishArtifact(status, stopReason, (e as Error).message);
+        if (budget.totalInputTokens + budget.totalOutputTokens > 0) {
+          const snap = budget.snapshot(Date.now());
+          base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens });
+        }
         base.bus.emit({ type: 'subagent_end', taskId, jobId, ok: false, subagentType: agentType, status, stopReason, ...output });
         return { ...fail('agent', 'read', Date.now() - start, 'agent_failed', output.answer), data: { ...output, taskId, jobId, ...profileIdentity, status, stopReason,
           adoptedJobInput: adoptedJobInput.length ? adoptedJobInput : undefined,

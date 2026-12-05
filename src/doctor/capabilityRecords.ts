@@ -18,7 +18,7 @@ export interface CapabilityTarget {
   wire?: 'chat' | 'responses';
   selfHosted?: boolean;
   capabilities?: ModelCapabilities;
-  reasoningRoundtrip?: 'last' | 'none';
+  reasoningRoundtrip?: 'turn' | 'last' | 'none';
   profile?: string;
 }
 
@@ -50,7 +50,7 @@ export function capabilityTargetFromProviderOptions(options: ProviderOptions, pr
   return Object.freeze({ provider: options.provider, model: options.model, baseUrl, connection, wire,
     selfHosted: !connection && (options.selfHosted === true || isLocalBaseUrl(baseUrl)),
     capabilities,
-    reasoningRoundtrip: options.reasoningRoundtrip ?? 'last', profile });
+    reasoningRoundtrip: options.reasoningRoundtrip ?? 'turn', profile });
 }
 
 function stable(value: unknown): unknown {

@@ -1,33 +1,16 @@
-// src/tui/wordmark.ts — the Shadow logo: a large snowflake, the session's opening mark.
+// src/tui/wordmark.ts — compact SHADOW banner for narrow terminals (<53 cols).
 //
-// Drawn in heavy box-drawing glyphs (╲ ╱ │ ─) with a ✻ center and ✦ tips: crisp on every
-// terminal that renders the transcript's tables, and single-width everywhere (deliberately NO
-// ❄ — it has an emoji presentation variant that some terminals render double-width, which would
-// shred the column math). Fifteen rows by twenty-five columns: large enough to be a logo, narrow
-// enough that the side-by-side layout still fits beside the meta block on ~80-column terminals.
+// Drawn in crisp double-line box-drawing glyphs (╔ ═ ╗ ╦ ╠ ╣ ╩ ╚ ╝ ║): single-width
+// everywhere (zero emoji or variation selectors), matching the retro block-shadow aesthetic
+// of SHADOW_LOGOTYPE while fitting terminals down to 25 columns.
 //
-// Single source of truth: the Ink shell commits it into scrollback and the pi shell draws it in
-// the live-frame splash, so it lives here rather than in either renderer.
+// Single source of truth: both the pi shell and Ink shell pull from src/tui/brand.ts.
 //
-// MUST stay a PLAIN template literal, NOT String.raw: Bun's --compile bundler ASCII-escapes the
-// box glyphs to \uXXXX, and String.raw would then keep that escape LITERAL (the binary printed
-// "\u2588\u2588…" instead of the art). A plain template evaluates the escapes back to the real
-// characters, so it renders under both Bun and Node.
-export const SHADOW_ART = `     ✦      ✦      ✦
-      ╲     │     ╱
-       ╲    │    ╱
-        ╲   │   ╱
-         ╲  │  ╱
-          ╲ │ ╱
-     \\ \\ \\ ╲│╱ / / /
-✦───────────✻───────────✦
-     / / / ╱│╲ \\ \\ \\
-          ╱ │ ╲
-         ╱  │  ╲
-        ╱   │   ╲
-       ╱    │    ╲
-      ╱     │     ╲
-     ✦      ✦      ✦`.split('\n');
+// MUST stay a PLAIN template literal, NOT String.raw: Bun's --compile bundler ASCII-escapes
+// box glyphs to \uXXXX, and String.raw would keep that escape LITERAL.
+export const SHADOW_ART = `╔═╗ ╦ ╦ ╔═╗ ╦═╗ ╔═╗ ╦ ╦
+╚═╗ ╠═╣ ╠═╣ ║ ║ ║ ║ ║║║
+╚═╝ ╩ ╩ ╩ ╩ ╩═╝ ╚═╝ ╚╩╝`.split('\n');
 
-/** Rendered width of the art — used to decide the layout before rendering it. */
-export const SHADOW_ART_WIDTH = Math.max(...SHADOW_ART.map((l) => l.length));
+/** Rendered width of the compact banner — used to decide layout before rendering. */
+export const SHADOW_ART_WIDTH = Math.max(...SHADOW_ART.map((l) => [...l].length));

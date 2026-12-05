@@ -262,9 +262,23 @@ function positiveInt(value: unknown): number | undefined {
 
 /** Best-effort context-window extraction from a served-models JSON blob (max_model_len,
  *  context_length, …). Exported for the web endpoint harness (per-model context chips). */
-export function contextValue(value: unknown, depth = 0): number | undefined {
+export function contextValue(value: unknown, depth = 0, targetModel?: string): number | undefined {
   if (depth > 5 || value === null || typeof value !== 'object') return undefined;
   if (Array.isArray(value)) {
+    if (targetModel) {
+      const needle = targetModel.trim().toLowerCase();
+      const exact = value.find(
+        (item) =>
+          item != null &&
+          typeof item === 'object' &&
+          typeof (item as Record<string, unknown>).id === 'string' &&
+          ((item as Record<string, unknown>).id as string).trim().toLowerCase() === needle,
+      );
+      if (exact) {
+        const found = contextValue(exact, depth + 1);
+        if (found) return found;
+      }
+    }
     for (const item of value) {
       const found = contextValue(item, depth + 1);
       if (found) return found;
@@ -272,6 +286,10 @@ export function contextValue(value: unknown, depth = 0): number | undefined {
     return undefined;
   }
   const record = value as Record<string, unknown>;
+  if (targetModel && Array.isArray(record.data)) {
+    const found = contextValue(record.data, depth + 1, targetModel);
+    if (found) return found;
+  }
   for (const [key, candidate] of Object.entries(record)) {
     if (CONTEXT_KEYS.has(key.toLowerCase())) {
       const found = positiveInt(candidate);
@@ -279,7 +297,7 @@ export function contextValue(value: unknown, depth = 0): number | undefined {
     }
   }
   for (const candidate of Object.values(record)) {
-    const found = contextValue(candidate, depth + 1);
+    const found = contextValue(candidate, depth + 1, targetModel);
     if (found) return found;
   }
   return undefined;
@@ -315,20 +333,27 @@ export function configuredContextWindow(entry?: ModelEntry): number | undefined 
   );
 }
 
-/** Ask an OpenAI-compatible local server for its effective hard context window. */
-export async function detectServerContextWindow(baseUrl: string): Promise<number | undefined> {
-  const root = baseUrl.replace(/\/$/, '').replace(/\/v1$/, '');
-  for (const url of [`${root}/props`, `${root}/v1/models`]) {
+/** Ask an OpenAI-compatible local or self-hosted server for its effective hard context window. */
+export async function detectServerContextWindow(
+  baseUrl: string,
+  opts?: { apiKey?: string; extraHeaders?: Record<string, string>; model?: string },
+): Promise<number | undefined> {
+  const trimmed = baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+  const root = trimmed.replace(/\/v1$/i, '');
+  const urls = Array.from(new Set([`${trimmed}/models`, `${root}/props`, `${root}/v1/models`]));
+  const headers: Record<string, string> = { ...opts?.extraHeaders };
+  if (opts?.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+  for (const url of urls) {
     try {
-      const response = await shadowFetch(url, { signal: AbortSignal.timeout(1_500), redirect: 'error' }, {
+      const response = await shadowFetch(url, { headers, signal: AbortSignal.timeout(2_500), redirect: 'error' }, {
         purpose: 'local-probe',
         origin: 'user',
       });
       if (!response.ok) continue;
-      const found = contextValue(await response.json());
+      const found = contextValue(await response.json(), 0, opts?.model);
       if (found) return found;
     } catch {
-      // Not every local adapter exposes metadata; the preset fallback remains authoritative.
+      // Not every adapter exposes metadata; the preset fallback remains authoritative.
     }
   }
   return undefined;

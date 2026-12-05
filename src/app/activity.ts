@@ -8,13 +8,15 @@
 // looking for is usually output — a stack trace, a diff, an exit code — and a two-pane layout
 // spends half the width on an index you can already infer from the order.
 
-import type { Component } from '@earendil-works/pi-tui';
-import { truncateToWidth } from '@earendil-works/pi-tui';
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
+import { isKeyRelease, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
 
 import { C } from '../tui/theme.js';
 import { groupKind } from '../tui/toolDisplay.js';
+import { takeByWidth } from '../util/width.js';
 import { style } from './ansi.js';
 import { fitLines } from './cells.js';
+import { isKeyChar } from './overlayInput.js';
 
 /** One tool call, as the panel needs it. */
 export interface ToolDetail {
@@ -71,36 +73,46 @@ export class ActivityPanel implements Component {
   }
 
   handleInput(data: string): void {
+    if (isKeyRelease(data)) return;
     const page = Math.max(1, this.viewportRows() - 2);
     const last = Math.max(0, this.doc().length - this.viewportRows());
-    switch (data) {
-      case '\x1b': // Esc
-      case 'q':
-        this.onClose();
-        return;
-      case '\x1b[A':
-      case 'k':
-        this.offset = Math.max(0, this.offset - 1);
-        return;
-      case '\x1b[B':
-      case 'j':
-        this.offset = Math.min(last, this.offset + 1);
-        return;
-      case '\x1b[5~': // PgUp
-        this.offset = Math.max(0, this.offset - page);
-        return;
-      case '\x1b[6~': // PgDn
-        this.offset = Math.min(last, this.offset + page);
-        return;
-      case 'g':
-        this.offset = 0;
-        return;
-      case 'G':
-        this.offset = last;
-        return;
-      default:
-        return;
+    if (matchesKey(data, 'escape') || isKeyChar(data, 'q')) {
+      this.onClose();
+      return;
     }
+    if (matchesKey(data, 'up') || isKeyChar(data, 'k')) {
+      this.offset = Math.max(0, this.offset - 1);
+      return;
+    }
+    if (matchesKey(data, 'down') || isKeyChar(data, 'j')) {
+      this.offset = Math.min(last, this.offset + 1);
+      return;
+    }
+    if (matchesKey(data, 'pageUp')) {
+      this.offset = Math.max(0, this.offset - page);
+      return;
+    }
+    if (matchesKey(data, 'pageDown')) {
+      this.offset = Math.min(last, this.offset + page);
+      return;
+    }
+    if (isKeyChar(data, 'g') || matchesKey(data, 'home')) {
+      this.offset = 0;
+      return;
+    }
+    if (isKeyChar(data, 'G') || matchesKey(data, 'end')) {
+      this.offset = last;
+      return;
+    }
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type === 'wheel') {
+      const last = Math.max(0, this.doc().length - this.viewportRows());
+      this.offset = Math.max(0, Math.min(last, this.offset + (event.wheelDelta ?? 0)));
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 
   private viewportRows(): number {
@@ -192,16 +204,18 @@ export class ActivityPanel implements Component {
   }
 }
 
-/** Wrap a command to the available width, indenting continuation lines. */
+/** Wrap a command to the available width without slicing ANSI reset bytes off plain text. */
 function wrapIndent(text: string, width: number): string[] {
   const w = Math.max(10, width);
   const out: string[] = [];
   let rest = text.replace(/\s+/g, ' ').trim();
   while (rest && out.length < 6) {
-    const cut = truncateToWidth(rest, w, '');
-    if (!cut) break;
-    out.push(cut);
-    rest = rest.slice(cut.length);
+    // Use takeByWidth (plain text in → plain text out): truncateToWidth appends `\x1b[0m`
+    // (4 bytes), which made `rest.slice(cut.length)` delete 4 real characters per wrapped line!
+    const { head, rest: tail } = takeByWidth(rest, w);
+    if (!head) break;
+    out.push(head);
+    rest = tail;
   }
   if (rest) out[out.length - 1] = truncateToWidth(out[out.length - 1]! + '…', w, '…');
   return out;

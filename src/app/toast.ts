@@ -48,12 +48,16 @@ const GLYPH: Record<ToastLevel, string> = {
   error: '✗',
 };
 
-const COLOR: Record<ToastLevel, string> = {
-  info: C.dim,
-  ok: C.green,
-  warn: C.yellow,
-  error: C.red,
-};
+/** Live theme color per toast level — evaluated at render time so /theme updates immediately. */
+function colorForLevel(level: ToastLevel): string {
+  switch (level) {
+    case 'ok': return C.green;
+    case 'warn': return C.yellow;
+    case 'error': return C.red;
+    case 'info':
+    default: return C.dim;
+  }
+}
 
 /** Pure, time-injected toast queue. No timers inside: `tick(now)` expires entries. */
 export class ToastQueue {
@@ -120,7 +124,8 @@ export function toastLines(toasts: readonly Toast[], width: number): string[] {
     // Reserve columns for the badge and the count so truncation keeps the count visible.
     const room = Math.max(1, w - visibleWidth(badge) - visibleWidth(count));
     const text = truncate(sanitizeTerminalEscapes(t.text, false), room);
-    return style.fg(COLOR[t.level], badge) + style.fg(COLOR[t.level], text) + style.dim(count) + RESET;
+    const color = colorForLevel(t.level);
+    return style.fg(color, badge) + style.fg(color, text) + style.dim(count) + RESET;
   });
 }
 

@@ -27,7 +27,7 @@ import { SHADOW_LOGOTYPE, SHADOW_LOGOTYPE_WIDTH, SHADOW_COMPACT } from '../src/t
  * ungated — the failure mode these tests exist to prevent.
  */
 const BRAND_ART = [
-  { name: 'wordmark icon', lines: SHADOW_ART, width: SHADOW_ART_WIDTH, rectangle: false },
+  { name: 'compact banner', lines: SHADOW_ART, width: SHADOW_ART_WIDTH, rectangle: true },
   { name: 'logotype', lines: SHADOW_LOGOTYPE, width: SHADOW_LOGOTYPE_WIDTH, rectangle: true },
 ] as const;
 

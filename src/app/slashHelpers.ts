@@ -194,7 +194,7 @@ export function runShadowStatus(host: StatusHost): void {
       { text: `autonomy   ${host.autonomy}${host.opts.bypass ? ' (yolo)' : ''} · style ${host.style}` },
       { text: `effort     ${host.effort}${host.opts.cfg.fastMode ? ' · fast mode on' : ''}`, dimColor: true },
       ...(host.activeTarget.selfHosted
-        ? [{ text: `temperature ${formatTemperature(host.opts.cfg.temperature ?? 1)} · self-hosted only`, dimColor: true }]
+        ? [{ text: `temperature ${formatTemperature(host.opts.cfg.temperature)} · self-hosted only`, dimColor: true }]
         : []),
       {
         text: `context    ${Math.round(host.contextPct * 100)}% of ${host.opts.cfg.contextBudget.toLocaleString()} · ${(host.sessionInputTokens + host.sessionOutputTokens).toLocaleString()} tokens`,
@@ -410,7 +410,7 @@ export function runShadowConfig(host: ConfigCommandHost, arg: string): void {
       { text: approvalText(`provider/model: ${cfg.provider}/${cfg.model}`), color: C.cyan },
       { text: `autonomy ${host.autonomy} · autoClassifier ${cfg.autoClassifier ? 'on' : 'off'} · fastMode ${cfg.fastMode ? 'on' : 'off'}`, dimColor: true },
       { text: `effort ${cfg.effort} · cacheTtl ${cfg.cacheTtl} · parallelTools ${cfg.parallelTools ? 'on' : 'off'}${cfg.costWarnUSD != null ? ` · costWarn $${cfg.costWarnUSD}` : ''}`, dimColor: true },
-      { text: `temperature ${formatTemperature(cfg.temperature ?? 1)} · self-hosted models only`, dimColor: true },
+      { text: `temperature ${formatTemperature(cfg.temperature)} · self-hosted models only`, dimColor: true },
       { text: `maxIterations ${cfg.maxIterations || 'unlimited'} · contextBudget ${cfg.contextBudget.toLocaleString()}`, dimColor: true },
       { text: `${cfg.models?.length ?? 0} models configured · API keys hidden`, dimColor: true },
       { text: `Editable here: ${SAFE_CONFIG_KEYS.join(', ')}`, dimColor: true },

@@ -25,12 +25,39 @@ export function diffLines(
   const a = oldText.split('\n');
   const b = newText.split('\n');
 
-  if (a.length * b.length > MAX_LCS_CELLS) {
+  // Strip common leading/trailing unchanged lines BEFORE the LCS cell guard. A 10-line edit in a
+  // 5,000-line file previously failed with "(diff too large)" (5000² = 25M > 2M) even though the
+  // actual changed span is tiny.
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+
+  let suffix = 0;
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
+    suffix++;
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+
+  if (aMid.length * bMid.length > MAX_LCS_CELLS) {
     return [{ tag: ' ', text: `(diff too large to display — ${a.length} → ${b.length} lines)` }];
   }
 
-  const full = lcsDiff(a, b);
-  const trimmed = collapse(full, context);
+  const midDiff = lcsDiff(aMid, bMid);
+  // Re-attach just enough surrounding context lines from the stripped prefix/suffix so collapse()
+  // yields the exact same output (including leading/trailing `…` markers when omitted lines exist).
+  const leadCtxStart = Math.max(0, prefix - context);
+  const tailCtxEnd = Math.min(a.length, a.length - suffix + context);
+  const leadCtx: DiffLine[] = a.slice(leadCtxStart, prefix).map((text) => ({ tag: ' ', text }));
+  const tailCtx: DiffLine[] = a.slice(a.length - suffix, tailCtxEnd).map((text) => ({ tag: ' ', text }));
+  const collapsedMid = collapse([...leadCtx, ...midDiff, ...tailCtx], context);
+
+  const trimmed: DiffLine[] = [];
+  if (leadCtxStart > 0 && collapsedMid[0]?.text !== '…') trimmed.push({ tag: ' ', text: '…' });
+  trimmed.push(...collapsedMid);
+  if (tailCtxEnd < a.length && trimmed[trimmed.length - 1]?.text !== '…') trimmed.push({ tag: ' ', text: '…' });
+
   if (trimmed.length > maxLines) {
     return [...trimmed.slice(0, maxLines), { tag: ' ', text: `… (${trimmed.length - maxLines} more diff lines)` }];
   }

@@ -152,25 +152,32 @@ export class ModelSwitcher {
         provider = 'openai';
         baseUrl = r.baseUrl;
         apiKey = entry.apiKey ?? 'sk-local';
-        detectedWindow = await detectServerContextWindow(r.baseUrl);
+        detectedWindow = await detectServerContextWindow(r.baseUrl, { apiKey, model: wireModel });
       } catch (e) {
         // A hard failure (red) — the local server couldn't start, so nothing can route here.
         return { ok: false, error: `Local model failed: ${(e as Error).message}`, fatal: true };
       }
     }
-    // Derive a complete policy for THIS provider/model. Query local servers after startup;
+    // Derive a complete policy for THIS provider/model. Query local/self-hosted servers after startup;
     // explicit contextWindow metadata covers cloud/custom presets. Resetting actual tokens is
     // essential because the old provider's usage is not a valid floor for the new request.
     if (opts.clampBudget !== false && (opts.applyPolicy?.() ?? true)) {
-      const localish = isLocalBaseUrl(baseUrl);
-      if (localish && baseUrl && !detectedWindow) detectedWindow = await detectServerContextWindow(baseUrl);
+      const localish = isLocalBaseUrl(baseUrl) || (provider === 'openai' && entry.selfHosted === true);
+      if (localish && baseUrl && !detectedWindow) {
+        detectedWindow = await detectServerContextWindow(baseUrl, {
+          apiKey,
+          extraHeaders: isLocalServedEntry(entry) ? undefined : entryCred.extraHeaders,
+          model: wireModel,
+        });
+      }
       // The local context-window probe is asynchronous. Recheck before touching shared config or
       // Context so a superseded fallback cannot partially switch policy after steering aborted it.
       if (opts.applyPolicy?.() ?? true) {
         const hardWindow = detectedWindow ?? configuredContextWindow(entry);
         const base = host.baseContextPolicy;
+        const explicitBudget = (host.cfg.explicitKeys?.includes('contextBudget') ?? false) && base.contextBudget !== 128_000;
         const nextBudget = hardWindow
-          ? clampLocalContextBudget(base.contextBudget, hardWindow)
+          ? clampLocalContextBudget(base.contextBudget, hardWindow, { explicit: explicitBudget })
           : base.contextBudget;
         const nextPolicy = {
           contextBudget: nextBudget,

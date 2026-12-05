@@ -140,7 +140,7 @@ test('a successful model switch publishes the resolved runtime endpoint metadata
           provider: 'openai', model: 'fixture-wire-model', baseUrl: 'https://runtime.invalid/v1',
           connection: undefined, capabilities: undefined, profile: undefined,
           selfHosted: true, wire: process.env.SHADOW_WIRE_API === 'responses' ? 'responses' : 'chat',
-          reasoningRoundtrip: 'last',
+          reasoningRoundtrip: 'turn',
         },
         current: { provider: 'openai', model: 'fixture-wire-model' },
         providerName: 'openai',

@@ -317,9 +317,10 @@ export interface TuiOpts {
    * mounts/tests omit it (no facts section). Sub-agents never receive it.
    */
   factsProvider?: () => string;
-  /** One-line ops HUD summary (§9); '' when no ops run. Recomputed per render; may lag one
-   *  paint behind worker writes (workers emit on subBus) — acceptable for a status line. */
+  /** One-line ops HUD summary (§9); '' when no ops run. */
   opsHud?: () => string;
+  /** Live ops feed injected into the lead loop (§9). */
+  opsFeed?: () => string;
   /** `/ops` operator command (§9). Sync; never throws — errors arrive via its pushLine. */
   opsCommand?: (arg: string, pushLine: (text: string, opts?: { error?: boolean; system?: boolean }) => void) => void;
   workspaceRoot: string;
@@ -2040,7 +2041,7 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
           provider = 'openai';
           baseUrl = r.baseUrl;
           apiKey = entry.apiKey ?? 'sk-local';
-          detectedWindow = await detectServerContextWindow(r.baseUrl);
+          detectedWindow = await detectServerContextWindow(r.baseUrl, { apiKey, model: wireModel });
         } catch (e) {
           // A hard failure (red) — the local server couldn't start, so nothing can route here.
           return { ok: false, error: `Local model failed: ${(e as Error).message}`, fatal: true };
@@ -2050,16 +2051,14 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
       // explicit contextWindow metadata covers cloud/custom presets. Resetting actual tokens is
       // essential because the old provider's usage is not a valid floor for the new request.
       if (opts2.clampBudget !== false && (opts2.applyPolicy?.() ?? true)) {
-        const localish = isLocalBaseUrl(baseUrl);
-        if (localish && baseUrl && !detectedWindow) detectedWindow = await detectServerContextWindow(baseUrl);
+        const localish = isLocalBaseUrl(baseUrl) || (provider === 'openai' && entry.selfHosted === true);
+        if (localish && baseUrl && !detectedWindow) detectedWindow = await detectServerContextWindow(baseUrl, { apiKey, extraHeaders: isLocalServedEntry(entry) ? undefined : entryCred.extraHeaders, model: wireModel });
         // The local context-window probe is asynchronous. Recheck before touching shared config or
         // Context so a superseded fallback cannot partially switch policy after steering aborted it.
         if (opts2.applyPolicy?.() ?? true) {
           const hardWindow = detectedWindow ?? configuredContextWindow(entry);
           const base = baseContextPolicyRef.current;
-          const nextBudget = hardWindow
-            ? clampLocalContextBudget(base.contextBudget, hardWindow)
-            : base.contextBudget;
+          const nextBudget = hardWindow ? clampLocalContextBudget(base.contextBudget, hardWindow, { explicit: (opts.cfg.explicitKeys?.includes('contextBudget') ?? false) && base.contextBudget !== 128_000 }) : base.contextBudget;
           const nextPolicy = {
             contextBudget: nextBudget,
             triggerRatio: triggerRatioForBudget(nextBudget, base.triggerRatio),
@@ -2540,24 +2539,30 @@ export function TuiApp({ opts }: { opts: TuiOpts }) {
           }
           break;
         case 'subagent_start':
-          // A sub-agent came alive (sync or bg) — register it in the Running-N-agents panel (BUG 3)
-          // with its counters seeded. `background` keeps it visible after the launching turn ends.
-          // F06-10: an agent waiting on a concurrency slot arrives with `queued: true`; admission
-          // RE-EMITS for the same taskId with queued cleared — re-registration is safe because the
-          // loop hasn't run yet, so the seeded zero counters cannot clobber real activity.
           setSubAgents((prev) => {
             const m = new Map(prev);
+            const cur = m.get(e.taskId);
             m.set(e.taskId, {
+              ...cur,
               taskId: e.taskId,
               subagentType: e.subagentType,
-              description: e.description,
+              description: e.description ?? cur?.description,
               background: e.background ?? false,
               queued: e.queued ?? false,
-              toolUseCount: 0,
-              inputTokens: 0,
-              outputTokens: 0,
-              startedAt: Date.now(),
+              toolUseCount: cur?.toolUseCount ?? 0,
+              inputTokens: cur?.inputTokens ?? 0,
+              outputTokens: cur?.outputTokens ?? 0,
+              startedAt: cur?.startedAt ?? Date.now(),
             });
+            return m;
+          });
+          break;
+        case 'subagent_progress':
+          setSubAgents((prev) => {
+            const cur = prev.get(e.taskId);
+            if (!cur) return prev;
+            const m = new Map(prev);
+            m.set(e.taskId, { ...cur, iteration: e.iteration, maxIterations: e.maxIterations });
             return m;
           });
           break;

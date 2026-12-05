@@ -14,7 +14,7 @@ import { BORDER, GLYPHS } from '../tui/glyphs.js';
 //   * The question path and the permission path share one component and one key handler, so a
 //     key can only mean what the visible legend says it means.
 
-import type { Component } from '@earendil-works/pi-tui';
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
 import {
   visibleWidth,
   truncateToWidth,
@@ -27,10 +27,12 @@ import type { ApprovalDecision, ApprovalRequest, UserQuestion } from '../agent/a
 import type { AutonomyLevel } from '../safety/permissions.js';
 import { raiseAutonomy } from '../safety/permissions.js';
 import { recommendedIndex, type QuestionSelection } from '../tui/questions.js';
+import { buildApprovalDiff, type ApprovalDiff } from '../tui/approvalDiff.js';
 import { C } from '../tui/theme.js';
 import { style } from './ansi.js';
 import { fitLines } from './cells.js';
 import { approvalText } from '../util/approvalText.js';
+import { digitInput, isSpaceKey, keyLowerChar } from './overlayInput.js';
 
 /** Faint slate panel behind menus/overlays — themes override via `menuBg`. */
 function menuBg(): string {
@@ -200,12 +202,22 @@ export class PendingDialog implements Component {
    * highlighted option). Commit keys are inert until the terminal is large enough; Esc still works.
    */
   private tooSmall = false;
+  /** Memoized inline approval diff for file-mutating calls (computed at most once per request). */
+  private cachedDiff: { cap: number; diff: ApprovalDiff | null } | null = null;
 
   constructor(
     private req: ApprovalRequest,
     private host: DialogHost,
     private getSize: () => { cols: number; rows: number },
   ) {}
+
+  private approvalDiff(maxLines: number): ApprovalDiff | null {
+    if (this.req.kind !== 'permission' || !this.req.call || maxLines < 3) return null;
+    if (this.cachedDiff && this.cachedDiff.cap === maxLines) return this.cachedDiff.diff;
+    const diff = buildApprovalDiff(this.req.call, maxLines);
+    this.cachedDiff = { cap: maxLines, diff };
+    return diff;
+  }
 
   get request(): ApprovalRequest {
     return this.req;
@@ -248,7 +260,7 @@ export class PendingDialog implements Component {
     // loop hard-blocks the call whatever is answered. Every key acknowledges, answered as 'deny'
     // so no grant (session, prefix, autonomy raise) can ever mint from it. Parity with Ink.
     if (this.req.acknowledgeOnly) return this.finish('deny');
-    const k = data.toLowerCase();
+    const k = keyLowerChar(data);
     // Esc denies: the safe default when the user backs out.
     if (matchesKey(data, 'escape') || k === 'n') return this.finish('deny');
     // Every other key grants something. Refuse while the command is not on screen.
@@ -277,6 +289,7 @@ export class PendingDialog implements Component {
     if (!q) return;
     const cur = this.host.cursors[this.questionIndex] ?? recommendedIndex(q);
     const multi = !!q.multiSelect;
+    const k = keyLowerChar(data);
 
     const move = (delta: number): void => {
       const n = Math.max(0, Math.min(q.options.length - 1, cur + delta));
@@ -300,8 +313,8 @@ export class PendingDialog implements Component {
       return;
     }
     // Arrow keys arrive as CSI sequences; accept both the raw and the normalised forms.
-    if (matchesKey(data, 'up') || data === 'k') return move(-1);
-    if (matchesKey(data, 'down') || data === 'j') return move(1);
+    if (matchesKey(data, 'up') || k === 'k') return move(-1);
+    if (matchesKey(data, 'down') || k === 'j') return move(1);
     if (matchesKey(data, 'right') || matchesKey(data, 'left')) {
       const delta = matchesKey(data, 'right') ? 1 : -1;
       const next = this.questionIndex + delta;
@@ -313,7 +326,7 @@ export class PendingDialog implements Component {
       }
       return;
     }
-    if (data === ' ') {
+    if (isSpaceKey(data)) {
       if (!multi) return;
       const opt = q.options[cur];
       if (!opt) return;
@@ -346,14 +359,15 @@ export class PendingDialog implements Component {
       this.finish({ answers: this.answers() });
       return;
     }
-    if (data === '\x1b') {
+    if (matchesKey(data, 'escape')) {
       // Skip: answer the remaining questions with their defaults rather than hanging the turn.
       this.finish({ answers: this.answers() });
       return;
     }
-    // A digit selects the nth option directly.
-    if (/^[1-9]$/.test(data)) {
-      const n = Number(data) - 1;
+    // A digit selects the nth option directly (supports both legacy and Kitty CSI-u digits).
+    const dig = digitInput(data);
+    if (dig && /^[1-9]$/.test(dig)) {
+      const n = Number(dig) - 1;
       if (n < q.options.length) {
         const opt = q.options[n]!;
         this.host.cursors[this.questionIndex] = n;
@@ -361,6 +375,19 @@ export class PendingDialog implements Component {
         this.host.repaint();
       }
     }
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.done) return { handled: true };
+    if (event.type === 'wheel' && this.req.kind === 'user_question' && this.questionScrollable) {
+      const delta = event.wheelDelta ?? 0;
+      if (delta !== 0) {
+        this.questionScroll = Math.max(0, Math.min(this.questionMaxScroll, this.questionScroll + delta));
+        this.host.repaint();
+      }
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 
   /** Selections, with any untouched question falling back to its default. */
@@ -692,11 +719,29 @@ export class PendingDialog implements Component {
         out.push(row(style.yellow(msg)));
       }
       const reasonRoom = avail - (out.length - 1);
+      // Inline approval diff preview (parity with Ink F10-04): when approving a file write/edit/patch
+      // and vertical room permits, show the actual +/- lines BEFORE the user presses y/n.
+      const diffBudget = Math.min(14, Math.max(0, reasonRoom - 2));
+      const diff = diffBudget >= 3 ? this.approvalDiff(diffBudget - 1) : null;
+      if (diff && diff.lines.length > 0) {
+        const hdr = `  ${diff.header}${diff.stats ? `  ${diff.stats}` : ''}`;
+        out.push(row(style.cyan(truncateToWidth(hdr, inner, '…'))));
+        const maxLines = Math.max(1, diffBudget - (diff.hidden > 0 ? 2 : 1));
+        for (const dl of diff.lines.slice(0, maxLines)) {
+          const lineColor = dl.tag === '+' ? C.green : dl.tag === '-' ? C.red : C.dim;
+          out.push(row(style.fg(lineColor, truncateToWidth(`  ${dl.tag} ${dl.text}`, inner, '…'))));
+        }
+        const totalHidden = diff.hidden + Math.max(0, diff.lines.length - maxLines);
+        if (totalHidden > 0) {
+          out.push(row(style.dim(`  … ${totalHidden} more diff line${totalHidden === 1 ? '' : 's'}`)));
+        }
+      }
+      const remReasonRoom = avail - (out.length - 1);
       const reason = wrapPlain(
         `[${approvalText(this.req.risk)}] ${approvalText(this.req.reason)}`,
         inner - 2,
       );
-      const shown = reason.slice(0, Math.max(0, reasonRoom));
+      const shown = reason.slice(0, Math.max(0, remReasonRoom));
       if (shown.length && shown.length < reason.length) {
         shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1] + ' …', inner - 2, '…');
       }

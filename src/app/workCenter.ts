@@ -91,6 +91,8 @@ const DEFAULT_ACTIVITY_LIMIT = 100;
 const MAX_ACTIVITY_LIMIT = 10000;
 const MAX_DETAIL_CHARS = 1000;
 const MAX_FINAL_OUTPUT_CHARS = 64 * 1024;
+/** Cap retained terminal (finished/failed/cancelled) items so long sessions stay O(1) in RAM & disk. */
+const MAX_TERMINAL_ITEMS = 200;
 
 function getActivityLimit(): number {
   const env = process.env.SHADOW_WORK_TRANSCRIPT_LIMIT;
@@ -130,7 +132,22 @@ export class WorkCenter {
     return () => this.listeners.delete(listener);
   }
 
+  private pruneTerminalItems(): void {
+    if (this.items.size <= MAX_TERMINAL_ITEMS) return;
+    const terminal: WorkItem[] = [];
+    for (const item of this.items.values()) {
+      if (item.status === 'completed' || item.status === 'failed' || item.status === 'cancelled' || item.status === 'partial' || item.status === 'interrupted') {
+        terminal.push(item);
+      }
+    }
+    if (terminal.length <= MAX_TERMINAL_ITEMS) return;
+    terminal.sort((a, b) => (a.endedAt ?? a.lastActivityAt) - (b.endedAt ?? b.lastActivityAt));
+    const excess = terminal.length - MAX_TERMINAL_ITEMS;
+    for (let i = 0; i < excess; i++) this.items.delete(terminal[i]!.id);
+  }
+
   private notify(): void {
+    this.pruneTerminalItems();
     if (!this.listeners.size) return;
     const snapshot = this.snapshot();
     for (const listener of this.listeners) {
@@ -243,9 +260,9 @@ export class WorkCenter {
               type: 'tool',
               tool: e.call.name,
             });
+            this.notify();
           }
         }
-        this.notify();
         break;
       }
       case 'tool_end': {
@@ -260,9 +277,9 @@ export class WorkCenter {
               tool: e.call.name,
               text: redactString(e.result.summary || '').slice(0, MAX_DETAIL_CHARS),
             });
+            this.notify();
           }
         }
-        this.notify();
         break;
       }
       case 'subagent_usage': {
@@ -273,9 +290,9 @@ export class WorkCenter {
             item.outputTokens = e.outputTokens;
             item.costUSD = e.costUSD;
             item.lastActivityAt = Date.now();
+            this.notify();
           }
         }
-        this.notify();
         break;
       }
       case 'task_notification': {
@@ -283,8 +300,8 @@ export class WorkCenter {
         if (item) {
           item.finalOutput = redactString(e.answer).slice(0, MAX_FINAL_OUTPUT_CHARS);
           item.lastActivityAt = Date.now();
+          this.notify();
         }
-        this.notify();
         break;
       }
       case 'cancel_subagent': {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { GLYPHS } from './tui/glyphs.js';
-import { existsSync, lstatSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { resolve, parse, join } from 'node:path';
@@ -47,8 +47,6 @@ import {
   resolveActiveModelPreset,
 } from './config/modelPresets.js';
 import type { Message } from './provider/provider.js';
-import { runOnboarding } from './onboard/command.js';
-import { runWeb, parseWebArgs, WEB_USAGE } from './web/cli.js';
 import { runLock, CLI_HOLDER } from './web/runLock.js';
 import { updateInstalledBinary } from './update/binary.js';
 import { ensureVaultReady } from './auth/unlock.js';
@@ -68,7 +66,6 @@ import {
   saveGlobalMcpServers,
 } from './mcp/manage.js';
 import { attachBgAgentDelivery, BG_TASK_WAKE_LINE } from './agent/busListeners.js';
-import { exportSessionFile } from './state/chatExport.js';
 import { EventBus } from './agent/events.js';
 import { WorkCenter } from './app/workCenter.js';
 import { queryWorkHistory, readLatestWorkCenterSnapshot, recordWorkCenterSnapshot } from './state/workCenterPersistence.js';
@@ -111,25 +108,16 @@ import { ModelProfileResolver } from './agent/modelProfiles.js';
 import { ConsultationService } from './agent/consultation.js';
 import { recoverOrphanJobsIfPresent } from './state/jobStore.js';
 import { SessionLog } from './state/session.js';
-import { scanClaudeSessions, importClaudeSession } from './state/claudeImport.js';
 import { isDumbTerm, queryTerminalBackground, themeForBackground } from './util/themeDetect.js';
 import { normalizeThemeName } from './tui/theme.js';
 import { type OutputStyle } from './styles.js';
-import { runDoctor, formatDoctorReport } from './doctor.js';
-import { runModelCheck, formatModelCheckReport } from './doctor/modelCheck.js';
-import {
-  buildPrivacyReport,
-  gatherPrivacyEnv,
-  formatPrivacyReport,
-  effectiveSessionEndpoint,
-  type PrivacyConfigView,
-} from './doctor/privacy.js';
+import type { PrivacyConfigView } from './doctor/privacy.js';
 import { DEV_UNRESTRICTED, resolveUnrestricted } from './buildProfile.js';
 import { unconfinedBanner } from './safety/sandbox.js';
-import { runTui, attachRenderer } from './tui.js';
+import { attachRenderer } from './tui/headless.js';
+import { terminalRenderer } from './tui/renderer.js';
 import { INSTALL_DIR } from './installDir.js';
 import { readVersion } from './version.js';
-import { runAcp } from './acp/cli.js';
 import { runHookPhase } from './hooks/runner.js';
 import { parseArgs } from './cli/flags.js';
 import {
@@ -182,6 +170,7 @@ async function runExport(args: string[], cwd: string): Promise<void> {
     process.exit(1);
   }
   const cfg = loadConfig(cwd, {});
+  const { exportSessionFile } = await import('./state/chatExport.js');
   const { path, bytes } = exportSessionFile(sessionPath, workspaceRoot, {
     version: VERSION,
     workspaceRoot,
@@ -1233,6 +1222,7 @@ async function runDoctorModel(name: string | undefined, cwd: string): Promise<vo
   }
 
   stdout.write(lc.gray(`Testing ${label} — running capability probes (this can take up to a minute)…`) + '\n');
+  const { runModelCheck, formatModelCheckReport } = await import('./doctor/modelCheck.js');
   const result = await runModelCheck(probeProvider, {
     model,
     providerName: startProvider,
@@ -1293,7 +1283,8 @@ async function runLogin(args: string[]): Promise<void> {
  * the Shadow session store (READ-ONLY on the source tree), printing one status line per file,
  * then return so the normal resume flow picks a session — imported ones included.
  */
-function runFromClaudeImport(workspaceRoot: string): void {
+async function runFromClaudeImport(workspaceRoot: string): Promise<void> {
+  const { scanClaudeSessions, importClaudeSession } = await import('./state/claudeImport.js');
   const baseDir = join(homedir(), '.claude', 'projects');
   stdout.write(`Scanning ${baseDir} for Claude Code sessions...\n`);
   const scan = scanClaudeSessions(baseDir);
@@ -1344,6 +1335,16 @@ function runFromClaudeImport(workspaceRoot: string): void {
 }
 
 async function main(): Promise<void> {
+  const rawArgv = process.argv.slice(2);
+  // Fast-path bare --version / --help BEFORE touching ~/.shadow layout or dynamic config repair.
+  if (rawArgv.length === 1 && (rawArgv[0] === '--version' || rawArgv[0] === '-v')) {
+    stdout.write(`shadow ${VERSION}\n`);
+    return;
+  }
+  if (rawArgv.length === 1 && (rawArgv[0] === '--help' || rawArgv[0] === '-h')) {
+    stdout.write(helpText() + '\n');
+    return;
+  }
   const adminSubcommands = new Set<string>([...CLI_SUBCOMMANDS, 'plugins', 'harnesses'].filter((s) => s !== 'resume'));
   if (automation && process.argv[2] && adminSubcommands.has(process.argv[2])) {
     throw new Error('machine output supports task/piped runs and resume, not administrative subcommands');
@@ -1406,7 +1407,7 @@ async function main(): Promise<void> {
       }
     }
     if (fromClaude) {
-      runFromClaudeImport(resolve(process.cwd()));
+      await runFromClaudeImport(resolve(process.cwd()));
     }
     if (resumeQuery) {
       const matches = resolveSessionMatches(listResumableSessions(resolve(process.cwd())), resumeQuery);
@@ -1444,10 +1445,12 @@ async function main(): Promise<void> {
   }
 
   if (argv[0] === 'onboard') {
+    const { runOnboarding } = await import('./onboard/command.js');
     if (!(await runOnboarding(argv.slice(1), (s) => stdout.write(s)))) process.exitCode = 1;
     return;
   }
   if (argv[0] === 'web') {
+    const { runWeb, parseWebArgs, WEB_USAGE } = await import('./web/cli.js');
     if (argv.includes('--help') || argv.includes('-h')) {
       stdout.write(WEB_USAGE + '\n');
       return;
@@ -1459,6 +1462,7 @@ async function main(): Promise<void> {
   if (argv[0] === 'acp') {
     // ACP (Agent Client Protocol) agent for editors — JSON-RPC 2.0 over stdio. RPC owns
     // stdout; everything else goes to stderr (see src/acp/cli.ts).
+    const { runAcp } = await import('./acp/cli.js');
     await runAcp(argv.slice(1));
     return;
   }
@@ -1536,6 +1540,12 @@ async function main(): Promise<void> {
       // ANTHROPIC/OPENAI_BASE_URL > credential store — the same fold bootstrap applies before every
       // request). Without it, a baseUrl supplied by the env or the credential store made the header,
       // the egress line, and the "prompts go to" warning name a host this machine never talks to.
+      const {
+        buildPrivacyReport,
+        gatherPrivacyEnv,
+        formatPrivacyReport,
+        effectiveSessionEndpoint,
+      } = await import('./doctor/privacy.js');
       const view = cfg as unknown as PrivacyConfigView;
       const endpoint = effectiveSessionEndpoint(view, {
         envModel: process.env.SHADOW_MODEL,
@@ -1564,6 +1574,7 @@ async function main(): Promise<void> {
       stdout.write(formatPrivacyReport(report, stdout.isTTY) + '\n');
       return;
     }
+    const { runDoctor, formatDoctorReport } = await import('./doctor.js');
     const report = runDoctor(process.cwd());
     stdout.write(formatDoctorReport(report, VERSION) + '\n');
     if (!report.ok) process.exitCode = 1;
@@ -1724,6 +1735,7 @@ async function main(): Promise<void> {
       process.stderr.write(NO_PROVIDER_HINT + '\n');
       process.exit(1);
     }
+    const { runOnboarding } = await import('./onboard/command.js');
     const ok = await runOnboarding([], (s) => stdout.write(s));
     if (!ok) {
       // A cancelled wizard used to die silently with exit 0 — indistinguishable from success.
@@ -1859,7 +1871,10 @@ async function main(): Promise<void> {
   workCenter.attachWatchers(watchers);
   workCenter.restore(resumeSessionPath ? readSessionState(resumeSessionPath).workCenter ?? null : readLatestWorkCenterSnapshot(sessionLog.path));
   workCenter.syncTodos(todoList.snapshot());
-  const stateOwners = { mission, planMode, todoList, workCenter, harness: session.harnessState };
+  // Keep WorkCenter in its dedicated `.work.json` sidecar (not duplicated inside every JSONL
+  // context_snapshot line, which previously embedded ~766 KB per snapshot and triggered 2 MB full
+  // dumps every few tool calls). resumeSession hydrates WorkCenter from `.work.json` automatically.
+  const stateOwners = { mission, planMode, todoList, harness: session.harnessState };
   sessionLog.bindSessionState(context, () => captureSessionState(stateOwners));
   // Coalesce synchronous restore/update notifications into one coherent state. Mutations remain
   // journal data only: loading this bundle never restarts tools or background workers.
@@ -1871,14 +1886,15 @@ async function main(): Promise<void> {
       controlSnapshotQueued = false;
       const target = sessionLogBox.current;
       target.bindSessionState(context, () => captureSessionState(stateOwners));
-      target.recordSnapshot(context, Math.max(0, SessionLog.countSnapshots(target.path) - 1));
+      target.recordSnapshot(context, target.lastSnapshotTurn ?? 0);
     });
   };
   mission.onUpdate(persistControls);
   planMode.onUpdate(persistControls);
   todoList.onUpdate(persistControls);
   bg.attachWorkCenter(workCenter);
-  // Coalesce bursts (streaming shell output/tool events) into bounded durable snapshots.
+  // Coalesce bursts (streaming shell output/tool events) into bounded durable `.work.json` sidecars.
+  // Do NOT call persistControls() here — WorkCenter persists to `.work.json`, not the JSONL log.
   const workSnapshotWrites = new Map<SessionLog, { snapshot: ReturnType<WorkCenter['snapshot']>; timer?: ReturnType<typeof setTimeout> }>();
   workCenter.onUpdate((snapshot) => {
     const target = sessionLogBox.current;
@@ -1889,9 +1905,9 @@ async function main(): Promise<void> {
     state.timer = setTimeout(() => {
       state.timer = undefined;
       recordWorkCenterSnapshot(target, state.snapshot);
-      if (target === sessionLogBox.current) persistControls();
       workSnapshotWrites.delete(target);
     }, 250);
+    state.timer.unref?.();
   });
   // A resumed run writes into a fresh SessionLog. Seed its sidecar immediately so an otherwise
   // idle resume still carries the completed Work Center history into the new lineage.
@@ -2225,6 +2241,13 @@ async function main(): Promise<void> {
       contextBudget: cfg.contextBudget,
       triggerRatio: cfg.summarizeTriggerRatio,
       keepLastTurns: cfg.keepLastTurns,
+      getContextPolicy: () => ({
+        contextBudget: cfg.contextBudget,
+        triggerRatio: cfg.summarizeTriggerRatio,
+        keepLastTurns: cfg.keepLastTurns,
+        microcompact: cfg.microcompact,
+        microcompactRatio: cfg.microcompactTriggerRatio,
+      }),
       maxIterations: cfg.maxIterations,
       priceTable: cfg.priceTable,
       subagentConcurrency: cfg.subagentConcurrency, // F06-10
@@ -2586,6 +2609,8 @@ async function main(): Promise<void> {
         await new Promise((r) => setTimeout(r, 250));
       }
       detach();
+      bus.emit({ type: 'cancel_subagent', taskId: '*' });
+      bus.emit({ type: 'session_closed' });
       for (const controller of liveControllers) controller.abort();
       process.removeListener('SIGINT', onSigint);
       // F04-09 teardown: pending wakeups belong to THIS session. Without clearing them a
@@ -2616,12 +2641,31 @@ async function main(): Promise<void> {
   // light monitor → undocked dark) corrects itself.
   if (flags.theme) cfg.lastTheme = flags.theme;
   if (flags.renderer) process.env.SHADOW_TUI = flags.renderer;
-  if (!normalizeThemeName(cfg.lastTheme as string | undefined)) {
+  // Detect light vs dark terminal background whenever the user did not explicitly pin a theme
+  // via --theme or a saved config lastTheme (config.ts defaults lastTheme to 'shadow', so check
+  // whether the user actually persisted a choice instead of checking !normalizeThemeName(cfg.lastTheme)).
+  let hasExplicitTheme = Boolean(flags.theme);
+  if (!hasExplicitTheme) {
+    try {
+      const globalCfgPath = join(GLOBAL_DIR, 'config.json');
+      if (existsSync(globalCfgPath)) {
+        const raw = JSON.parse(readFileSync(globalCfgPath, 'utf8')) as Record<string, unknown>;
+        if (typeof raw.lastTheme === 'string' && normalizeThemeName(raw.lastTheme)) hasExplicitTheme = true;
+      }
+    } catch { /* fall through to terminal probe */ }
+  }
+  if (!hasExplicitTheme) {
     const bg = await queryTerminalBackground();
-    if (bg && themeForBackground(bg) !== 'og') cfg.lastTheme = themeForBackground(bg);
+    if (bg && themeForBackground(bg) === 'light') cfg.lastTheme = 'light';
   }
   try {
-    await runTui({
+    // Load the default Pi-TUI directly without importing React/Ink/Yoga (src/tui.tsx); only
+    // dynamically load legacy Ink when explicitly requested via --renderer ink / SHADOW_TUI=ink.
+    const launchTui =
+      terminalRenderer() === 'pi'
+        ? (await import('./app/run.js')).runPiTui
+        : (await import('./tui.js')).runTui;
+    await launchTui({
       provider,
       activeBaseUrl: session.startBaseUrl,
       activeSelfHosted: session.startSelfHosted,
@@ -2641,6 +2685,7 @@ async function main(): Promise<void> {
       // Ops HUD + /ops operator surface (§9). sessionId is read from the LIVE holder at call
       // time (post-/fork correct) so the dispatcher lock matches claim_and_spawn's ctx.
       opsHud: session.opsHud,
+      opsFeed: session.opsFeed,
       opsCommand: (arg, pushLine) =>
         runOpsCommand(arg, {
           workspace: workspaceRoot,

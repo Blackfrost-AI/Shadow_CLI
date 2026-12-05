@@ -266,56 +266,47 @@ function splashLines(width: number): string[] {
  * like it drew the flake. Probing a distinctive art row instead makes "did the
  * art render?" answerable independently of which glyphs the tiers share.
  */
-const ART_ARM = SHADOW_ART[7]!;
+const ART_ARM = SHADOW_ART[1]!;
 const artRendered = (lines: string[]): boolean => lines.some((l) => l.includes(ART_ARM));
 
-test('SHADOW_ART holds real snowflake glyphs, not escaped \\uXXXX text', () => {
-  // This is the bug class that made the wordmark vanish from the compiled binary: Bun
-  // ASCII-escapes the box glyphs to \uXXXX in the bundle, and anything that keeps the escape
-  // LITERAL prints "u2588u2588…" instead of the art. The source must stay a plain template.
+test('SHADOW_ART holds real box-drawing SHADOW glyphs, not escaped \\uXXXX text', () => {
   const joined = SHADOW_ART.join('\n');
-  assert.ok(joined.includes('✻'), 'the snowflake center must be a real glyph');
-  assert.ok(joined.includes('│') && joined.includes('╲') && joined.includes('╱'), 'six arms present');
+  assert.ok(joined.includes('╔═╗') && joined.includes('╠═╣') && joined.includes('╚╩╝'), 'compact SHADOW glyphs present');
   assert.ok(!joined.includes('u2588') && !joined.includes('u273b'), 'no literal \\uXXXX escapes');
   assert.ok(!joined.includes('❄'), 'no emoji-variant glyphs — some terminals render them double-width');
-  assert.equal(SHADOW_ART.length, 15, 'the snowflake is fifteen rows tall');
+  assert.equal(SHADOW_ART.length, 3, 'the compact SHADOW banner is three rows tall');
 });
 
-test('the snowflake renders side-by-side when there is room beside the meta block', () => {
+test('the compact SHADOW banner renders side-by-side when there is room beside the meta block', () => {
   const lines = splashLines(120);
   const artRow = lines.find((l) => l.includes(ART_ARM));
-  assert.ok(artRow, 'expected the snowflake at 120 columns');
-  // The meta block is identified by the VERSION string — art tips are also ✦, so the star is not
-  // a meta marker. Meta overlays the TOP art rows (0..3), so check the tips row, not the ✻ center.
-  const tipsRow = lines.find((l) => l.includes(SHADOW_ART[0]!));
-  assert.ok(tipsRow && tipsRow.includes(BRAND.version), 'meta sits beside the flake side-by-side');
+  assert.ok(artRow, 'expected the compact banner at 120 columns');
+  const topRow = lines.find((l) => l.includes(SHADOW_ART[0]!));
+  assert.ok(topRow && topRow.includes(BRAND.version), 'meta sits beside the compact banner side-by-side');
 });
 
-test('the snowflake stacks below the meta block when the terminal is narrow', () => {
-  const lines = splashLines(70);
-  // Stacked: every art row renders on its own line, none sharing the row with the meta block
-  // (identified by the version string — art tips are also ✦).
+test('the compact SHADOW banner stacks when the terminal is narrow', () => {
+  const lines = splashLines(64);
   for (const artLine of SHADOW_ART) {
     const row = lines.find((l) => l.includes(artLine));
-    assert.ok(row, `art row missing at 70 columns: ${artLine.slice(0, 24)}…`);
+    assert.ok(row, `art row missing at 64 columns: ${artLine.slice(0, 24)}…`);
     assert.ok(!row.includes(BRAND.version), 'a stacked art row must not also carry the meta block');
   }
-  assert.ok(artRendered(lines), 'the flake arm is present when stacked');
+  assert.ok(artRendered(lines), 'the compact banner is present when stacked');
 });
 
 test('the splash degrades to the compact name form on a very narrow terminal', () => {
-  // 25-col flake + 2-col gutter = 27: it stacks at 40 columns but cannot render at all at 24.
-  const lines = splashLines(24);
-  assert.ok(!artRendered(lines), 'the flake cannot render in 24 columns and must fall back');
-  assert.ok(lines.some((l) => l.includes('✻')), 'the compact flake-core mark renders instead');
+  // 23-col banner + 2-col gutter = 25: it stacks at 30 columns but cannot render at all at 22.
+  const lines = splashLines(22);
+  assert.ok(!artRendered(lines), 'the banner cannot render in 22 columns and must fall back');
+  assert.ok(lines.some((l) => l.includes('✦')), 'the compact Shadow mark renders instead');
   assert.ok(lines.some((l) => l.includes('shadow')), 'the compact form names the binary');
 });
 
-test('the flake stacks (no side-by-side) when the meta would not fit beside it', () => {
-  // 25-col art + 4 gap + ~45 meta ≈ 74: at 70 columns the stacked branch wins.
-  const lines = splashLines(70);
-  const tips = lines.find((l) => l.includes(SHADOW_ART[0]!));
-  assert.ok(tips && !tips.includes(BRAND.version), 'stacked at 70: art rows carry no meta');
+test('the compact banner stacks (no side-by-side) when the meta would not fit beside it', () => {
+  const lines = splashLines(64);
+  const top = lines.find((l) => l.includes(SHADOW_ART[0]!));
+  assert.ok(top && !top.includes(BRAND.version), 'stacked at 64: art rows carry no meta');
 });
 
 test('every splash row fits its width — including at widths too narrow for the art', () => {
@@ -330,26 +321,19 @@ test('every splash row fits its width — including at widths too narrow for the
 });
 
 test('the splash re-renders on resize rather than caching a stale width', () => {
-  // The art lives in the LIVE frame precisely so a resize reflows it. A width-keyed cache that
-  // did not invalidate would leave the 120-column layout on a 70-column terminal. The probe is the
-  // TIPS row (art row 0, the ✦ triplet): the meta block overlays the top art rows, so that row
-  // carries the version side-by-side at 120 and nothing but art at 70. The reflow is therefore
-  // visible in the row itself, which is why it is the probe rather than the ✻ arm row — the arm is
-  // identical in both layouts, and at a width that falls back to the compact form ✻ also appears in
-  // `✻ shadow`, so it cannot distinguish "art rendered" from "correctly fell back".
   const splash = new BrandSplash(BRAND as never, SHADOW_ART);
   const wide = splash.render(120).find((l) => l.includes(SHADOW_ART[0]!))!;
   splash.invalidate();
-  const narrow = splash.render(70).find((l) => l.includes(SHADOW_ART[0]!))!;
+  const narrow = splash.render(64).find((l) => l.includes(SHADOW_ART[0]!))!;
   assert.notEqual(wide, narrow, 'expected a reflowed frame');
-  assert.ok(visibleWidth(narrow) <= 70);
-  assert.ok(!narrow.includes(BRAND.version), 'stacked at 70: no meta on the art row');
+  assert.ok(visibleWidth(narrow) <= 64);
+  assert.ok(!narrow.includes(BRAND.version), 'stacked at 64: no meta on the art row');
 });
 
 test('a width change alone produces a different layout without an explicit invalidate', () => {
   const splash = new BrandSplash(BRAND as never, SHADOW_ART);
   const a = splash.render(120).find((l) => l.includes(SHADOW_ART[0]!))!;
-  const b = splash.render(70).find((l) => l.includes(SHADOW_ART[0]!))!;
+  const b = splash.render(64).find((l) => l.includes(SHADOW_ART[0]!))!;
   assert.notEqual(a, b, 'the art must reflow when the width changes');
 });
 

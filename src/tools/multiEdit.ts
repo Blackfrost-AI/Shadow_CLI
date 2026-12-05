@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { Tool, ToolResult } from './types.js';
 import { ok, fail } from './types.js';
 import { resolveWithin } from '../safety/workspaceJail.js';
-import { applyStringEdit, atomicWrite } from './util.js';
+import { applyStringEdit, nearestMatch, atomicWrite } from './util.js';
 import { diffLines } from '../util/diff.js';
 import { formatAfterWrite } from '../agent/formatter.js';
 
@@ -88,7 +88,12 @@ export const multiEdit: Tool<MultiEditInput, MultiEditData> = {
               : r.reason === 'empty'
                 ? 'old_string is empty — quote the exact text to replace'
                 : 'old_string not found (must match exactly after prior edits)';
-        return fail('multi_edit', 'write', Date.now() - start, r.reason, `edit #${i + 1}: ${why}. No changes were written.`);
+        const near =
+          r.reason === 'not-found' || r.reason === 'ambiguous' ? nearestMatch(text, e.old_string) : null;
+        const tail = near
+          ? `\n\nClosest region of the file — compare it against edit #${i + 1}'s old_string:\n${near}`
+          : '';
+        return fail('multi_edit', 'write', Date.now() - start, r.reason, `edit #${i + 1}: ${why}. No changes were written.${tail}`);
       }
       text = r.updated;
       replacements += r.count;

@@ -4,12 +4,13 @@
 // Anchored overlays live ABOVE the transcript (pi-tui showOverlay) and
 // don't scroll with the stream. Esc/q dismisses.
 
-import type { Component } from '@earendil-works/pi-tui';
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from '@earendil-works/pi-tui';
 import { isKeyRelease, matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
 import { style } from './ansi.js';
 import { C } from '../tui/theme.js';
 import { panelRows } from './panel.js';
 import type { TodoItem } from '../agent/todo.js';
+import { isKeyChar } from './overlayInput.js';
 
 export interface OverlayOpts {
   title: string;
@@ -38,13 +39,13 @@ export abstract class OverlayBase implements Component {
   protected handleScrollKeys(data: string, totalLines: number): boolean {
     const page = Math.max(1, this.viewportRows() - 2);
     const last = Math.max(0, totalLines - this.viewportRows());
-    if (matchesKey(data, 'escape') || data === 'q') { this.opts.onClose(); return true; }
-    if (matchesKey(data, 'up') || data === 'k') { this.offset = Math.max(0, this.offset - 1); return true; }
-    if (matchesKey(data, 'down') || data === 'j') { this.offset = Math.min(last, this.offset + 1); return true; }
+    if (matchesKey(data, 'escape') || isKeyChar(data, 'q')) { this.opts.onClose(); return true; }
+    if (matchesKey(data, 'up') || isKeyChar(data, 'k')) { this.offset = Math.max(0, this.offset - 1); return true; }
+    if (matchesKey(data, 'down') || isKeyChar(data, 'j')) { this.offset = Math.min(last, this.offset + 1); return true; }
     if (matchesKey(data, 'pageUp')) { this.offset = Math.max(0, this.offset - page); return true; }
     if (matchesKey(data, 'pageDown')) { this.offset = Math.min(last, this.offset + page); return true; }
-    if (data === 'g') { this.offset = 0; return true; }
-    if (data === 'G') { this.offset = last; return true; }
+    if (isKeyChar(data, 'g') || matchesKey(data, 'home')) { this.offset = 0; return true; }
+    if (isKeyChar(data, 'G') || matchesKey(data, 'end')) { this.offset = last; return true; }
     return false;
   }
 
@@ -52,6 +53,16 @@ export abstract class OverlayBase implements Component {
     if (isKeyRelease(data)) return;
     const lines = this.contentLines(this.cachedWidth > 0 ? this.cachedWidth : 80);
     this.handleScrollKeys(data, lines.length);
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type === 'wheel') {
+      const lines = this.cachedLines ?? this.contentLines(this.cachedWidth > 0 ? this.cachedWidth : 80);
+      const last = Math.max(0, lines.length - this.viewportRows());
+      this.offset = Math.max(0, Math.min(last, this.offset + (event.wheelDelta ?? 0)));
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 
   render(width: number): string[] {

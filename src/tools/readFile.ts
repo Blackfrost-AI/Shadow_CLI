@@ -11,12 +11,15 @@ import {
 import { resolveWithin } from '../safety/workspaceJail.js';
 
 /**
- * F06-05: hard ceiling on what read_file will even open. The old cut `readFileSync`'d the WHOLE
- * file and split it into an array of lines — a 300MB log produced a 300MB Buffer PLUS millions of
- * retained line strings before the model ever asked for "lines 1-50". Now: stat first (cheap, no
- * read), refuse over the cap, and stream the rest — the line WINDOW is the only text retained.
+ * F06-05: hard ceiling on what unbounded read_file will open. The old cut `readFileSync`'d the
+ * WHOLE file and split it into an array of lines — a 300MB log produced a 300MB Buffer PLUS
+ * millions of retained line strings before the model ever asked for "lines 1-50". Now: stat first
+ * (cheap, no read), refuse unbounded reads over 10MB, allow bounded windowed reads (`limit` set)
+ * up to 100MB so large generated files can still be inspected and edited via readTracker, and
+ * stream the rest — the line WINDOW is the only text retained.
  */
 const MAX_READ_BYTES = 10 * 1024 * 1024;
+const MAX_WINDOWED_READ_BYTES = 100 * 1024 * 1024;
 
 /** Binary sniff depth — a NUL anywhere in the first 8KB marks the file binary. The old cut ran
  * the shared looksBinary over a fully-materialized Buffer (first 4KB); the stream checks 8KB. */
@@ -163,17 +166,33 @@ function streamLines(
         }
         sniffed += Math.min(raw.length, room);
       }
-      let text = pending + chunk;
+      if (windowDone()) {
+        // Fast path once the requested window is filled: count remaining newlines without
+        // allocating line substrings, keeping totalLines exact in O(bytes) with zero GC churn.
+        let pos = 0;
+        let sawNewline = false;
+        let nl: number;
+        while ((nl = chunk.indexOf(NL, pos)) !== -1) {
+          sawNewline = true;
+          lineNo++;
+          pos = nl + 1;
+        }
+        const trailing = pos < chunk.length;
+        unterminated = sawNewline ? trailing : unterminated || trailing;
+        pending = '';
+        return;
+      }
+      const text = pending + chunk;
       let sawNewline = false;
       let nl: number;
-      while ((nl = text.indexOf(NL)) !== -1) {
+      let pos = 0;
+      while ((nl = text.indexOf(NL, pos)) !== -1) {
         sawNewline = true;
-        const line = text.slice(0, nl);
-        text = text.slice(nl + 1);
-        if (lineNo >= from && !windowDone()) window.push(line);
+        if (lineNo >= from && !windowDone()) window.push(text.slice(pos, nl));
         lineNo++;
+        pos = nl + 1;
       }
-      pending = text;
+      pending = pos === 0 ? text : text.slice(pos);
       // Retention rule: the window is the only text we keep. A pathologically long unterminated
       // line AFTER a complete window is dropped (still COUNTED at EOF via `unterminated`).
       if (windowDone() && pending.length > 65_536) pending = '';
@@ -226,15 +245,18 @@ export const readFile: Tool<ReadFileInput, ReadFileData> = {
       );
     }
 
-    if (size > MAX_READ_BYTES) {
+    const maxBytes = input.limit !== undefined ? MAX_WINDOWED_READ_BYTES : MAX_READ_BYTES;
+    if (size > maxBytes) {
       return fail(
         'read_file',
         'read',
         Date.now() - start,
         'file_too_large',
-        `"${input.path}" is ${(size / (1024 * 1024)).toFixed(1)}MB — read_file caps at ${
-          MAX_READ_BYTES / (1024 * 1024)
-        }MB. Use grep to locate the region, or run_shell (e.g. sed -n 'START,ENDp') to extract the slice you need.`,
+        `"${input.path}" is ${(size / (1024 * 1024)).toFixed(1)}MB — read_file caps ${
+          input.limit !== undefined ? 'windowed' : 'unbounded'
+        } reads at ${maxBytes / (1024 * 1024)}MB. ${
+          input.limit === undefined ? 'Pass offset and limit to read a slice, or use' : 'Use'
+        } grep / run_shell (e.g. sed -n 'START,ENDp') to extract the region you need.`,
       );
     }
 

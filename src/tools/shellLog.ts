@@ -24,12 +24,44 @@
 // Logs live under `<workspace>/.shadow/shell-logs/` so a user can read them after Shadow exits —
 // deliberately NOT deleted on completion, since surviving the session is the entire point.
 
-import { closeSync, fstatSync, mkdirSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
 /** Directory for shell logs, relative to the workspace root. */
 export const SHELL_LOG_DIR = join('.shadow', 'shell-logs');
+
+/** Cap retained shell log files so long-running workspaces don't leak unbounded .shadow/shell-logs/. */
+const MAX_RETAINED_SHELL_LOG_FILES = 200; // ~100 shell runs (.out.log + .err.log)
+
+export function pruneShellLogs(dir: string, maxFiles = MAX_RETAINED_SHELL_LOG_FILES): void {
+  try {
+    const names = readdirSync(dir);
+    if (names.length <= maxFiles) return;
+    const entries: Array<{ path: string; mtimeMs: number }> = [];
+    for (const name of names) {
+      if (!name.endsWith('.log')) continue;
+      const p = join(dir, name);
+      try {
+        entries.push({ path: p, mtimeMs: statSync(p).mtimeMs });
+      } catch {
+        /* raced delete */
+      }
+    }
+    if (entries.length <= maxFiles) return;
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const excess = entries.length - maxFiles;
+    for (let i = 0; i < excess; i++) {
+      try {
+        unlinkSync(entries[i]!.path);
+      } catch {
+        /* active or already removed */
+      }
+    }
+  } catch {
+    /* best-effort maintenance; never fail a shell spawn */
+  }
+}
 
 export interface ShellLog {
   outPath: string;
@@ -46,6 +78,7 @@ export interface ShellLog {
 export function createShellLog(workspaceRoot: string, id: string): ShellLog {
   const dir = join(workspaceRoot, SHELL_LOG_DIR);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  pruneShellLogs(dir);
   // `a` (append) so a promoted shell keeps one continuous log across the hand-off.
   const outPath = join(dir, `${id}.out.log`);
   const errPath = join(dir, `${id}.err.log`);

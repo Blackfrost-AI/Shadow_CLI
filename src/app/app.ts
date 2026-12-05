@@ -10,20 +10,19 @@ import { GLYPHS } from '../tui/glyphs.js';
 // The shared row layer continues to serve Ink, exports, and the fullscreen transcript.
 
 import { Container, ProcessTerminal, TuiAltScreen, matchesKey, isKeyRelease } from '@earendil-works/pi-tui';
-import type { EditorTheme, OverlayHandle, SelectListTheme, Terminal } from '@earendil-works/pi-tui';
-import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import type { OverlayHandle, Terminal } from '@earendil-works/pi-tui';
 
-import { AgentLoop } from '../agent/loop.js';
+import { AgentLoop, type LoopDeps } from '../agent/loop.js';
 import { BG_TASK_WAKE_LINE } from '../agent/busListeners.js';
 import { dropOneQueuedByText, queuedAhead } from '../agent/steerQueue.js';
 import { buildLoopDeps } from '../agent/loopDeps.js';
 import { Budget } from '../agent/budget.js';
-import { SessionApprovals, type ApprovalDecision, type ApprovalGate, type ApprovalRequest } from '../agent/approval.js';
+import { AutoApproveGate, SessionApprovals, type ApprovalGate, type ApprovalRequest } from '../agent/approval.js';
 import { runHookPhase } from '../hooks/runner.js';
 import { drainTurnInput } from '../tui/turnInput.js';
 import { CLI_HOLDER, runLock } from '../web/runLock.js';
-import { openEditorFile, resolveEditor } from '../tui/externalEditor.js';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { resolveEditor } from '../tui/externalEditor.js';
+import { execFileSync } from 'node:child_process';
 import { cycleAutonomy, type AutonomyLevel } from '../safety/permissions.js';
 import { applyPermissionCommand } from '../safety/permissionCmd.js';
 import { persistPermissionRules, resolveBaseUrl, resolveEntryCredential, type ModelEntry } from '../config.js';
@@ -88,8 +87,9 @@ import { formatDuration, shortPath } from '../tui/format.js';
 import { imageMediaType, MAX_IMAGE_BYTES } from '../util/image.js';
 import { copyToClipboard, hasClipboard } from '../util/clipboard.js';
 import { tryViewerFallback } from '../util/termImage.js';
-import { openExternalUrl } from '../util/openLink.js';
 import { redactString } from '../util/redact.js';
+import { expandFileMentions } from '../tui/fileMentions.js';
+import { splitStreamToolIntentCapped } from '../tui/streamIntent.js';
 import { GLOBAL_DIR, saveGlobalConfig, vaultUnlocked } from '../state/globalStore.js';
 import { exportSession } from '../state/chatExport.js';
 import { listResumableSessions, resolveSessionMatches, resumeSession } from '../state/resume.js';
@@ -115,9 +115,20 @@ import { scrubForDisplay, sanitizeTerminalEscapes } from '../util/scrub.js';
 import type { FlattenItem } from '../tui/flatten.js';
 import type { ContentBlock, Message } from '../provider/provider.js';
 
-import { RESET, fgAnsi, style } from './ansi.js';
-import { BrandSplash, FlatCell, StreamCell, computeToolRuns } from './cells.js';
-import { ActivityPanel, capBody, type ToolDetail } from './activity.js';
+import { BrandSplash, FlatCell, StreamCell, computeTailToolRun, computeToolRuns } from './cells.js';
+import { LiveToolTracker, OpsHudCache } from './liveTools.js';
+import {
+  PiGate,
+  buildAltScreenOptions,
+  buildToolCommitPayload,
+  buildTurnImageBlocks,
+  editorTheme,
+  formatErrorWithHint,
+  launchExternalEditorSync,
+  oneLine,
+  previewOf,
+} from './appHelpers.js';
+import { ActivityPanel, type ToolDetail } from './activity.js';
 import { SHADOW_LOGOTYPE } from '../tui/brand.js';
 import { missionHudLine, missionStatusLines } from '../tui/missionHud.js';
 import type { MissionSnapshot } from '../agent/mission.js';
@@ -218,60 +229,6 @@ interface HudState {
   toasts: Toast[];
 }
 
-function oneLine(s: string, max: number): string {
-  const flat = s.replace(/\s+/g, ' ').trim();
-  return visibleWidth(flat) > max ? truncateToWidth(flat, Math.max(4, max), '…') : flat;
-}
-
-// ── the interactive gate ─────────────────────────────────────────────────────
-
-/**
- * FIFO gate. A single `resolver` field could only hold one request — a second concurrent gated
- * call overwrote it and the first promise was orphaned, wedging the turn until Esc. Reachable
- * whenever two gated calls land in one turn (parallel tools, or ask_user_question racing a
- * permission prompt), so the queue is load-bearing rather than defensive.
- */
-class PiGate implements ApprovalGate {
-  private queue: Array<{ req: ApprovalRequest; resolve: (d: ApprovalDecision) => void }> = [];
-  show: (req: ApprovalRequest | null) => void = () => {};
-
-  request(req: ApprovalRequest): Promise<ApprovalDecision> {
-    if (req.signal?.aborted) return Promise.resolve('deny');
-    return new Promise<ApprovalDecision>((resolve) => {
-      const entry = { req, resolve };
-      this.queue.push(entry);
-      req.signal?.addEventListener('abort', () => this.drop(entry), { once: true });
-      if (this.queue.length === 1) this.show(req);
-    });
-  }
-
-  respond(d: ApprovalDecision): void {
-    const head = this.queue.shift();
-    if (!head) return;
-    this.show(this.queue[0]?.req ?? null);
-    head.resolve(d);
-  }
-
-  private drop(entry: { req: ApprovalRequest }): void {
-    const i = this.queue.findIndex((e) => e === entry);
-    if (i < 0) return;
-    const wasHead = i === 0;
-    const removed = this.queue.splice(i, 1)[0];
-    removed?.resolve('deny');
-    if (wasHead) this.show(this.queue[0]?.req ?? null);
-  }
-
-  get awaiting(): boolean {
-    return this.queue.length > 0;
-  }
-
-  cancel(): void {
-    const pending = this.queue.splice(0);
-    this.show(null);
-    for (const entry of pending) entry.resolve('deny');
-  }
-}
-
 // ── the app ──────────────────────────────────────────────────────────────────
 
 export class ShadowApp {
@@ -289,11 +246,22 @@ export class ShadowApp {
   private lineId = 1;
 
   private streamBuf = '';
+  private heldIntent = '';
   private reasoning: { item: FlattenItem; startedAt: number | null; elapsedMs: number } | null = null;
   private answerOpen = false;
   private padCarry = false;
   private pendingStream: string | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private thinkingFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private shellHudTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastStopReason: LoopDeps['priorStopReason'];
+  private batchingReplay = false;
+  private costWarned = false;
+  private taskHandle: OverlayHandle | null = null;
+  private readonly liveTools = new LiveToolTracker();
+  private readonly opsHudCache: OpsHudCache;
+  private stateRev = 0;
+  private cachedSnowfall: { rev: number; tick: number; at: number; state: SnowfallState } | null = null;
 
   private running = false;
   private controller: AbortController | null = null;
@@ -371,7 +339,8 @@ export class ShadowApp {
   /** Mission-mode snapshot (P1.3) — replaces the raw goal row when a mission is active. */
   private mission: MissionSnapshot | null;
 
-  private gate = new PiGate();
+  private gate: ApprovalGate;
+  private piGate: PiGate | null = null;
   private approvals = new SessionApprovals();
   private autonomy: AutonomyLevel;
   private first = true;
@@ -396,15 +365,22 @@ export class ShadowApp {
   /** Read/edit evidence spans turns and is cleared only at conversation/session boundaries. */
   private readonly readTracker = createReadTracker();
   private style: OutputStyle = 'proactive';
-  private themeName: CanonicalThemeName = 'snowfall';
+  private themeName: CanonicalThemeName = 'shadow';
   private resolveExit!: () => void;
   private exiting = false;
   private rewindableTurns = 0;
 
   constructor(private opts: TuiOpts, terminal: Terminal = new ProcessTerminal()) {
     this.terminal = terminal;
+    this.opsHudCache = new OpsHudCache(opts.opsHud, 2_000);
+    if (opts.bypass) {
+      this.gate = new AutoApproveGate();
+    } else {
+      this.piGate = new PiGate();
+      this.gate = this.piGate;
+    }
     opts.onApprovalGate?.(this.gate, this.approvals);
-    this.themeName = normalizeThemeName(opts.cfg.lastTheme) ?? 'snowfall';
+    this.themeName = normalizeThemeName(opts.cfg.lastTheme) ?? 'shadow';
     applyTheme(this.themeName);
     this.autonomy = opts.autonomy;
     this.current = { provider: String(opts.provider.name ?? ''), model: opts.cfg.model ?? '' };
@@ -458,14 +434,19 @@ export class ShadowApp {
         app.activeCapabilityTarget = target.capabilityTarget;
       },
     });
-    this.tui = new TuiAltScreen(this.terminal, false, undefined, {
-      searchMatchStyle: (text) => '\x1b[4m' + style.cyan(text),
-      searchCurrentMatchStyle: (text) => '\x1b[1;7m' + text + RESET,
-      searchNavigationButtonStyle: (text) => style.fg(C.accent, text),
-      scrollToEndIndicator: () => style.fg(C.accent, ' ↓ Latest · End '),
-      // Clicked OSC 8 hyperlinks open in the default browser (http/https only, argv-safe).
-      openUrl: this.opts.cfg.linkClickOpen ? (url: string) => void openExternalUrl(url) : undefined,
-    });
+    this.tui = new TuiAltScreen(
+      this.terminal,
+      false,
+      undefined,
+      buildAltScreenOptions({
+        linkClickOpen: this.opts.cfg.linkClickOpen,
+        onRightClickPaste: (text) => {
+          if (this.exiting || this.tui.hasOverlay?.()) return;
+          this.editor.insertTextAtCursor(text);
+          this.tui.requestRender();
+        },
+      }),
+    );
     this.streamCell.setProseMaxCols(this.opts.cfg.proseMaxCols);
     this.editor = new SnowfallEditor(this.tui, editorTheme(), () => this.snowfallState(), () => this.terminal.rows);
   }
@@ -550,7 +531,7 @@ export class ShadowApp {
     const s = this.hudRef;
     s.running = this.running;
     s.startedAt = this.runStart;
-    s.toolLine = this.toolLine;
+    s.toolLine = this.liveTools.format() ?? this.toolLine;
     s.queued = this.queued.length;
     s.todos = this.todos;
     s.autonomy = this.autonomy;
@@ -559,9 +540,8 @@ export class ShadowApp {
     s.costUSD = this.costUSD;
     s.goal = this.goal;
     s.missionLine = missionHudLine(this.mission);
-    // Ops summary (§9): recomputed on the same cadence as the mission line (tick + bus events).
-    // Existence-checked inside the closure — no DB creation, '' when no ops run.
-    s.opsLine = this.opts.opsHud?.() ?? '';
+    // Rate-limited Ops summary (max once per 2s) — prevents opening SQLite 5× per frame.
+    s.opsLine = this.opsHudCache.read();
     s.mcpConnecting = this.mcpConnecting;
     s.mcpFailed = this.mcpFailed;
     s.planMode = this.planMode;
@@ -572,8 +552,22 @@ export class ShadowApp {
     return s;
   }
 
+  private bumpState(): void {
+    this.stateRev++;
+    this.cachedSnowfall = null;
+  }
+
   private snowfallState(): SnowfallState {
-    return {
+    const now = Date.now();
+    if (
+      this.cachedSnowfall &&
+      this.cachedSnowfall.rev === this.stateRev &&
+      this.cachedSnowfall.tick === this.tick &&
+      now - this.cachedSnowfall.at < 16
+    ) {
+      return this.cachedSnowfall.state;
+    }
+    const state: SnowfallState = {
       ...this.hudState(), version: this.opts.version, workspace: shortPath(this.opts.workspaceRoot),
       tick: this.tick, reducedMotion: !!this.opts.cfg.reducedMotion, bypass: !!this.opts.bypass,
       agents: [...this.subAgents.values()],
@@ -581,6 +575,8 @@ export class ShadowApp {
       effort: this.effort,
       fastMode: Boolean(this.opts.cfg.fastMode),
     };
+    this.cachedSnowfall = { rev: this.stateRev, tick: this.tick, at: now, state };
+    return state;
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────────
@@ -607,7 +603,26 @@ export class ShadowApp {
     // of paying the walk mid-keystroke.
     this.autocomplete.warm();
 
-    this.gate.show = (req) => this.showDialog(req);
+    if (this.piGate) this.piGate.show = (req) => this.showDialog(req);
+    // Live dark/light terminal color-scheme adaptation (DECRPM/CSI mode 2031).
+    this.tui.setTerminalColorSchemeNotifications(true);
+    const offScheme = this.tui.onTerminalColorSchemeChange((scheme) => {
+      if (this.exiting) return;
+      if (scheme === 'light' && this.themeName !== 'light') {
+        this.themeName = 'light';
+        applyTheme('light');
+        this.document.invalidate();
+        this.bumpState();
+        this.tui.requestRender(true);
+      } else if (scheme === 'dark' && this.themeName === 'light') {
+        const next = normalizeThemeName(this.opts.cfg.lastTheme) ?? 'shadow';
+        this.themeName = next === 'light' ? 'shadow' : next;
+        applyTheme(this.themeName);
+        this.document.invalidate();
+        this.bumpState();
+        this.tui.requestRender(true);
+      }
+    });
     // Publish the live abort controller so the `--web` mirror can interrupt this terminal's turn
     // — the same seam the Ink shell exposed. Without it the browser side can only watch.
     this.opts.setAbortGetter?.(() => this.controller);
@@ -629,6 +644,7 @@ export class ShadowApp {
 
     this.tui.setFocus(this.editor);
     this.refreshSessionTitle();
+    this.terminal.setProgramStatus?.({ state: 'idle', app: 'shadow' });
     this.startToastTicker();
     this.tui.start();
 
@@ -661,6 +677,7 @@ export class ShadowApp {
       this.resolveExit = resolve;
     });
     off();
+    offScheme();
     if (this.ticker) clearInterval(this.ticker);
   }
 
@@ -669,17 +686,26 @@ export class ShadowApp {
     if (this.exiting) return;
     this.exiting = true;
     this.closePicker();
+    this.closeDialog();
+    if (this.activityHandle) { this.activityHandle.hide(); this.activityHandle = null; }
+    if (this.taskHandle) { this.taskHandle.hide(); this.taskHandle = null; }
     // Ink-unmount parity: abandon any in-flight turn (its loop can no longer render) and
     // release the process-wide run lock so an exiting shell can never starve the web mirror.
     this.controller?.abort();
     this.compactController?.abort();
-    this.gate.cancel();
-    if (this.flushTimer) clearTimeout(this.flushTimer);
-    if (this.ticker) clearInterval(this.ticker);
+    this.opts.bus.emit({ type: 'cancel_subagent', taskId: '*' });
+    this.opts.bus.emit({ type: 'session_closed' });
+    this.piGate?.cancel();
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+    if (this.thinkingFlushTimer) { clearTimeout(this.thinkingFlushTimer); this.thinkingFlushTimer = null; }
+    if (this.shellHudTimer) { clearTimeout(this.shellHudTimer); this.shellHudTimer = null; }
+    if (this.ticker) { clearInterval(this.ticker); this.ticker = null; }
     this.stopToastTicker();
     if (this.pendingStream !== null) this.streamCell.setText(this.pendingStream, this.answerOpen);
     runLock.releaseFor(CLI_HOLDER);
     try {
+      this.terminal.setProgress?.(false);
+      this.terminal.setProgramStatus?.({ state: 'clear', app: 'shadow' });
       // Restore the complete conversation to the main buffer, without composer/status chrome.
       this.tui.setLayoutRoot(this.document);
       this.tui.stop();
@@ -760,12 +786,35 @@ export class ShadowApp {
     if (saved) this.pushLine({ kind: 'info', text: `Image opened in viewer · ${saved}`, color: C.dim });
   }
 
-  private commit(item: FlattenItem): void {
+  private commit(item: FlattenItem, deferRender = this.batchingReplay): void {
     if (this.exiting) return;
     this.items.push(item);
     // The splash is the empty state — the moment real content lands, it goes.
     if (item.kind !== 'banner') this.hideSplash();
-    this.rebuildRuns();
+    if (deferRender) return;
+    // O(run_len) incremental append: only the trailing contiguous tool run can change when
+    // appending one item, avoiding an O(N) scan + array rebuild on every commit.
+    const foldTables = !this.showAllExpanded;
+    const prev = this.items.length >= 2 ? this.items[this.items.length - 2] : undefined;
+    const continuation = item.kind === 'assistant' && prev?.kind === 'assistant';
+    const tailRuns = computeTailToolRun(this.items, !this.showAllExpanded);
+    const run = tailRuns.get(item.id);
+    const cell = new FlatCell(item as never, this.isCollapsed(item), continuation, run, foldTables, this.opts.cfg.proseMaxCols);
+    this.cellById.set(item.id, cell);
+    this.transcript.children.push(cell);
+    // Update existing cells in the same trailing tool run (pos 0..len-2) whose count/hint changed.
+    if (tailRuns.size > 1) {
+      for (const [id, r] of tailRuns) {
+        if (id === item.id) continue;
+        const idx = this.items.length - tailRuns.size + r.pos;
+        const existingItem = this.items[idx];
+        const existingCell = this.cellById.get(id);
+        if (existingItem && existingCell) {
+          existingCell.update({ collapsed: this.isCollapsed(existingItem), continuation: false, toolRun: r, foldTables });
+        }
+      }
+    }
+    this.bumpState();
     this.tui.requestRender();
   }
 
@@ -822,25 +871,38 @@ export class ShadowApp {
     }, 30);
   }
 
+  private scheduleThinkingFlush(): void {
+    if (this.thinkingFlushTimer) return;
+    this.thinkingFlushTimer = setTimeout(() => {
+      this.thinkingFlushTimer = null;
+      if (this.reasoning) {
+        this.cellById.get(this.reasoning.item.id)?.invalidate();
+        this.bumpState();
+        this.tui.requestRender();
+      }
+    }, 50);
+  }
+
+  private scheduleShellHudFlush(): void {
+    if (this.shellHudTimer) return;
+    this.shellHudTimer = setTimeout(() => {
+      this.shellHudTimer = null;
+      this.bumpState();
+      this.tui.requestRender();
+    }, 100);
+  }
+
   private onTextDelta(delta: string): void {
     if (!delta) return;
     this.pauseReasoning();
-    // Answer text is streaming — the "thinking…" activity label is stale from here on. It was
-    // only cleared by tool_end/turn-end before, so a reasoning→answer turn showed "thinking…"
-    // beside the spinner for the entire answer.
-    if (this.toolLine) this.toolLine = null;
-    this.streamBuf += delta;
-    const { units, rest, trailingBlank } = extractCommittableUnits(this.streamBuf, this.padCarry);
+    // Answer text is streaming — the "thinking…" activity label is stale from here on.
+    this.liveTools.setThinking(false);
+    if (this.toolLine === 'thinking…') this.toolLine = null;
+    // Withhold raw XML/JSON <tool_call> intent blocks while streaming (parity with Ink & headless).
+    const split = splitStreamToolIntentCapped(this.streamBuf + this.heldIntent + delta);
+    this.heldIntent = split.held;
+    const { units, rest, trailingBlank } = extractCommittableUnits(split.visible, this.padCarry);
     for (const u of units) {
-      // F11: model prose is untrusted bytes. The live channel is raw BY DESIGN (src/agent/loop.ts
-      // emits the provider delta untouched and every renderer scrubs for itself) — Snowfall was the
-      // one renderer that did not, so a README, log line or fetched page could carry SGR (forging
-      // Shadow's own error/success styling), `CSI 8m` conceal (invisible on screen, intact in
-      // scrollback and captured transcripts), OSC 52 clipboard writes, or OSC 8 hyperlinks.
-      //
-      // Stripped at INGEST, not at render time: `flattenItem` measures display width from span
-      // text, and displayWidth only understands SGR — an OSC or cursor escape in the raw text would
-      // already corrupt row layout before a render-time scrub could see it.
       const display = sanitizeAssistantText(u.text);
       if (!display.trim()) continue;
       this.pushLine({
@@ -853,11 +915,6 @@ export class ShadowApp {
       this.answerOpen = true;
     }
     this.padCarry = trailingBlank;
-    // F12: bound the retained live remainder (P1A-11). `rest` holds whatever open construct the
-    // splitter kept live, and it grows without limit on a never-closing fence — re-feeding it
-    // through the splitter on every 30 ms flush was the O(n²) shape `clampLiveRest` was written to
-    // bound. Mirrors src/tui.tsx:2291 and src/tui/headless.ts:63; the forced commit goes to
-    // scrollback as ordinary assistant text, so the cap relocates text rather than truncating it.
     let liveRest = rest;
     const clamped = clampLiveRest(liveRest);
     if (clamped.commit !== null) {
@@ -875,19 +932,12 @@ export class ShadowApp {
       liveRest = clamped.rest;
     }
     this.streamBuf = liveRest;
-    // The still-open tail is painted straight into `StreamCell` → `flattenItem` → `lineToAnsi`, so
-    // it takes the same scrub as the committed blocks — otherwise escapes merely wait for one more
-    // delta in the live region instead of never arriving. `streamBuf` deliberately keeps the RAW
-    // text (the commit paths above scrub), matching Ink's split at src/tui.tsx:2305.
     this.pendingStream = scrubForDisplay(liveRest);
     this.scheduleFlush();
   }
 
   private flushStreamToTranscript(): void {
-    const t = this.streamBuf;
-    // F11: the turn-end leftover is the third path that turns buffered model text into a
-    // transcript item — it needs the same scrub as the streamed units, or a short answer that
-    // never closed a unit would carry its escapes through to the terminal.
+    const t = this.streamBuf + this.heldIntent;
     const display = sanitizeAssistantText(t);
     if (display.trim()) {
       this.pushLine({
@@ -898,6 +948,7 @@ export class ShadowApp {
       });
     }
     this.streamBuf = '';
+    this.heldIntent = '';
     this.pendingStream = null;
     this.answerOpen = false;
     this.padCarry = false;
@@ -907,7 +958,6 @@ export class ShadowApp {
   private onThinkingDelta(delta: string): void {
     if (!delta || !this.running || this.controller?.signal.aborted) return;
     if (!this.reasoning) {
-      // Empty reasoning from an endpoint is not a transcript boundary or a tool-run break.
       if (!delta.trim()) return;
       this.flushStreamToTranscript();
       const item: FlattenItem = { id: this.lineId++, kind: 'reasoning', text: '', reasoningState: 'streaming', durationMs: 0 };
@@ -917,13 +967,10 @@ export class ShadowApp {
     const trace = this.reasoning;
     trace.startedAt ??= Date.now();
     trace.item.reasoningState = 'streaming';
-    // F11: reasoning renders through the same `flattenItem` → `lineToAnsi` funnel as the answer, so
-    // a thinking block must not carry escapes either. Scrubbed per delta — O(1) per token, no
-    // quadratic rescan of the accumulated text — and `sanitizeTerminalEscapes` never trims, so the
-    // model's leading indentation survives.
     trace.item.text += sanitizeTerminalEscapes(delta, false);
-    this.cellById.get(trace.item.id)?.invalidate();
+    this.liveTools.setThinking(true);
     this.toolLine = 'thinking…';
+    this.scheduleThinkingFlush();
   }
 
   /** Stop the thinking clock as soon as answer text starts, not when that answer ends. */
@@ -957,29 +1004,27 @@ export class ShadowApp {
     if (this.exiting) return;
     const type = String(e.type ?? '');
     const sub = e.subagent as string | undefined;
+    let needsRender = true;
     switch (type) {
       case 'text':
         if (!sub && this.rootStreamActive && typeof e.delta === 'string') this.streamRate.append(e.delta, Date.now());
         if (!sub && typeof e.delta === 'string') this.onTextDelta(e.delta);
+        needsRender = false; // 30ms coalesced by scheduleFlush()
         break;
       case 'assistant_done':
-        if (sub) break;
+        if (sub) { needsRender = false; break; }
         this.finishReasoning();
         this.flushStreamToTranscript();
         break;
       case 'thinking':
         if (!sub && this.rootStreamActive && typeof e.delta === 'string') this.streamRate.append(e.delta, Date.now());
         if (!sub && typeof e.delta === 'string') this.onThinkingDelta(e.delta);
+        needsRender = false; // 50ms coalesced by scheduleThinkingFlush()
         break;
       case 'reasoning_done': {
-        if (sub) break;
+        if (sub) { needsRender = false; break; }
         const text = String(e.text ?? '');
         if (this.reasoning) {
-          // The provider's final projection replaces the streamed text in place, so a long
-          // answer can never push its thinking underneath the answer or duplicate it. F11: this
-          // assignment REPLACES the per-delta scrub applied in onThinkingDelta, so the projection
-          // is untrusted bytes and needs the same pass — otherwise scrubbing deltas while the
-          // final text arrives raw would leave the escapes in place regardless.
           this.reasoning.item.text = scrubForDisplay(text);
           this.cellById.get(this.reasoning.item.id)?.invalidate();
           this.finishReasoning();
@@ -990,11 +1035,18 @@ export class ShadowApp {
       }
       case 'mode':
         if (!sub && e.mode === 'thinking') this.finishReasoning();
+        else needsRender = false;
         break;
+      case 'tool_call_partial': {
+        if (!sub && typeof e.name === 'string') {
+          this.liveTools.onToolCallPartial(e.name, typeof e.argsDelta === 'string' ? e.argsDelta.length : 0);
+          this.scheduleShellHudFlush();
+        }
+        needsRender = false;
+        break;
+      }
       case 'tool_start': {
         if (sub) {
-          // A sub-agent started a tool → the panel, NEVER the parent's live row: a tagged event
-          // used to clobber the parent's activeTool in the Ink path, hiding the top-level agent.
           this.updateSubAgent(sub, (a) => ({
             ...a,
             tool: sanitizeTerminalEscapes(String((e.call as { name?: string }).name ?? ''), false),
@@ -1004,23 +1056,21 @@ export class ShadowApp {
           break;
         }
         this.finishReasoning();
-        const call = e.call as { name: string; input?: unknown };
-        // F11: `toolLine` is painted into the live status region (hudState → SnowfallStatus), which
-        // sits outside the transcript cells — the one display string that bypasses `lineToAnsi`.
-        this.toolLine = `${sanitizeTerminalEscapes(call.name, false)}: ${sanitizeTerminalEscapes(previewOf(call.input), false)}`;
+        const call = e.call as { id?: string; name: string; input?: unknown };
+        const preview = previewOf(call.input);
+        this.liveTools.onToolStart(call.id, call.name, preview);
+        this.toolLine = this.liveTools.format();
         break;
       }
       case 'tool_end': {
         if (sub) {
-          // Sub-agent tool finished → clear its current-tool line. The parent's transcript does
-          // NOT get one row per child tool; the child's final answer commits as the agent-tool
-          // result body.
           this.updateSubAgent(sub, (a) => ({ ...a, tool: undefined, argPreview: undefined }));
           break;
         }
         const call = e.call as { id?: string; name: string; input?: unknown };
         const result = e.result as { ok: boolean; summary?: string; images?: { mediaType: string; data: string }[] } | undefined;
-        this.toolLine = null;
+        this.liveTools.onToolEnd(call.id, call.name);
+        this.toolLine = this.liveTools.format();
         this.pushTool(call, result);
         for (const image of result?.images ?? []) {
           const imageSource = sanitizeTerminalEscapes(previewOf(call.input), false);
@@ -1033,7 +1083,9 @@ export class ShadowApp {
           this.updateSubAgent(sub, (a) => ({ ...a, tool: undefined, argPreview: undefined }));
           break;
         }
-        const call = e.call as { name: string; input?: unknown };
+        const call = e.call as { id?: string; name: string; input?: unknown };
+        this.liveTools.onToolEnd(call.id, call.name);
+        this.toolLine = this.liveTools.format();
         this.pushLine({
           kind: 'blocked',
           text: `  ✗ ${sanitizeTerminalEscapes(call.name, false)} blocked — ${sanitizeTerminalEscapes(String(e.reason ?? ''), false)}`,
@@ -1042,9 +1094,6 @@ export class ShadowApp {
         break;
       }
       case 'finding': {
-        // Grep's informational findings are already captured on its tool result. Keeping a
-        // second card here would duplicate the matches and split consecutive tool groups.
-        // Only fold explicitly attributed tool output; standalone findings and warnings stay.
         const captured = this.capturedGrepFindings;
         if (captured && !sub && e.toolName === 'grep' && e.toolCallId === captured.callId &&
             (e.severity ?? 'info') === 'info') {
@@ -1052,12 +1101,12 @@ export class ShadowApp {
           if (index >= 0) {
             captured.bodies.splice(index, 1);
             if (!captured.bodies.length) this.capturedGrepFindings = null;
+            needsRender = false;
             break;
           }
         }
         this.pushLine({
           kind: 'finding',
-          // F11: a finding body is grep output — file contents, i.e. fully untrusted bytes.
           text: sanitizeTerminalEscapes(String(e.body ?? ''), false),
           title: sanitizeTerminalEscapes(String(e.title ?? ''), false),
           severity: String(e.severity ?? 'info'),
@@ -1073,8 +1122,6 @@ export class ShadowApp {
             contextPct: Number(e.contextPct ?? 0),
           };
           this.contextPct = usage.contextPct;
-          // Usage frames are cumulative within one turn. Add only positive deltas so a
-          // multi-request tool turn is not charged repeatedly in the session totals.
           this.sessionInputTokens += Math.max(0, usage.inputTokens - this.previousTurnInputTokens);
           this.sessionOutputTokens += Math.max(0, usage.outputTokens - this.previousTurnOutputTokens);
           this.costUSD += Math.max(0, usage.costUSD - this.previousTurnCostUSD);
@@ -1082,15 +1129,31 @@ export class ShadowApp {
           this.previousTurnOutputTokens = usage.outputTokens;
           this.previousTurnCostUSD = usage.costUSD;
           this.lastUsage = usage;
+          if (!this.costWarned && this.opts.cfg.costWarnUSD != null && this.costUSD >= this.opts.cfg.costWarnUSD) {
+            this.costWarned = true;
+            this.pushLine({
+              text: `⚠ Session cost crossed $${this.opts.cfg.costWarnUSD} (now $${this.costUSD.toFixed(4)}). /cost for details; budget.maxCostUSD hard-stops the loop.`,
+              color: C.yellow,
+            });
+          }
         }
         break;
       case 'compaction':
-        this.pushLine({ text: '  ⟳ context compacted — earlier turns summarized', dimColor: true });
+        this.pushLine(
+          e.degraded
+            ? { text: '  ⟳ context reclaimed locally — summarizer unavailable, no summary written', color: C.yellow }
+            : { text: '  ⟳ context compacted — earlier turns summarized', color: C.cyan },
+        );
         break;
-      case 'model_fallback':
-        if (!sub) this.finishReasoning('stopped');
-        this.pushLine({ text: `  model fallback: ${oneLine(sanitizeTerminalEscapes(String(e.from), false), 60)} → ${oneLine(sanitizeTerminalEscapes(String(e.to), false), 60)}`, dimColor: true });
+      case 'model_fallback': {
+        if (!sub) {
+          this.finishReasoning('stopped');
+          if (typeof e.to === 'string' && e.to) this.current = { provider: this.current.provider, model: e.to };
+        }
+        const reason = e.reason ? ` (${oneLine(sanitizeTerminalEscapes(String(e.reason), false), 60)})` : '';
+        this.pushLine({ text: `  model fallback: ${oneLine(sanitizeTerminalEscapes(String(e.from), false), 60)} → ${oneLine(sanitizeTerminalEscapes(String(e.to), false), 60)}${reason}`, dimColor: true });
         break;
+      }
       case 'retry':
         this.pushLine({ text: `  retry ${e.attempt} in ${e.delayMs}ms (${oneLine(sanitizeTerminalEscapes(String(e.reason), false), 60)})`, dimColor: true });
         break;
@@ -1104,43 +1167,57 @@ export class ShadowApp {
       case 'plan_mode':
         this.planMode = (e.plan as { mode?: string } | undefined)?.mode === 'planning';
         break;
-      case 'error':
+      case 'error': {
         if (!sub) this.finishReasoning('stopped');
-        // F11: an error message can embed tool output or a provider body, so it is untrusted too.
-        this.pushLine({ kind: 'error', text: `  ! ${sanitizeTerminalEscapes(String(e.message), false)}`, color: C.red });
+        const { main, hint } = formatErrorWithHint(String(e.message ?? ''));
+        this.pushLine({ kind: 'error', text: main, color: C.red });
+        if (hint) this.pushLine({ text: hint, dimColor: true });
         break;
+      }
+      case 'bg_agent_launched':
+        this.pushLine({
+          text: `  launched bg sub-agent${e.subagentType ? ` (${sanitizeTerminalEscapes(String(e.subagentType), false)})` : ''}: ${sanitizeTerminalEscapes(String(e.taskId ?? ''), false)}`,
+          color: C.cyan,
+        });
+        break;
+      case 'task_notification': {
+        const from = e.fromSubagent ? `[${sanitizeTerminalEscapes(String(e.fromSubagent), false)}] ` : '';
+        this.pushLine({
+          text: `  <task-notification> ${from}${oneLine(sanitizeTerminalEscapes(String(e.answer ?? ''), false), 140)}`,
+          color: C.cyan,
+        });
+        break;
+      }
       case 'subagent_start': {
-        // Register in the live panel (P1.2). Re-registration for the same taskId is safe: an
-        // admission re-announce clears `queued`, and the loop has not run, so zero counters
-        // cannot clobber real activity.
-        this.subAgents.set(String(e.taskId), {
-          taskId: String(e.taskId),
-          subagentType: sanitizeTerminalEscapes(String(e.subagentType ?? 'agent'), false),
-          // F11: the description is the model's own `agent` tool argument and the panel paints it
-          // straight through subagents.ts:lineToAnsi — same funnel, same scrub. The subagentType is
-          // echoed under the parent's delegation event; strict pass on both.
-          description: e.description ? sanitizeTerminalEscapes(String(e.description), false) : undefined,
+        const id = String(e.taskId);
+        const cur = this.subAgents.get(id);
+        this.subAgents.set(id, {
+          ...cur,
+          taskId: id,
+          subagentType: sanitizeTerminalEscapes(String(e.subagentType ?? cur?.subagentType ?? 'agent'), false),
+          description: e.description ? sanitizeTerminalEscapes(String(e.description), false) : cur?.description,
           background: !!e.background,
           queued: !!e.queued,
-          toolUseCount: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          startedAt: Date.now(),
+          toolUseCount: cur?.toolUseCount ?? 0,
+          inputTokens: cur?.inputTokens ?? 0,
+          outputTokens: cur?.outputTokens ?? 0,
+          startedAt: cur?.startedAt ?? Date.now(),
         });
-        // Tell the user who just went to work — the dock shows live rows, but a start can happen
-        // while they are reading scrollback.
         this.toasts.raise({
-          key: `agent:${String(e.taskId)}`,
+          key: `agent:${id}`,
           level: 'info',
           text: `${sanitizeTerminalEscapes(String(e.subagentType ?? 'agent'), false)} ${e.background ? 'running in background' : 'started'}${e.description ? `: ${oneLine(sanitizeTerminalEscapes(String(e.description), false), 60)}` : ''}`,
           now: this.toastClock(),
         });
         break;
       }
+      case 'subagent_progress': {
+        const cur = this.subAgents.get(String(e.taskId));
+        if (cur) { cur.iteration = Number(e.iteration ?? 0); cur.maxIterations = Number(e.maxIterations ?? 0); }
+        else needsRender = false;
+        break;
+      }
       case 'subagent_end': {
-        // A SYNC agent's answer commits as the agent-tool result, so its row goes. A BACKGROUND
-        // agent has no transcript row yet — mark done and LINGER until the next user turn, with
-        // a desktop ping so a user who tabbed away is called back (T1, ported from Ink).
         const id = String(e.taskId);
         const bg = this.subAgents.get(id);
         if (bg?.background) {
@@ -1153,8 +1230,6 @@ export class ShadowApp {
         }
         const cur = this.subAgents.get(id);
         const label = cur?.subagentType ?? 'agent';
-        // Outcome toast. Keyed per task so a burst of finishes does not stack more than two rows,
-        // and a repeat inside the coalesce window reads as a count instead of a strobe.
         this.toasts.raise({
           key: `agent-done:${id}`,
           level: e.ok ? 'ok' : 'error',
@@ -1171,9 +1246,6 @@ export class ShadowApp {
         break;
       }
       case 'subagent_usage': {
-        // A finished sub-agent's TOTAL spend, once. Does NOT touch contextPct/cost deltas: sub-
-        // agents run on their own Budget, and letting their usage through overwrote the HUD with
-        // a foreign context % (the /cost nonsense bug). Tokens attribute to the exact agent row.
         this.costUSD += Number(e.costUSD ?? 0);
         this.sessionInputTokens += Number(e.inputTokens ?? 0);
         this.sessionOutputTokens += Number(e.outputTokens ?? 0);
@@ -1188,30 +1260,38 @@ export class ShadowApp {
         break;
       }
       case 'mission':
-        // The row repaints from the snapshot; the LOOP owns the system-prompt mission block
-        // (deps.mission), so UI and truth cannot disagree — same seam as the Ink shell.
         this.mission = e.mission as MissionSnapshot;
         break;
       case 'shell_output':
-        break; // live shell output belongs in the tool body, not a firehose into the transcript
+        // Surface the latest non-empty line in the live status strip (100ms throttled),
+        // without flooding the transcript or forcing a render on every raw chunk.
+        if (!sub && typeof e.chunk === 'string' && this.liveTools.onShellOutput(e.chunk)) {
+          this.toolLine = this.liveTools.format();
+          this.scheduleShellHudFlush();
+        }
+        needsRender = false;
+        break;
       case 'shell_pid':
         if (e.warn) this.pushLine({ text: `  ⚠ shell pid ${e.pid}: ${sanitizeTerminalEscapes(String(e.warn), false)}`, color: C.yellow });
+        else needsRender = false;
         break;
       case 'stop':
-        break; // handled by the turn's finally
-      case 'steer_applied':
-        // The loop injected this text into the RUNNING turn. Drop exactly ONE entry so flushQueue
-        // does not run it again as a fresh turn; anything else queued stays in order. The helper is
-        // shared with the Ink frontend so the two can never drift on how many entries to remove.
-        {
-          const keep = dropOneQueuedByText(this.queued.map((text) => ({ text })), e.text as string);
-          if (keep) this.queued = keep.map((q) => q.text);
-        }
+        if (!sub && typeof e.reason === 'string') this.lastStopReason = e.reason as LoopDeps['priorStopReason'];
+        needsRender = false;
         break;
+      case 'steer_applied': {
+        const keep = dropOneQueuedByText(this.queued.map((text) => ({ text })), e.text as string);
+        if (keep) this.queued = keep.map((q) => q.text);
+        break;
+      }
       default:
+        needsRender = false;
         break;
     }
-    this.tui.requestRender();
+    if (needsRender) {
+      this.bumpState();
+      this.tui.requestRender();
+    }
   }
 
   private pushTool(
@@ -1222,97 +1302,10 @@ export class ShadowApp {
       findings?: { body: string; severity?: 'info' | 'warn' | 'error' }[];
     } } | undefined,
   ): void {
-    this.capturedGrepFindings = null;
-    const input = (call.input ?? {}) as Record<string, unknown>;
-    const rawArg =
-      typeof input.command === 'string'
-        ? oneLine(input.command, 200)
-        : typeof input.path === 'string'
-          ? input.path
-          : typeof input.pattern === 'string'
-            ? input.pattern
-            : typeof input.url === 'string'
-              ? input.url
-              : undefined;
-    // F11: the tool row's arg/summary are model-authored strings that reach the terminal, and there
-    // is no legitimate source of rendition in a command or a path — strict scrub.
-    const arg = rawArg === undefined ? undefined : sanitizeTerminalEscapes(rawArg, false);
-    const summary = sanitizeTerminalEscapes(oneLine(String(result?.summary ?? (result?.ok ? 'ok' : 'failed')), 120), false);
-    const durationMs = Number(result?.meta?.durationMs ?? 0);
-
-    // Capture the body so a collapsed run is not a dead end: Ctrl-O expands it inline, and
-    // /activity opens it in the sub-window. Without this, folding a run to one row would hide the
-    // output with no way back to it.
-    const sd = result?.data as { stdout?: string; stderr?: string; answer?: string } | undefined;
-    const shellOut = [sd?.stdout ?? '', sd?.stderr ?? ''].join('\n').replace(/^\n+|\n+$/g, '');
-    const diff = result?.meta?.diff;
-    let body: string[] | undefined;
-    let meta: string | undefined;
-    if (shellOut.trim()) {
-      meta = 'output';
-      body = capBody(shellOut.split('\n'));
-    } else if (diff?.length) {
-      meta = 'diff';
-      body = capBody(diff.map((d) => `${d.tag} ${d.text}`));
-    } else if (call.name === 'agent' && sd?.answer?.trim()) {
-      meta = 'answer';
-      body = capBody(sd.answer.split('\n'));
-    } else if (call.name === 'grep') {
-      const findings = (result?.meta?.findings ?? [])
-        .filter((finding) => (finding.severity ?? 'info') === 'info' && finding.body.trim())
-        .map((finding) => finding.body);
-      if (findings.length) {
-        meta = 'output';
-        body = capBody(findings.flatMap((finding) => finding.split('\n')));
-        if (call.id) this.capturedGrepFindings = { callId: call.id, bodies: findings };
-      }
-    }
-
-    // F11: tool output is untrusted bytes that reach the terminal through the same
-    // `flattenItem` → `lineToAnsi` funnel as prose. Scrubbed once here, so both consumers of `body`
-    // (the transcript row below and the /activity detail panel) get the same bytes. Shell, diff
-    // and grep bodies KEEP their SGR — `ls --color`, npm and test runners are legitimate sources of
-    // rendition, and `sanitizeTerminalEscapes` now drops CSI conceal even when keepSgr is set —
-    // while an `agent` sub-answer is model prose and takes the strict pass.
-    if (body) body = body.map((l) => sanitizeTerminalEscapes(l, meta !== 'answer'));
-
-    // Input JSON for the panel (8.7's toolDetail carries it; capped to keep the doc bounded).
-    let inputJson: string | undefined;
-    try {
-      const j = JSON.stringify(call.input ?? {}, null, 2);
-      if (j && j !== '{}') {
-        const capped = j.length > 400 ? j.slice(0, 400) + '…' : j;
-        inputJson = sanitizeTerminalEscapes(capped, false);
-      }
-    } catch {
-      inputJson = undefined;
-    }
-    this.details.push({
-      n: this.details.length + 1,
-      turn: this.turnNo,
-      // F11: the tool name is normally canonicalized by the loop, but a blocked/unknown name can be
-      // raw model text — it is painted by activity.ts:144 outside the `lineToAnsi` funnel.
-      name: sanitizeTerminalEscapes(call.name, false),
-      arg,
-      ok: !!result?.ok,
-      durationMs,
-      summary,
-      inputJson,
-      body,
-      meta,
-    });
-
-    this.pushLine({
-      kind: 'tool',
-      text: '',
-      tool: { name: sanitizeTerminalEscapes(call.name, false), arg, ok: !!result?.ok, durationMs, summary },
-      lines: body?.map((l) => ({
-        text: l,
-        color: meta === 'diff' ? (l.startsWith('+') ? C.green : l.startsWith('-') ? C.red : undefined) : undefined,
-        dimColor: meta !== 'diff' || !/^[+-]/.test(l),
-      })),
-      meta,
-    });
+    const built = buildToolCommitPayload(call, result, this.details.length + 1, this.turnNo);
+    this.capturedGrepFindings = built.capturedGrep;
+    this.details.push(built.detail);
+    this.pushLine(built.item);
   }
 
   // ── input ────────────────────────────────────────────────────────────────
@@ -1333,12 +1326,28 @@ export class ShadowApp {
       //    gate holds, the turn is running, so the first press aborts the turn — and the
       //    controller's signal settles the gate with it.
       if (isCtrlC(data)) {
+        // Copy active viewport text selection first (standard terminal UX).
+        if (this.tui.hasActiveSelection()) {
+          void this.tui.copyActiveSelectionToClipboard().then((ok) => {
+            if (ok) this.tui.flash('Copied selection to clipboard', 1800);
+          });
+          return { consume: true };
+        }
         if (this.running || this.modelChecking) {
           this.abortTurn();
           return { consume: true };
         }
         if (this.compacting) {
           this.abortCompaction();
+          return { consume: true };
+        }
+        // Dismiss any open non-dialog overlay before clearing the editor or arming exit.
+        if (this.pickerHandle || this.activityHandle || this.taskHandle) {
+          this.closePicker();
+          if (this.activityHandle) { this.activityHandle.hide(); this.activityHandle = null; }
+          if (this.taskHandle) { this.taskHandle.hide(); this.taskHandle = null; }
+          this.restoreFocusIfNoOverlay();
+          this.tui.requestRender();
           return { consume: true };
         }
         if (this.editor.getText().length > 0) {
@@ -1351,7 +1360,7 @@ export class ShadowApp {
           this.exit();
         } else {
           this.ctrlCArmed = true;
-          this.pushLine({ text: '  press Ctrl-C again to exit', dimColor: true });
+          this.tui.flash('Press Ctrl-C again to exit', 2000);
           setTimeout(() => {
             this.ctrlCArmed = false;
           }, 2000);
@@ -1374,7 +1383,7 @@ export class ShadowApp {
       }
 
       // Search and pickers own input while focused; their keys must not become app actions.
-      if (this.tui.hasOverlay()) return undefined;
+      if (this.tui.hasOverlay?.()) return undefined;
 
       // 2.5 Ctrl-G opens the draft in $VISUAL/$EDITOR (F08-10). Idle-only: spawnSync blocks the
       //     whole event loop, so this must never run mid-turn. The TUI stops (raw mode off, the
@@ -1419,24 +1428,26 @@ export class ShadowApp {
         return { consume: true };
       }
 
-      // 3. Esc interrupts a running turn or compaction; when idle, clears queued input or draft.
-      if (isEscape(data) && (this.running || this.modelChecking)) {
+      // 3. Esc interrupts a running turn or compaction (unless dismissing composer autocomplete);
+      //    when idle, clears queued input or draft.
+      if (isEscape(data) && !this.editor.isShowingAutocomplete?.() && (this.running || this.modelChecking)) {
         this.abortTurn();
         return { consume: true };
       }
-      if (isEscape(data) && this.compacting) {
+      if (isEscape(data) && !this.editor.isShowingAutocomplete?.() && this.compacting) {
         this.abortCompaction();
         return { consume: true };
       }
       if (isEscape(data) && !this.running && !this.compacting && !this.modelChecking) {
         if (this.queued.length > 0) {
           this.queued = [];
+          this.bumpState();
           this.hudRef = this.hudState();
           this.pushLine({ text: '  queued input cleared', dimColor: true });
           this.tui.requestRender();
           return { consume: true };
         }
-        if (this.editor.getText().length > 0 && !this.editor.isShowingAutocomplete()) {
+        if (this.editor.getText().length > 0 && !this.editor.isShowingAutocomplete?.()) {
           this.editor.setText('');
           this.tui.requestRender();
           return { consume: true };
@@ -1461,20 +1472,6 @@ export class ShadowApp {
       //     current activity and status.
       if (isCtrlN(data)) {
         this.openWorkOverlay();
-        return { consume: true };
-      }
-
-      // 6. Enter while busy submits a follow-up (or runs read-only live-safe slash commands immediately).
-      if (matchesKey(data, 'enter') && !matchesKey(data, 'ctrl+j') && (this.running || this.compacting || this.modelChecking || this.switcher.isSwitching) && this.editor.getText().trim()) {
-        const q = this.editor.getExpandedText().trim();
-        this.recordPromptHistory(q);
-        this.editor.addToHistory(q);
-        this.editor.setText('');
-        if (q.startsWith('/') && isLiveSafeSlash(q, 'pi')) {
-          this.runSlash(q);
-        } else {
-          this.queue(q);
-        }
         return { consume: true };
       }
 
@@ -1553,6 +1550,11 @@ export class ShadowApp {
       else this.queue(text);
       return;
     }
+    if (this.running) {
+      if (text.startsWith('/') && isLiveSafeSlash(text, 'pi')) this.runSlash(text);
+      else this.queue(text);
+      return;
+    }
     if (text.startsWith('/')) {
       const cls = classifySlashCommand(text, 'pi', this.discoverCommands());
       if (cls.kind !== 'message') {
@@ -1561,12 +1563,8 @@ export class ShadowApp {
       }
       // Filesystem path like /Users/... or /etc/hosts → fall through as a normal prompt.
     }
-    if (!this.running && (text === 'exit' || text === 'quit')) {
+    if (text === 'exit' || text === 'quit') {
       this.exit();
-      return;
-    }
-    if (this.running) {
-      this.queue(text);
       return;
     }
     this.startTurn(text);
@@ -1654,7 +1652,8 @@ export class ShadowApp {
   }
 
   private async runTurn(task: string): Promise<void> {
-    // user_prompt_submit hooks can deny the prompt outright.
+    // user_prompt_submit hooks can deny the prompt outright or append context.
+    let effectiveTask = task;
     const promptHooks = this.opts.cfg.hooks?.user_prompt_submit ?? [];
     if (promptHooks.length) {
       const h = runHookPhase('user_prompt_submit', promptHooks, {
@@ -1663,9 +1662,14 @@ export class ShadowApp {
       });
       if (!h.ok) {
         this.pushLine({ kind: 'error', text: `  ! ${h.message ?? 'hook denied this prompt'}`, color: C.red });
+        this.flushQueue();
         return;
       }
+      if (h.context) effectiveTask = `${effectiveTask}\n\n[Hook context]\n${h.context}`;
     }
+
+    // Expand @file mentions into workspace file contents (parity with Ink & headless).
+    effectiveTask = expandFileMentions(effectiveTask, this.opts.workspaceRoot);
 
     this.running = true;
     this.turnNo++;
@@ -1677,11 +1681,16 @@ export class ShadowApp {
     this.controller = controller;
     this.runStart = Date.now();
     this.streamRate.reset();
+    this.liveTools.clear();
     this.rootStreamActive = true;
     this.answerOpen = false;
     this.padCarry = false;
     this.streamBuf = '';
+    this.heldIntent = '';
     this.streamCell.setText('', false);
+    this.terminal.setProgress?.(true);
+    this.terminal.setProgramStatus?.({ state: 'working', app: 'shadow' });
+    this.bumpState();
     this.hudRef = this.hudState();
     this.startTicker();
 
@@ -1697,15 +1706,13 @@ export class ShadowApp {
         return;
       }
 
-      // P1.7: drain queued background-agent results (task notifications that arrived while no
-      // turn was running) INTO the outgoing message — the wire contract `drainTurnInput` has.
-      // Gating on `task` alone silently dropped them (drain already emptied the queue).
-      const taskText = drainTurnInput(task, this.opts.pendingNotifications);
-      // /image attachments ride along once, then clear (one-shot per message, like Ink).
+      const taskText = drainTurnInput(effectiveTask, this.opts.pendingNotifications);
+      // /image attachments ride along once as neutral ImageBlocks, then clear.
       const imgs = this.imageAttachments.splice(0);
-      const content: ContentBlock[] = [];
-      for (const im of imgs) content.push({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } } as unknown as ContentBlock);
-      content.push({ type: 'text', text: taskText || task });
+      const content: ContentBlock[] = [
+        ...buildTurnImageBlocks(imgs),
+        { type: 'text', text: taskText || effectiveTask },
+      ];
       const userMsg: Message = { role: 'user', content };
       if (this.first) {
         this.opts.context.pinTask(userMsg);
@@ -1713,7 +1720,7 @@ export class ShadowApp {
       } else {
         this.opts.context.append(userMsg);
       }
-      const shown = taskText || task;
+      const shown = taskText || effectiveTask;
       this.sessionLog.record({ kind: 'user', task: shown });
       this.refreshSessionTitle();
       this.opts.bus.emit({ type: 'user', text: shown });
@@ -1741,9 +1748,9 @@ export class ShadowApp {
         signal: controller.signal,
         model: this.current.model,
         system: this.opts.styleState?.systemForStyle?.(this.style) ?? this.opts.system,
-        // Live facts index (11.6.0 B4) — the loop renders it per request (system on non-caching
-        // providers, uncached message tail on caching ones). Bootstrap no longer bakes facts.
         factsProvider: this.opts.factsProvider,
+        opsFeed: this.opts.opsFeed,
+        priorStopReason: this.lastStopReason,
         pendingNotifications: this.opts.pendingNotifications,
         workspaceRoot: this.opts.workspaceRoot,
         additionalRoots: this.additionalRoots,
@@ -1760,6 +1767,22 @@ export class ShadowApp {
           : this.goal
             ? `Standing goal:\n${this.goal}`
             : undefined,
+        resolveFallback: async (entry, fallbackSignal) => {
+          fallbackSignal?.throwIfAborted();
+          const built = await this.switcher.buildProvider(entry, { applyPolicy: () => !fallbackSignal?.aborted });
+          fallbackSignal?.throwIfAborted();
+          if (!built.ok) throw new Error(built.error);
+          this.provider = built.client;
+          this.current = { provider: built.provider, model: built.model };
+          this.activeTarget = { baseUrl: built.baseUrl, selfHosted: built.selfHosted };
+          this.activeCapabilityTarget = built.capabilityTarget;
+          this.opts.cfg.provider = built.provider;
+          this.opts.cfg.model = built.entryModel;
+          this.opts.cfg.connection = entry.connection;
+          this.opts.onModelSwitch?.(built.client, built.model);
+          this.bumpState();
+          return { provider: built.client, model: built.model };
+        },
       });
       const loop = new AgentLoop(deps, this.autonomy);
       this.loopRef = loop;
@@ -1767,13 +1790,13 @@ export class ShadowApp {
         await loop.run();
       } catch (err) {
         this.finishReasoning('stopped');
-        this.pushLine({ kind: 'error', text: `  ! ${(err as Error).message}`, color: C.red });
+        const { main, hint } = formatErrorWithHint((err as Error).message);
+        this.pushLine({ kind: 'error', text: main, color: C.red });
+        if (hint) this.pushLine({ text: hint, dimColor: true });
       } finally {
         this.loopRef = null;
       }
     } finally {
-      // Never release off a `stop` event: sub-agents share the parent bus, so a sub-agent's stop is
-      // byte-identical on the wire and would unlock mid-turn.
       release?.();
       this.flushStreamToTranscript();
       this.endTurn();
@@ -1802,6 +1825,9 @@ export class ShadowApp {
     } finally {
       this.running = false;
       this.rootStreamActive = false;
+      this.liveTools.clear();
+      this.terminal.setProgress?.(false);
+      this.terminal.setProgramStatus?.({ state: 'idle', app: 'shadow' });
       // Clear the working glyph before the ticker stops — otherwise the last frame stays frozen
       // in the tab title and an idle session looks busy forever.
       this.refreshTitleActivity();
@@ -1810,8 +1836,10 @@ export class ShadowApp {
     this.controller = null;
     this.streamRate.finish(Date.now());
     this.toolLine = null;
+    this.opsHudCache.invalidate();
     const secs = Math.max(0, Math.round((Date.now() - this.runStart) / 1000));
     if (secs >= 1) this.pushLine({ text: `${GLYPHS.tool} done · ${formatDuration(secs)}`, dimColor: true });
+    this.bumpState();
     this.hudRef = this.hudState();
     this.tui.requestRender();
     this.flushQueue();
@@ -1862,9 +1890,17 @@ export class ShadowApp {
 
   // ── dialogs ──────────────────────────────────────────────────────────────
 
+  private restoreFocusIfNoOverlay(): void {
+    if (!this.tui.hasOverlay?.() && !this.dialog) this.tui.setFocus(this.editor);
+  }
+
   private showDialog(req: ApprovalRequest | null): void {
     this.closeDialog();
-    if (!req) return;
+    if (!req) {
+      if (this.running) this.terminal.setProgramStatus?.({ state: 'working', app: 'shadow' });
+      this.restoreFocusIfNoOverlay();
+      return;
+    }
     this.selectionState = {};
     this.cursorState = {};
     const dlg = new PendingDialog(
@@ -1872,8 +1908,11 @@ export class ShadowApp {
       {
         decide: (d) => {
           this.closeDialog();
-          this.gate.respond(d);
-          if (!this.gate.awaiting) this.tui.setFocus(this.editor);
+          this.piGate?.respond(d);
+          if (!this.piGate?.awaiting) {
+            if (this.running) this.terminal.setProgramStatus?.({ state: 'working', app: 'shadow' });
+            this.restoreFocusIfNoOverlay();
+          }
           this.tui.requestRender();
         },
         onQuestionIndexChange: () => {},
@@ -1885,6 +1924,11 @@ export class ShadowApp {
       () => ({ cols: this.terminal.columns, rows: this.terminal.rows }),
     );
     this.dialog = dlg;
+    this.terminal.setProgramStatus?.({
+      state: 'blocked',
+      app: 'shadow',
+      kind: req.kind === 'user_question' ? 'question' : 'permission',
+    });
     // Full-width overlay row band; the dialog centers its own panel horizontally and sizes its
     // height to the terminal, so it reads the same on every model and every terminal size.
     this.dialogHandle = this.tui.showOverlay(dlg, { anchor: 'center', width: '100%' });
@@ -1914,7 +1958,7 @@ export class ShadowApp {
       () => {
         this.activityHandle?.hide();
         this.activityHandle = null;
-        this.tui.setFocus(this.editor);
+        this.restoreFocusIfNoOverlay();
         this.tui.requestRender();
       },
       () => this.terminal.rows,
@@ -1942,21 +1986,28 @@ export class ShadowApp {
     this.details = [];
     this.capturedGrepFindings = null;
     this.turnNo = 0;
-    for (const item of sessionReplay(this.opts.context.messages())) {
-      if (item.kind === 'reasoning') {
-        this.pushLine({ kind: 'reasoning', text: item.text, reasoningState: 'complete' });
-      } else if (item.kind === 'tool') {
-        this.pushTool(item.call, item.result);
-      } else if (item.kind === 'user') {
-        this.turnNo++;
-        this.pushLine({ kind: 'user', text: `${GLYPHS.promptPrefix}${item.text}`, color: C.green, bold: true, meta: 'you' });
-      } else if (item.kind === 'assistant') {
-        const display = sanitizeAssistantText(item.text);
-        if (display.trim()) {
-          this.pushLine({ kind: 'assistant', text: display, color: C.fg, meta: 'assistant' });
+    this.batchingReplay = true;
+    try {
+      for (const item of sessionReplay(this.opts.context.messages())) {
+        if (item.kind === 'reasoning') {
+          this.pushLine({ kind: 'reasoning', text: item.text, reasoningState: 'complete' });
+        } else if (item.kind === 'tool') {
+          this.pushTool(item.call, item.result);
+        } else if (item.kind === 'user') {
+          this.turnNo++;
+          this.pushLine({ kind: 'user', text: `${GLYPHS.promptPrefix}${item.text}`, color: C.green, bold: true, meta: 'you' });
+        } else if (item.kind === 'assistant') {
+          const display = sanitizeAssistantText(item.text);
+          if (display.trim()) {
+            this.pushLine({ kind: 'assistant', text: display, color: C.fg, meta: 'assistant' });
+          }
         }
       }
+    } finally {
+      this.batchingReplay = false;
     }
+    this.rebuildRuns();
+    this.bumpState();
     this.tui.renderNow(true);
   }
 
@@ -2066,7 +2117,7 @@ export class ShadowApp {
       choose: (session) => { this.closePicker(); this.applyResume(session); },
       close: () => this.closePicker(), repaint: () => this.tui.requestRender(), rows: () => this.terminal.rows,
     });
-    this.pickerHandle?.hide();
+    this.closePicker();
     this.pickerHandle = this.tui.showOverlay(picker, { anchor: 'center', width: 76 });
     this.tui.requestRender();
   }
@@ -2124,7 +2175,7 @@ export class ShadowApp {
       choose: (turn) => { this.closePicker(); this.confirmRewind(turn.turn, scope); },
       close: () => this.closePicker(), repaint: () => this.tui.requestRender(), rows: () => this.terminal.rows,
     });
-    this.pickerHandle?.hide();
+    this.closePicker();
     this.pickerHandle = this.tui.showOverlay(picker, { anchor: 'center', width: 76 });
     this.tui.requestRender();
   }
@@ -2254,28 +2305,24 @@ export class ShadowApp {
       return;
     }
     const editor = resolveEditor();
-    const session = openEditorFile(this.editor.getText());
     try {
       this.tui.stop({ preserveScreen: true });
-      const r = spawnSync(`${editor} "${session.file}"`, { stdio: 'inherit', shell: true });
-      if (r.error) {
-        this.pushLine({ kind: 'error', text: `  Couldn't launch "${editor}": ${r.error.message}. Set $EDITOR.`, color: C.red });
+      const res = launchExternalEditorSync(editor, this.editor.getExpandedText());
+      if (!res.ok) {
+        this.pushLine({ kind: 'error', text: `  Couldn't launch "${editor}": ${res.error}. Set $EDITOR.`, color: C.red });
       } else {
-        const edited = session.read();
-        this.editor.setText(edited);
-        this.pushLine({ text: `  Draft loaded from ${editor} (${edited.split('\n').length} lines) — Enter to send.`, dimColor: true });
+        this.editor.setText(res.text);
+        this.pushLine({ text: `  Draft loaded from ${editor} (${res.text.split('\n').length} lines) — Enter to send.`, dimColor: true });
       }
-    } catch (e) {
-      this.pushLine({ kind: 'error', text: `  External editor failed: ${(e as Error).message}`, color: C.red });
     } finally {
       try {
+        void this.terminal.drainInput?.(100, 25);
         this.tui.start();
-        this.tui.setFocus(this.editor);
+        this.restoreFocusIfNoOverlay();
         this.tui.renderNow(true);
       } catch {
         /* the terminal may have gone away */
       }
-      session.cleanup();
     }
   }
 
@@ -2325,20 +2372,25 @@ export class ShadowApp {
       this.printTasksToTranscript();
       return;
     }
-    if (this.tui.hasOverlay()) return;
+    if (this.tui.hasOverlay?.()) return;
     void import('./overlay.js').then(({ TaskSnapshotOverlay }) => {
-      if (this.tui.hasOverlay()) return;
-      let handle: { hide: () => void } | null = null;
-      const close = () => handle?.hide();
+      if (this.exiting || this.tui.hasOverlay?.()) return;
+      const close = () => {
+        this.taskHandle?.hide();
+        this.taskHandle = null;
+        this.restoreFocusIfNoOverlay();
+        this.tui.requestRender();
+      };
       const overlay = new TaskSnapshotOverlay(() => this.todos, {
         rows: () => (this.tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ?? 24,
         onClose: close,
       });
-      handle = this.tui.showOverlay(overlay, {
+      this.taskHandle = this.tui.showOverlay(overlay, {
         width: '80%',
         maxHeight: '70%',
         anchor: 'center',
       });
+      this.tui.requestRender();
     });
   }
 
@@ -3376,7 +3428,7 @@ export class ShadowApp {
         { text: approvalText(`${this.current.provider}/${this.current.model}`), color: C.cyan },
         { text: approvalText(`endpoint: ${baseUrl || '(provider default)'}`), dimColor: true },
         ...(this.activeTarget.selfHosted
-          ? [{ text: `temperature: ${formatTemperature(this.opts.cfg.temperature ?? 1)} · self-hosted sampling`, dimColor: true }]
+          ? [{ text: `temperature: ${formatTemperature(this.opts.cfg.temperature)} · self-hosted sampling`, dimColor: true }]
           : []),
         ...authLines,
         { text: `presets: ${total} configured${disabled ? ` · ${disabled} disabled` : ''}`, dimColor: true },
@@ -4800,7 +4852,7 @@ export class ShadowApp {
     this.pickerCleanup = null;
     this.pickerHandle?.hide();
     this.pickerHandle = null;
-    this.tui.setFocus(this.editor);
+    this.restoreFocusIfNoOverlay();
     this.tui.requestRender();
     if (wasTmux && !this.exiting) this.flushQueue();
   }
@@ -4885,7 +4937,7 @@ export class ShadowApp {
       choose: (level) => { this.closePicker(); this.setEffort(level); },
       close: () => this.closePicker(), repaint: () => this.tui.requestRender(), rows: () => this.terminal.rows,
     });
-    this.pickerHandle?.hide();
+    this.closePicker();
     this.pickerHandle = this.tui.showOverlay(picker, { anchor: 'center', width: 90 });
     this.tui.requestRender();
   }
@@ -4918,36 +4970,4 @@ export class ShadowApp {
       this.pushLine({ kind: 'error', text: `  Export failed: ${approvalText((error as Error).message)}`, color: C.red });
     }
   }
-}
-
-// ── themes for the editor ────────────────────────────────────────────────────
-
-function selectListTheme(): SelectListTheme {
-  return {
-    selectedPrefix: (t) => fgAnsi(C.cyan) + t + RESET,
-    selectedText: (t) => '\x1b[1m' + fgAnsi(C.fg) + t + RESET,
-    description: (t) => fgAnsi(C.dim) + t + RESET,
-    scrollInfo: (t) => fgAnsi(C.dim) + t + RESET,
-    noMatch: (t) => fgAnsi(C.dim) + t + RESET,
-  };
-}
-
-function editorTheme(): EditorTheme {
-  return {
-    // Dim border, bright accent when the composer holds a draft — the one border in the app.
-    borderColor: (s: string) => fgAnsi(C.border ?? C.dim) + s + RESET,
-    selectList: selectListTheme(),
-  };
-}
-
-/** Preview of a tool call's argument, collapsed to one line. */
-function previewOf(input: unknown): string {
-  const o = input as Record<string, unknown> | undefined;
-  if (o && typeof o === 'object') {
-    if (typeof o.command === 'string') return `$ ${oneLine(o.command, 80)}`;
-    if (typeof o.path === 'string') return o.path;
-    if (typeof o.url === 'string') return o.url;
-    if (typeof o.pattern === 'string') return o.pattern;
-  }
-  return '';
 }

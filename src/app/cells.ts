@@ -372,6 +372,49 @@ export function computeToolRuns(items: FlattenItem[], collapsed: boolean): Map<s
   return runs;
 }
 
+/**
+ * Incremental O(run_len) update for appending a single item to the end of `items`.
+ * Only the trailing contiguous run of tool items can change when appending at the tail —
+ * avoiding an O(N) scan + cell array recreation on every commit in multi-hour sessions.
+ */
+export function computeTailToolRun(items: FlattenItem[], collapsed: boolean): Map<string | number, ToolRun> {
+  const runs = new Map<string | number, ToolRun>();
+  const lastIdx = items.length - 1;
+  if (lastIdx < 0) return runs;
+  const tail = items[lastIdx]!;
+  if (tail.kind !== 'tool' || !tail.tool) return runs;
+  let start = lastIdx;
+  while (start > 0 && items[start - 1]!.kind === 'tool' && items[start - 1]!.tool) start--;
+  const len = lastIdx - start + 1;
+  if (len < 2) return runs;
+  const members = items.slice(start, lastIdx + 1);
+  const kinds: Partial<Record<CollapseKind, number>> = {};
+  let okCount = 0;
+  let failCount = 0;
+  let totalMs = 0;
+  for (const m of members) {
+    const k = groupKind(m.tool!.name);
+    kinds[k] = (kinds[k] ?? 0) + 1;
+    if (m.tool!.ok) okCount++;
+    else failCount++;
+    totalMs += m.tool!.durationMs ?? 0;
+  }
+  const lastTool = members[members.length - 1]!.tool!;
+  for (let k = 0; k < members.length; k++) {
+    runs.set(members[k]!.id, {
+      pos: k,
+      len,
+      okCount,
+      failCount,
+      totalMs,
+      collapsed,
+      kinds,
+      hint: lastTool.arg,
+    });
+  }
+  return runs;
+}
+
 // ── the welcome splash ───────────────────────────────────────────────────────
 
 /**

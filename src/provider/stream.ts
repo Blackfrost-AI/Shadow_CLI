@@ -14,11 +14,17 @@
 import type { ProviderEvent } from './provider.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
 import { shadowFetch, STREAM_AGENT_TIMEOUT_MS } from '../safety/egress.js';
+import { StreamLoopBreaker } from './streamLoopBreaker.js';
 
 const MAX_ATTEMPTS = 5; // ~24s of ride-out across the ladder — see backoff()
 /** Max times we shrink an over-budget output cap and retry a 400 that says the request is too long. */
-// Enough halvings to walk a large cap down to the floor: 16000 → 8000 → 4096 → 2048 → 1024.
-const MAX_TOKEN_SHRINKS = 5;
+// Enough halvings to walk even a 262k floor all the way down to 1024 (262k → 131k → 65k → 32k → 16k → 8k → 4k → 2k → 1k).
+const MAX_TOKEN_SHRINKS = 8;
+/** Max total 400-recovery steps (shrinks + param strips + image/tool_choice fallbacks) per request. */
+const MAX_400_RECOVERIES = 16;
+/** Bounded wait & body size when reading an HTTP error response body so stalled/huge 5xx pages never hang or OOM. */
+const ERROR_BODY_TIMEOUT_MS = 15_000;
+const MAX_ERROR_BODY_BYTES = 256 * 1024;
 /** Abort a request that produces no bytes for this long (initial wait or mid-stream stall). */
 const IDLE_MS = 120_000;
 /** T2: self-hosted endpoints (local/LAN or the explicit marker) that set no knob of their own
@@ -131,16 +137,31 @@ async function* responseChunks(body: ReadableStream<Uint8Array>, signal?: AbortS
   } finally {
     rejectRead = undefined;
     signal?.removeEventListener('abort', onAbort);
-    reader.releaseLock();
+    // Abort can fire while a read() promise is still settling inside undici/WHATWG streams;
+    // releaseLock() throws TypeError in that race, which would mask the real abort/error.
+    try {
+      reader.releaseLock();
+    } catch {
+      /* reader already cancelled/locked during abort teardown */
+    }
   }
 }
 
-async function responseText(res: Response, signal?: AbortSignal): Promise<string> {
+async function responseText(res: Response, signal?: AbortSignal, maxBytes?: number): Promise<string> {
   signal?.throwIfAborted();
   if (!res.body) return '';
   const decoder = new TextDecoder();
   let text = '';
-  for await (const chunk of responseChunks(res.body, signal)) text += decoder.decode(chunk, { stream: true });
+  let seen = 0;
+  for await (const chunk of responseChunks(res.body, signal)) {
+    if (maxBytes != null && seen + chunk.byteLength > maxBytes) {
+      const remaining = Math.max(0, maxBytes - seen);
+      if (remaining > 0) text += decoder.decode(chunk.subarray(0, remaining), { stream: true });
+      break;
+    }
+    seen += chunk.byteLength;
+    text += decoder.decode(chunk, { stream: true });
+  }
   return text + decoder.decode();
 }
 
@@ -269,13 +290,29 @@ export function setToolChoiceNone(body: unknown): boolean {
  * (P2-03 / F01-05). Ordered by how commonly they trip gateways; `max_tokens` is NOT here —
  * token-budget 400s have their own shrink ladder, and `stream`/`messages` are not optional.
  */
-export const STRIPPABLE_PARAMS = ['stream_options', 'tool_choice', 'temperature'] as const;
+export const STRIPPABLE_PARAMS = [
+  'stream_options',
+  'tool_choice',
+  'temperature',
+  'top_p',
+  'presence_penalty',
+  'repetition_penalty',
+  'preserve_thinking',
+  'reasoning_effort',
+  'chat_template_kwargs',
+] as const;
 export type StrippableParam = (typeof STRIPPABLE_PARAMS)[number];
 
 const STRIP_PARAM_RES: Array<{ param: StrippableParam; re: RegExp }> = [
   { param: 'stream_options', re: /stream_options/i },
   { param: 'tool_choice', re: /tool_choice/i },
   { param: 'temperature', re: /temperature/i },
+  { param: 'top_p', re: /\btop_p\b/i },
+  { param: 'presence_penalty', re: /presence_penalty/i },
+  { param: 'repetition_penalty', re: /repetition_penalty/i },
+  { param: 'preserve_thinking', re: /preserve_thinking/i },
+  { param: 'reasoning_effort', re: /reasoning_effort/i },
+  { param: 'chat_template_kwargs', re: /chat_template_kwargs/i },
 ];
 
 /**
@@ -334,20 +371,28 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
   const frameMs = Math.max(0, idleBudget); // never negative; 0 = disable (kick immediately trips)
   const maxRetries = a.streamRetries ?? MAX_ATTEMPTS;
   let shrinks = 0;
+  let recoveries = 0;
+  let transientAttempt = 0;
   let imagesStripped = false;
   let toolChoiceStripped = false;
   // P2-03 (F01-05): params already stripped during THIS stream — each strips at most once, so a
   // server rejecting several params is walked one 400 at a time, never a strip-loop.
   const strippedParams = new Set<string>();
-  for (let attempt = 1; ; attempt++) {
+  for (;;) {
     if (a.signal?.aborted) return; // user already interrupted — don't even start
     // A headers-first serve may need a much longer wait for the FIRST token than for steady-state
-    // bytes (vLLM prefill). Arm firstByteTimeoutMs ONLY until the first body chunk — kick() has
-    // hopped to the steady-state frame by then, so every subsequent re-arm uses frameMs. This
-    // makes the first-byte budget a first-byte budget, not a smuggled tight idle budget.
+    // bytes (vLLM prefill). Arm firstByteTimeoutMs ONLY until the first real content line — kick()
+    // has hopped to the steady-state frame by then, so every subsequent re-arm uses frameMs.
     const idle = new IdleWatchdog(a.firstByteTimeoutMs ?? frameMs, frameMs);
-    // fetch aborts on EITHER an idle timeout OR a user interrupt (ESC/Ctrl-C).
-    const fetchSignal = a.signal ? AbortSignal.any([idle.signal, a.signal]) : idle.signal;
+    const breaker = new AbortController();
+    // fetch aborts on idle timeout, repetition-loop breaker, OR a user interrupt (ESC/Ctrl-C).
+    const fetchSignal = a.signal
+      ? AbortSignal.any([idle.signal, breaker.signal, a.signal])
+      : AbortSignal.any([idle.signal, breaker.signal]);
+    const errorBodySignal = () =>
+      a.signal
+        ? AbortSignal.any([AbortSignal.timeout(ERROR_BODY_TIMEOUT_MS), a.signal])
+        : AbortSignal.timeout(ERROR_BODY_TIMEOUT_MS);
     let res: Response;
     try {
       // Routed through the egress broker (P2-01): offline wall + metadata-IP block + DNS
@@ -372,16 +417,13 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
       if (a.signal?.aborted) return; // user interrupt — stop silently (loop reports 'interrupted')
       if (idle.fired) {
         if (yield* nonStreamFallback(a, 'idle', selfHosted)) return;
-        // The frame the watchdog actually waited out, not the steady-state one: with a
-        // `firstByteTimeoutMs` set, the trip that matters may be the FIRST-BYTE budget, and naming
-        // the wrong number sends the user to tune the wrong knob (the other call site already
-        // passes the frame it knows — the two now agree).
         yield idleError(idle.lastTripFrame);
         return;
       }
-      if (attempt < maxRetries) {
+      transientAttempt++;
+      if (transientAttempt < maxRetries) {
         try {
-          await backoff(attempt, undefined, a.signal);
+          await backoff(transientAttempt, undefined, a.signal);
         } catch {
           return; // ESC during the wait — stop silently, the loop reports 'interrupted'
         }
@@ -394,11 +436,12 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
     if (res.status === 429 || res.status >= 500) {
       idle.clear();
       const retryAfterMs = parseRetryAfter(res.headers.get('retry-after'));
-      const message = await readErrorMessage(res, fetchSignal);
+      const message = await readErrorMessage(res, errorBodySignal());
       if (a.signal?.aborted) return;
-      if (attempt < maxRetries) {
+      transientAttempt++;
+      if (transientAttempt < maxRetries) {
         try {
-          await backoff(attempt, retryAfterMs, a.signal); // honor the server's Retry-After when sent
+          await backoff(transientAttempt, retryAfterMs, a.signal); // honor the server's Retry-After when sent
         } catch {
           return; // ESC during the wait — a 60s Retry-After used to ignore the interrupt entirely
         }
@@ -409,23 +452,17 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
     }
     if (!res.ok) {
       idle.clear();
-      const message = await readErrorMessage(res, fetchSignal);
+      const message = await readErrorMessage(res, errorBodySignal());
       if (a.signal?.aborted) return;
-      // A 400 meaning "your request exceeds the model's context/token limit" is recoverable in
-      // exactly one way: ask for fewer output tokens. This bites reasoning models on small-window
-      // endpoints (e.g. a 64k-context local/OpenRouter reasoner where the max_tokens floor requests
-      // the whole window). Shrink the output cap and retry, up to MAX_TOKEN_SHRINKS times, before
-      // surfacing a terminal error — so the harness self-corrects instead of dying on the first turn.
-      if (res.status === 400 && shrinks < MAX_TOKEN_SHRINKS && looksLikeTokenOverflow(message)) {
-        // The serve often STATES its ceiling in the same message that rejected us. Clamping to that
-        // number lands in ONE retry; halving is a blind search that can take three and then leaves
-        // the model throttled below what it would actually have accepted. Try the stated cap first.
+      if (res.status === 400 && recoveries < MAX_400_RECOVERIES && shrinks < MAX_TOKEN_SHRINKS && looksLikeTokenOverflow(message)) {
         const advertised = parseAdvertisedOutputCap(message);
         let changed = false;
         if (advertised != null) {
           changed = clampMaxTokens(a.body, advertised);
           if (a.nonStreamBody) clampMaxTokens(a.nonStreamBody, advertised);
-          if (changed) a.onOutputCapDiscovered?.(advertised);
+          // Only persist STATIC model output caps (never dynamic per-turn remaining-context numbers,
+          // which would poison learnedOutputCap for the rest of the session even after compaction).
+          if (changed && !isDynamicContextRemainingError(message)) a.onOutputCapDiscovered?.(advertised);
         }
         if (!changed) {
           changed = shrinkMaxTokens(a.body);
@@ -433,56 +470,34 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
         }
         if (changed) {
           shrinks++;
+          recoveries++;
           continue;
         }
       }
-      // A 400 from a TEXT-ONLY endpoint that rejects image content (e.g. "messages.content.type is
-      // invalid, allowed values: ['text']"). The image sits in history and would 400 on EVERY
-      // subsequent turn, wedging the run — strip images to a text placeholder and retry so the model
-      // proceeds (blind to the image) instead of dying. Guarded on the body actually having images.
-      if (res.status === 400 && !imagesStripped && looksLikeVisionUnsupported(message) && stripImagesFromBody(a.body)) {
+      if (res.status === 400 && recoveries < MAX_400_RECOVERIES && !imagesStripped && looksLikeVisionUnsupported(message) && stripImagesFromBody(a.body)) {
         if (a.nonStreamBody) stripImagesFromBody(a.nonStreamBody);
         imagesStripped = true;
+        recoveries++;
         continue;
       }
-      // The image itself is bad (corrupt, oversized, undecodable). Same recovery — the run must
-      // not wedge — but say what actually happened instead of blaming the model's capabilities,
-      // and surface the provider's own words ONCE as a recoverable error so the user can fix it.
-      if (res.status === 400 && !imagesStripped && looksLikeBadImagePayload(message)) {
+      if (res.status === 400 && recoveries < MAX_400_RECOVERIES && !imagesStripped && looksLikeBadImagePayload(message)) {
         const why = `the provider rejected it: ${message}`;
         if (stripImagesFromBody(a.body, why)) {
           if (a.nonStreamBody) stripImagesFromBody(a.nonStreamBody, why);
           imagesStripped = true;
+          recoveries++;
           yield { type: 'error', recoverable: true, code: 'image_rejected', message };
           continue;
         }
       }
-      // A 400 from a self-hosted serve that rejects `tool_choice: "auto"` (vLLM/SGLang launched
-      // without `--enable-auto-tool-choice`/`--tool-call-parser`). Retry ONCE with `"none"`: the
-      // tools stay rendered by the chat template, the model still emits calls as text, and Shadow's
-      // text-tool-call recovery parses them — so the run WORKS instead of dying on turn 1. Without
-      // this, every agentic request to such a serve is dead on arrival.
-      if (res.status === 400 && !toolChoiceStripped && looksLikeToolChoiceUnsupported(message) && setToolChoiceNone(a.body)) {
+      if (res.status === 400 && recoveries < MAX_400_RECOVERIES && !toolChoiceStripped && looksLikeToolChoiceUnsupported(message) && setToolChoiceNone(a.body)) {
         if (a.nonStreamBody) setToolChoiceNone(a.nonStreamBody);
         toolChoiceStripped = true;
+        recoveries++;
         a.onToolChoiceUnsupported?.();
         continue;
       }
-      // P2-03 (F01-05) — the generic param-strip ladder. A 400 whose message NAMES an optional
-      // param we sent (stream_options / tool_choice / temperature) retries once with that param
-      // stripped: the server's default behavior replaces it, and the run continues instead of
-      // dying on a gateway that rejects one knob. Ordered AFTER the specialized handlers above —
-      // token shrink, image strip, and tool_choice→none all make BETTER recoveries than a plain
-      // strip when they match. The provider is told, so the rest of the session builds without
-      // the param and never pays this 400 again (imagesStripped/toolChoiceStripped pattern).
-      //
-      // Two guards keep the strip honest:
-      //  - VALUE errors ("temperature 0.2 is below the minimum") stay TERMINAL — stripping would
-      //    silently void the user's knob instead of surfacing the misconfiguration;
-      //  - a message naming SEVERAL params walks the candidates in ladder order, skipping params
-      //    already stripped or absent from the body, so a policy banner listing every rejected
-      //    param (or a first-named param we never sent) cannot stall a viable recovery.
-      if (res.status === 400 && !looksLikeParamValueError(message)) {
+      if (res.status === 400 && recoveries < MAX_400_RECOVERIES && !looksLikeParamValueError(message)) {
         let strippedParam: StrippableParam | null = null;
         for (const param of rejectedParamsInMessage(message)) {
           if (strippedParams.has(param)) continue;
@@ -493,7 +508,10 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
           strippedParam = param;
           break;
         }
-        if (strippedParam) continue;
+        if (strippedParam) {
+          recoveries++;
+          continue;
+        }
       }
       // 400 (bad request) / 401 (auth) / 403 (forbidden) / other 4xx — terminal.
       yield { type: 'error', recoverable: false, code: `http_${res.status}`, message };
@@ -506,27 +524,46 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
     }
 
     let emitted = 0;
+    let loopTripped: { channel: string; reason: string } | null = null;
+    const loopBreaker = new StreamLoopBreaker();
+    // Filter pure SSE comment keepalives (`: ...`) and blank lines from resetting the idle watchdog
+    // so an upstream proxy sending periodic `: keepalive` comments on a wedged backend cannot mask
+    // a stalled stream forever.
+    async function* activeLines(body: ReadableStream<Uint8Array>): AsyncIterable<string> {
+      for await (const line of streamLines(body, undefined, fetchSignal)) {
+        const trimmed = line.trim();
+        if (trimmed && !trimmed.startsWith(':')) idle.kick();
+        yield line;
+      }
+    }
     try {
-      for await (const ev of a.parse(streamLines(res.body, () => idle.kick(), fetchSignal))) {
+      for await (const ev of a.parse(activeLines(res.body))) {
         // Metadata is not response progress: it must not suppress the empty-stream rescue.
         if (ev.type !== 'diagnostic') emitted++;
+        const trip = loopBreaker.observe(ev);
+        if (trip) {
+          loopTripped = trip;
+          breaker.abort(trip.reason);
+          yield {
+            type: 'error',
+            recoverable: true,
+            code: 'repetition_loop',
+            message: `Stream halted by repetition breaker (${trip.reason}). The model entered a generation loop; try narrowing the prompt, /compact, or adjusting sampling.`,
+          };
+          return;
+        }
         yield ev;
       }
     } catch (e) {
-      if (a.signal?.aborted) {
+      if (loopTripped) {
+        // Already aborted and surfaced the repetition_loop event; never fall back to nonStream POST.
+      } else if (a.signal?.aborted) {
         // user interrupt mid-stream — stop silently; the loop reports 'interrupted'
       } else if (
         emitted === 0 &&
         (yield* nonStreamFallback(a, selfHosted ? 'idle' : 'empty', selfHosted))
       ) {
-        // recovered via non-stream POST — safe ONLY because nothing was emitted yet. Re-fetching after
-        // partial output would duplicate the text/tool_use already streamed to the loop.
-        //
-        // P1A-04: a headers-first self-hosted serve (vLLM/SGLang send 200 + headers, then a long
-        // silent prefill) trips the watchdog with emitted===0 and looks like a mid-stream stall.
-        // Tag the rescue `'idle'` so the C4 no-re-POST protection fires — NEVER re-POST the full
-        // prompt at a local serve that already has it. The empty-response path is unchanged for a
-        // genuinely-silent public API (re-POSTing there is safe; the endpoint never started).
+        // recovered via non-stream POST — safe ONLY because nothing was emitted yet.
       } else {
         yield idle.fired
           ? idleError(idle.lastTripFrame)
@@ -906,9 +943,16 @@ export function stripImagesFromBody(body: unknown, reason?: string): boolean {
   return stripped;
 }
 
+/** True when an advertised token cap reflects per-turn remaining context rather than a static model ceiling. */
+export function isDynamicContextRemainingError(msg: string): boolean {
+  return /\b(?:remaining|left|available\s+context|in\s+the\s+messages|prompt\s+tokens?|input\s+tokens?|context\s+(?:length|window|size))\b/i.test(
+    msg,
+  );
+}
+
 /** Best-effort extraction of a human message from an error response body. */
 async function readErrorMessage(res: Response, signal?: AbortSignal): Promise<string> {
-  const raw = await responseText(res, signal).catch(() => '');
+  const raw = await responseText(res, signal, MAX_ERROR_BODY_BYTES).catch(() => '');
   try {
     const j = JSON.parse(raw) as { error?: { message?: string } | string };
     if (j && typeof j.error === 'object' && typeof j.error.message === 'string') return j.error.message;

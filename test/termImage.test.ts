@@ -57,14 +57,14 @@ test('inlineImageEsc: iTerm2 → OSC 1337 with inline=1, width, name, and inline
   });
 });
 
-test('inlineImageEsc: Kitty → the APC G graphics protocol (transmit-as-file)', () => {
+test('inlineImageEsc: Kitty → the APC G graphics protocol (direct PNG f=100,t=d)', () => {
   withTerm({ TERM_PROGRAM: 'kitty' }, () => {
     const esc = inlineImageEsc(PNG, { cols: 20 });
-    // The APC introducer is ESC _ (0x1b 0x5f) followed by 'G'. This asserted a bare `ESC G`,
-    // which locked the bug in: every Kitty user got base64 garbage and no image.
+    // The APC introducer is ESC _ (0x1b 0x5f) followed by 'G'. Direct PNG transmission uses
+    // f=100,t=d (t=f expects a base64 filepath and fails when given raw PNG bytes).
     assert.ok(esc!.startsWith('\x1b_G'), 'Kitty APC opener (ESC _ G, not ESC G)');
     assert.equal(esc!.charCodeAt(1), 0x5f, 'byte 1 must be the APC introducer 0x5f');
-    assert.ok(esc!.includes('a=T,t=f'), 'transmit-as-file controls on the first chunk');
+    assert.ok(esc!.includes('a=T,f=100,t=d'), 'direct PNG controls on the first chunk');
     assert.ok(esc!.includes('\x1b\\'), 'ST-terminated');
     assert.ok(esc!.includes(PNG.toString('base64')), 'base64 bytes present');
   });

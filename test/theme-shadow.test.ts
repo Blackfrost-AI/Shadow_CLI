@@ -102,6 +102,6 @@ test('themeBackground resolves aliases and unknown names', () => {
     assert.equal(themeBackground(alias), '#000000', `${alias} should alias to shadow`);
   }
   assert.equal(themeBackground('dark'), null, 'dark aliases to og, which asserts nothing');
-  assert.equal(themeBackground('nonsense'), '#0b121b', 'an unknown name falls back to Snowfall');
-  assert.equal(themeBackground(undefined), '#0b121b');
+  assert.equal(themeBackground('nonsense'), '#000000', 'an unknown name falls back to Shadow');
+  assert.equal(themeBackground(undefined), '#000000');
 });

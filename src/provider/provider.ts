@@ -193,8 +193,11 @@ export interface CompletionRequest {
   messages: Message[];
   tools: ToolSchema[];
   maxOutputTokens: number; // per-call OUTPUT cap (distinct from the budget ceiling)
-  /** Sampling temperature; OpenAI-compatible adapters send it only to self-hosted endpoints. */
+  /** Optional sampling overrides; OpenAI-compatible adapters send them only to self-hosted endpoints. */
   temperature?: number;
+  topP?: number;
+  presencePenalty?: number;
+  repetitionPenalty?: number;
   effort?: Effort; // reasoning depth; providers that lack adaptive thinking ignore it
   cacheTtl?: '5m' | '1h'; // Anthropic prompt-cache TTL for the stable prefix (default 5m)
   fastMode?: boolean; // Anthropic "fast mode" (premium low-latency); ignored elsewhere

@@ -1,9 +1,10 @@
-import { isKeyRelease, matchesKey, wrapTextWithAnsi, type Component } from '@earendil-works/pi-tui';
+import { isKeyRelease, matchesKey, wrapTextWithAnsi, type Component, type TuiMouseEvent, type TuiMouseEventResult } from '@earendil-works/pi-tui';
 import type { ContextInspection, ContextInspectionEntry } from '../context/inspection.js';
 import { approvalText } from '../util/approvalText.js';
 import { C } from '../tui/theme.js';
 import { style } from './ansi.js';
 import { panelRows } from './panel.js';
+import { isKeyChar } from './overlayInput.js';
 
 export type ContextInspectorAction = 'pin' | 'exclude' | 'remove';
 
@@ -67,12 +68,13 @@ export class ContextInspector implements Component {
     }
     const snapshot = this.options.snapshot();
     if (this.busy) return;
-    if (data === 'c' && !this.detail) { this.detail = 'compaction'; this.offset = 0; this.status = ''; this.options.repaint(); return; }
+    if (isKeyChar(data, 'c') && !this.detail) { this.detail = 'compaction'; this.offset = 0; this.status = ''; this.options.repaint(); return; }
     const entry = snapshot.entries[this.cursor];
-    if (this.detail !== 'compaction' && entry?.mutable && this.options.action && ['p', 'x', 'r'].includes(data)) {
+    const actKey = isKeyChar(data, 'p') ? 'pin' : isKeyChar(data, 'x') ? 'exclude' : isKeyChar(data, 'r') ? 'remove' : null;
+    if (this.detail !== 'compaction' && entry?.mutable && this.options.action && actKey) {
       this.busy = true;
       this.status = 'Updating context…'; this.options.repaint();
-      Promise.resolve().then(() => this.options.action!(entry, data === 'p' ? 'pin' : data === 'x' ? 'exclude' : 'remove'))
+      Promise.resolve().then(() => this.options.action!(entry, actKey))
         .then(() => { this.status = 'Updated for the next request. Existing history is unchanged.'; })
         .catch((error: Error) => { this.status = error.message; })
         .finally(() => { this.busy = false; this.options.repaint(); });
@@ -80,10 +82,24 @@ export class ContextInspector implements Component {
     }
     if (matchesKey(data, 'enter') && !this.detail) { this.detail = 'entry'; this.offset = 0; this.status = ''; }
     else {
-      const delta = matchesKey(data, 'up') ? -1 : matchesKey(data, 'down') ? 1 : matchesKey(data, 'pageUp') ? -10 : matchesKey(data, 'pageDown') ? 10 : 0;
+      const delta = matchesKey(data, 'up') || isKeyChar(data, 'k') ? -1 : matchesKey(data, 'down') || isKeyChar(data, 'j') ? 1 : matchesKey(data, 'pageUp') ? -10 : matchesKey(data, 'pageDown') ? 10 : 0;
       if (this.detail) this.offset = Math.max(0, this.offset + delta);
       else this.cursor = Math.max(0, Math.min(snapshot.entries.length - 1, this.cursor + delta));
     }
     this.options.repaint();
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.type === 'wheel') {
+      const delta = event.wheelDelta ?? 0;
+      if (this.detail) this.offset = Math.max(0, this.offset + delta);
+      else {
+        const len = this.options.snapshot().entries.length;
+        this.cursor = Math.max(0, Math.min(Math.max(0, len - 1), this.cursor + (delta >= 0 ? 1 : -1)));
+      }
+      this.options.repaint();
+      return { handled: true, render: true };
+    }
+    return { handled: true };
   }
 }

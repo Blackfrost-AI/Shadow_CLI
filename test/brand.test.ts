@@ -63,7 +63,7 @@ test('the icon is the REAL wordmark art, not a restated copy', () => {
 
 test('the icon geometry is derived, not hardcoded', () => {
   assert.equal(SHADOW_ICON_HEIGHT, SHADOW_ICON_ART.length, 'the height must be the row count');
-  assert.equal(SHADOW_ICON_HEIGHT, 15, 'the icon is fifteen rows tall');
+  assert.equal(SHADOW_ICON_HEIGHT, 3, 'the compact SHADOW banner is three rows tall');
   assert.equal(
     SHADOW_ICON_WIDTH,
     Math.max(...SHADOW_ICON_ART.map((l) => [...l].length)),
@@ -71,18 +71,15 @@ test('the icon geometry is derived, not hardcoded', () => {
   );
 });
 
-test('the icon is ragged-left but never exceeds its bounding box', () => {
+test('the icon never exceeds its bounding box and is a clean 23-column rectangle', () => {
   for (const [i, line] of SHADOW_ICON_ART.entries()) {
     const w = [...line].length;
-    assert.ok(
-      w <= SHADOW_ICON_WIDTH,
-      `icon row ${i} is ${w} cols but the bounding box is ${SHADOW_ICON_WIDTH}`,
+    assert.equal(
+      w,
+      SHADOW_ICON_WIDTH,
+      `icon row ${i} is ${w} cols, expected ${SHADOW_ICON_WIDTH}`,
     );
   }
-  // It IS ragged (the top row is shorter than the horizontal arm), which is why
-  // callers must pad rather than assume a rectangle.
-  const widths = new Set(SHADOW_ICON_ART.map((l) => [...l].length));
-  assert.ok(widths.size > 1, 'the icon should be ragged-left, not a uniform rectangle');
 });
 
 // ── the degradation ladder ───────────────────────────────────────────────────
@@ -130,10 +127,10 @@ test('the ladder honours a caller-supplied gutter', () => {
   assert.deepEqual(degradeArt(SHADOW_ICON_ART, SHADOW_ICON_WIDTH + 1, 10), []);
 });
 
-test('the compact mark is a single-width flake plus the word shadow', () => {
-  assert.equal(SHADOW_COMPACT, '✻ shadow');
+test('the compact mark is a single-width star plus the word shadow', () => {
+  assert.equal(SHADOW_COMPACT, '✦ shadow');
   assert.equal(SHADOW_COMPACT, `${SHADOW_COMPACT_MARK} ${SHADOW_COMPACT_NAME}`);
-  assert.equal(SHADOW_COMPACT_MARK, '✻', 'the compact mark is the flake core, not a tip accent');
+  assert.equal(SHADOW_COMPACT_MARK, '✦', 'the compact mark is the Shadow star');
   assert.equal(SHADOW_COMPACT_NAME, 'shadow');
   // It must be one line and narrow enough for any terminal.
   assert.ok(!SHADOW_COMPACT.includes('\n'), 'the compact mark must be single-line');

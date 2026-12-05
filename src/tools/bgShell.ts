@@ -34,6 +34,8 @@ export class BgRegistry {
   private readonly procs = new Map<string, BgProc>();
   /** Live log tailers for file-backed shells (one per stream, keyed by shell id). */
   private readonly tails = new Map<string, FileTail[]>();
+  /** Pending SIGTERM -> SIGKILL escalation timers per shell id. */
+  private readonly killTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private seq = 0;
   private workCenter?: WorkCenter;
 
@@ -88,6 +90,11 @@ export class BgRegistry {
       });
     }
     child.on('close', (code, sig) => {
+      const kt = this.killTimers.get(id);
+      if (kt) {
+        clearTimeout(kt);
+        this.killTimers.delete(id);
+      }
       // Drain whatever the child wrote before it died — otherwise the final lines (usually the
       // most interesting: a traceback, an exit summary) never reach the caller.
       for (const tail of this.tails.get(id) ?? []) tail.stop(true);
@@ -173,6 +180,20 @@ export class BgRegistry {
       else p.child.kill(signal);
     } catch {
       /* already gone */
+    }
+    if (signal === 'SIGTERM' && !this.killTimers.has(id)) {
+      const timer = setTimeout(() => {
+        this.killTimers.delete(id);
+        if (!p.running) return;
+        try {
+          if (!IS_WIN && typeof p.child.pid === 'number') process.kill(-p.child.pid, 'SIGKILL');
+          else p.child.kill('SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }, 3_000);
+      timer.unref?.();
+      this.killTimers.set(id, timer);
     }
     this.workCenter?.cancelShell(id);
     return true;

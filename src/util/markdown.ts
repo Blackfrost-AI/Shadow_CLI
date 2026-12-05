@@ -109,24 +109,26 @@ export function parseInline(text: string): MdSpan[] {
   // code first (so ** inside `code` is literal), then bold, then italic, then links. Links are kept
   // as a span pair — the label (styled normally) + a dim " (url)" tail — instead of being flattened
   // to plain "label (url)" text, so the URL can recede visually.
-  const re = /(`+)([\s\S]+?)\1|(\*\*|__)([\s\S]+?)\3|(\*|_)([\s\S]+?)\5|\[([^\]]+)\]\(([^)\s]+)\)/;
-  let rest = text;
-  for (;;) {
-    const m = re.exec(rest);
-    if (!m) {
-      push(rest);
-      break;
-    }
-    if (m.index > 0) push(rest.slice(0, m.index));
+  // CommonMark intra-word rule: `_` / `__` emphasis never opens after or closes before a word char
+  // (`[A-Za-z0-9_]`), so identifiers like `run_shell`, `edit_file`, or `foo_bar_baz` stay intact.
+  const re =
+    /(`+)([\s\S]+?)\1|\*\*(?!\s)([\s\S]+?)(?<!\s)\*\*|(?<![A-Za-z0-9_])__(?!\s)([\s\S]+?)(?<!\s)__(?![A-Za-z0-9_])|\*(?!\s)([\s\S]+?)(?<!\s)\*|(?<![A-Za-z0-9_])_(?!\s)([\s\S]+?)(?<!\s)_(?![A-Za-z0-9_])|\[([^\]]+)\]\(([^)\s]+)\)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) push(text.slice(last, m.index));
     if (m[1]) push(m[2]!, { code: true });
-    else if (m[3]) push(m[4]!, { bold: true });
-    else if (m[5]) push(m[6]!, { italic: true });
+    else if (m[3] !== undefined) push(m[3], { bold: true });
+    else if (m[4] !== undefined) push(m[4], { bold: true });
+    else if (m[5] !== undefined) push(m[5], { italic: true });
+    else if (m[6] !== undefined) push(m[6], { italic: true });
     else {
       push(m[7]!, { linkLabel: true, url: m[8] }); // link label — link accent; url carried for OSC 8
       push(` (${m[8]})`, { link: true }); // dim URL tail
     }
-    rest = rest.slice(m.index + m[0].length);
+    last = m.index + m[0].length;
   }
+  if (last < text.length) push(text.slice(last));
   return spans.length ? spans : [{ text: '' }];
 }
 
@@ -147,7 +149,13 @@ export function wrapSpans(spans: MdSpan[], width: number): MdSpan[][] {
     if (line.length && line[line.length - 1]!.text === ' ') line.pop();
   };
   for (const span of spans) {
-    const fmt = { bold: span.bold, italic: span.italic, code: span.code };
+    const fmt: Partial<MdSpan> = {};
+    if (span.bold !== undefined) fmt.bold = span.bold;
+    if (span.italic !== undefined) fmt.italic = span.italic;
+    if (span.code !== undefined) fmt.code = span.code;
+    if (span.link !== undefined) fmt.link = span.link;
+    if (span.linkLabel !== undefined) fmt.linkLabel = span.linkLabel;
+    if (span.url !== undefined) fmt.url = span.url;
     for (const tok of span.text.split(/(\s+)/)) {
       if (tok === '') continue;
       if (/^\s+$/.test(tok)) {

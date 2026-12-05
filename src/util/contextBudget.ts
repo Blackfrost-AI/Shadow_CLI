@@ -12,11 +12,17 @@
  */
 
 /**
- * Soft context budget for a local model.
+ * Soft context budget for a local or self-hosted model.
  * @param configured - user/config budget (e.g. 128_000)
  * @param ctxWindow - server window from the model entry / launcher. Omit when unknown.
+ * @param opts.explicit - when false (schema default, not operator-overridden), allows scaling UP
+ *   for large windows (e.g. 262k / 1M servers). Defaults to true to honor explicit caps.
  */
-export function clampLocalContextBudget(configured: number, ctxWindow?: number): number {
+export function clampLocalContextBudget(
+  configured: number,
+  ctxWindow?: number,
+  opts?: { explicit?: boolean },
+): number {
   if (!ctxWindow || ctxWindow <= 0) {
     // Unknown window — leave configured alone (128k default / user override).
     return configured;
@@ -25,6 +31,7 @@ export function clampLocalContextBudget(configured: number, ctxWindow?: number):
   const hard = Math.max(6_144, ctxWindow - 1_536);
   // Soft target: compact well under the hard limit.
   const soft = Math.max(4_096, Math.floor(hard * 0.72));
+  if (opts?.explicit === false) return soft;
   return Math.min(configured, soft);
 }
 

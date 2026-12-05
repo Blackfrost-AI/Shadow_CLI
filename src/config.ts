@@ -188,6 +188,11 @@ export const ModelEntrySchema = z.object({
   firstByteTimeoutMs: z.number().int().positive().optional(),
   /** SSE retry ceiling for transient 5xx / connection resets. */
   streamRetries: z.number().int().min(0).optional(),
+  /** Optional per-preset sampling overrides (self-hosted OpenAI-compatible endpoints only). */
+  temperature: z.number().min(0).max(2).optional(),
+  topP: z.number().min(0).max(1).optional(),
+  presencePenalty: z.number().min(-2).max(2).optional(),
+  repetitionPenalty: z.number().positive().max(2).optional(),
   apiKey: z.string().optional(),
   authToken: z.string().optional(),
   /**
@@ -384,8 +389,8 @@ const ConfigSchema = z.object({
   // mysteriously vanished for the founder; unset configs silently opted them out).
   showLogo: z.boolean().default(true),
   lastTheme: z
-    .enum(['snowfall', 'og', 'shadow', 'dark', 'light', 'matrix', 'mono', 'pipboy', 'cyberpunk', 'coder-chick', 'colorblind', 'high-contrast'])
-    .default('snowfall'),
+    .enum(['shadow', 'og', 'snowfall', 'dark', 'light', 'matrix', 'mono', 'pipboy', 'cyberpunk', 'coder-chick', 'colorblind', 'high-contrast'])
+    .default('shadow'),
   statusLine: z.string().optional(), // shell command whose stdout renders in the footer (/statusline)
   vimMode: z.boolean().default(false), // modal (NORMAL/INSERT) editing in the composer (/vim)
   // Click-to-place-caret. OFF, and off is the only sane default: enabling mouse reporting takes
@@ -506,10 +511,14 @@ const ConfigSchema = z.object({
   // 400 that the stream layer catches and shrinks-and-retries (see looksLikeTokenOverflow).
   // Override per-machine in ~/.shadow/config.json or with --max-output-tokens (see docs/USER_GUIDE.md).
   maxOutputTokens: z.number().int().positive().default(65536),
-  // Sampling temperature for self-hosted OpenAI-compatible endpoints only. Provider adapters
-  // enforce the trust boundary at send time, so this is never forwarded to Anthropic or an
-  // unmarked public endpoint (including after a live model switch or fallback).
-  temperature: z.number().min(0).max(2).default(1.0),
+  // Sampling controls for self-hosted OpenAI-compatible endpoints only. Omitted by default so the
+  // server's own generation_config.json governs sampling unless the operator explicitly overrides it.
+  // Provider adapters enforce the trust boundary at send time, so these are never forwarded to
+  // Anthropic or an unmarked public endpoint (including after a live model switch or fallback).
+  temperature: z.number().min(0).max(2).optional(),
+  topP: z.number().min(0).max(1).optional(),
+  presencePenalty: z.number().min(-2).max(2).optional(),
+  repetitionPenalty: z.number().positive().max(2).optional(),
   // Reasoning depth for adaptive-thinking models (Claude 4.6+/Fable 5). The primary
   // intelligence/latency/cost dial; ignored by models/providers without it.
   effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('high'),
@@ -535,12 +544,12 @@ const ConfigSchema = z.object({
   microcompact: z.boolean().default(true),
   microcompactTriggerRatio: z.number().positive().max(1).default(0.7),
   maxToolResultChars: z.number().int().positive().default(16_384),
-  // F06-08: how much preserved provider reasoning (Qwen/Kimi wire state) round-trips back to the
-  // endpoint on later turns. 'last' (default) replays it only on the newest qualifying assistant
-  // turn — the continuation contract needs the CURRENT thread's thinking, not every past turn's,
-  // and replaying the whole history re-sends the entire reasoning budget each request.
-  // 'none' disables capture and replay entirely.
-  reasoningRoundtrip: z.enum(['last', 'none']).default('last'),
+  // F06-08: how much preserved provider reasoning (vLLM/Qwen/Kimi/Ergo wire state) round-trips
+  // back to the endpoint on later turns. 'turn' (default) replays all assistant reasoning within
+  // the current user turn's tool trajectory (keeping the KV prefix immutable across tool steps)
+  // and drops stale reasoning at the next user turn boundary. 'last' replays only the newest
+  // qualifying assistant turn. 'none' disables capture and replay entirely.
+  reasoningRoundtrip: z.enum(['turn', 'last', 'none']).default('turn'),
   // F06-10: max sub-agents running CONCURRENTLY per session. Parallel tool use can fire many
   // `agent` calls in one turn; the semaphore queues the excess instead of streaming every loop
   // at once (provider connections + context windows + GPU contention on local rigs). Raise it
@@ -981,10 +990,11 @@ export function loadConfig(
   // ceiling so "unlimited iterations" can never silently mean "no backstop at all". The ceiling is
   // configurable via `budget.backstopWallClockSec` (default 6h; 0 = truly unlimited, operator's
   // explicit choice — loop guard v2 remains the runaway defense at that point).
+  const effectiveCostCap = cfg.budget.maxCostUSD != null && Boolean(cfg.priceTable[cfg.model]);
   if (
     cfg.maxIterations === 0 &&
     cfg.budget.maxTotalTokens == null &&
-    cfg.budget.maxCostUSD == null &&
+    !effectiveCostCap &&
     cfg.budget.maxWallClockSec == null
   ) {
     const backstop = cfg.budget.backstopWallClockSec ?? 6 * 60 * 60; // 6h default ceiling

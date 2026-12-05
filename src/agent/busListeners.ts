@@ -85,9 +85,15 @@ export function attachBgAgentDelivery(
       }
     }
     if (e.type === 'bg_agent_launched') {
-      // Bookkeeping only — appends no message, so it stays inline.
+      // Bookkeeping only — bounded so long sessions don't bloat every context snapshot.
       const tasks = (mainContext as any)._subAgentTasks || ((mainContext as any)._subAgentTasks = []);
-      tasks.push({ taskId: e.taskId, prompt: e.prompt, subagentType: e.subagentType, ts: new Date().toISOString() });
+      tasks.push({
+        taskId: e.taskId,
+        prompt: typeof e.prompt === 'string' && e.prompt.length > 2000 ? `${e.prompt.slice(0, 2000)}…` : e.prompt,
+        subagentType: e.subagentType,
+        ts: new Date().toISOString(),
+      });
+      if (tasks.length > 100) tasks.splice(0, tasks.length - 100);
     }
   });
   return {

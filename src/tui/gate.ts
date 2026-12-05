@@ -21,11 +21,12 @@ export class InteractiveGate implements ApprovalGate {
   show: (req: ApprovalRequest | null) => void = () => {};
 
   request(req: ApprovalRequest): Promise<ApprovalDecision> {
+    if (req.signal?.aborted) return Promise.resolve('deny');
     return new Promise<ApprovalDecision>((resolve) => {
       const entry = { req, resolve };
       this.queue.push(entry);
-      // An aborted request (Esc/Ctrl-C) is settled by settleWithAbort, not by us — but its queue
-      // slot must go, or it would surface as a dialog for a call that is already dead.
+      // An aborted request (Esc/Ctrl-C) must drop from the queue AND settle with 'deny' so
+      // callers waiting on the promise never deadlock if settleWithAbort is bypassed.
       req.signal?.addEventListener('abort', () => this.drop(entry), { once: true });
       if (this.queue.length === 1) this.show(req); // nothing ahead of it: show now
     });
@@ -38,11 +39,12 @@ export class InteractiveGate implements ApprovalGate {
     head.resolve(d);
   }
 
-  private drop(entry: { req: ApprovalRequest }): void {
+  private drop(entry: { req: ApprovalRequest; resolve: (d: ApprovalDecision) => void }): void {
     const i = this.queue.findIndex((e) => e === entry);
     if (i < 0) return;
     const wasHead = i === 0;
-    this.queue.splice(i, 1);
+    const removed = this.queue.splice(i, 1)[0];
+    removed?.resolve('deny');
     if (wasHead) this.show(this.queue[0]?.req ?? null);
   }
 

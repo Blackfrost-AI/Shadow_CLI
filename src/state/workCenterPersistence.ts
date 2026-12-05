@@ -84,7 +84,7 @@ export function readLatestWorkCenterSnapshot(path: string): WorkCenterSnapshot |
 export function recordWorkCenterSnapshot(log: SessionLog, snapshot: WorkCenterSnapshot): void {
   if (!log.persistent) return;
   const target = sidecarPath(log.path);
-  const temp = `${target}.tmp-${process.pid}`;
+  const temp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     writeFileSync(temp, `${JSON.stringify(redact(snapshot))}\n`, { mode: 0o600 });
     renameSync(temp, target);

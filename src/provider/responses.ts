@@ -8,6 +8,7 @@ import {
   type StopReason,
 } from './provider.js';
 import { streamWithRetry, streamLines, resolveIdleBudget, tighterOutputCap } from './stream.js';
+import { StreamLoopBreaker } from './streamLoopBreaker.js';
 import { sseEvents, parseSseData, nonEmptyParts } from './sse.js';
 import { buildOpenAIBody, escapeMultimodalControlTokens } from './openai.js';
 import { parseToolArgs } from './toolJson.js';
@@ -21,7 +22,7 @@ const TOOL_NAMESPACE = 'shadow';
 interface ResponsesOptions {
   selfHosted?: boolean;
   stripParams?: ReadonlySet<string>;
-  reasoningRoundtrip?: 'last' | 'none';
+  reasoningRoundtrip?: 'turn' | 'last' | 'none';
   chatgptPlan?: boolean;
   /**
    * Output-token ceiling this endpoint advertised in a 400 earlier this session. Undefined on first
@@ -71,6 +72,17 @@ function responseInput(req: CompletionRequest, model: string, opts: ResponsesOpt
     }
     flush();
   }
+  const volatileTail = req.systemVolatileSuffix?.trim() ? clean(req.systemVolatileSuffix.trim()) : undefined;
+  if (volatileTail) {
+    const last = input[input.length - 1] as Record<string, unknown> | undefined;
+    if (last && last.type === 'function_call_output' && typeof last.output === 'string') {
+      last.output = last.output ? `${last.output}\n\n${volatileTail}` : volatileTail;
+    } else if (last && last.role === 'user' && Array.isArray(last.content)) {
+      last.content.push({ type: 'input_text', text: volatileTail });
+    } else {
+      input.push({ role: 'user', content: [{ type: 'input_text', text: volatileTail }] });
+    }
+  }
   return input;
 }
 
@@ -85,14 +97,12 @@ export function buildResponsesBody(
   opts: ResponsesOptions = {},
 ): Record<string, unknown> {
   const model = req.model || fallbackModel;
-  const systemText = req.systemVolatileSuffix?.trim()
-    ? `${req.system}\n\n${req.systemVolatileSuffix}`
-    : req.system;
+  // Keep `instructions` byte-stable for Responses API prompt caching; volatile state rides at the tail of `input`.
   const body: Record<string, unknown> = {
     model,
     input: responseInput(req, model, opts),
     stream: opts.chatgptPlan ? true : stream,
-    ...(systemText ? { instructions: escapeMultimodalControlTokens(systemText) } : {}),
+    ...(req.system ? { instructions: escapeMultimodalControlTokens(req.system) } : {}),
   };
   let tools = req.tools;
   const choice = req.toolChoice;
@@ -113,6 +123,7 @@ export function buildResponsesBody(
     body.max_output_tokens = chat.max_completion_tokens ?? chat.max_tokens;
     if (chat.reasoning_effort) body.reasoning = { effort: chat.reasoning_effort };
     if (chat.temperature !== undefined) body.temperature = chat.temperature;
+    if (chat.top_p !== undefined) body.top_p = chat.top_p;
   }
   if (tools.length) {
     const functions = tools.map((tool) => ({
@@ -448,6 +459,7 @@ export async function* parseResponsesSSE(
 export class ResponsesProvider implements Provider {
   readonly name = 'openai';
   readonly wire = 'responses' as const;
+  readonly promptCaching = true;
   readonly allowAutomaticFallback: boolean | undefined;
   private readonly apiKey: string | undefined;
   private readonly extraHeaders: Record<string, string> | undefined;
@@ -462,7 +474,7 @@ export class ResponsesProvider implements Provider {
   // separate from the Chat Completions provider's copy because it describes THIS endpoint and wire;
   // the fold rule is shared so the two cannot diverge.
   private learnedOutputCap: number | undefined;
-  private readonly reasoningRoundtrip: 'last' | 'none';
+  private readonly reasoningRoundtrip: 'turn' | 'last' | 'none';
   private readonly chatgptPlan: boolean;
 
   constructor(opts: {
@@ -474,7 +486,7 @@ export class ResponsesProvider implements Provider {
     idleTimeoutMs?: number;
     firstByteTimeoutMs?: number;
     streamRetries?: number;
-    reasoningRoundtrip?: 'last' | 'none';
+    reasoningRoundtrip?: 'turn' | 'last' | 'none';
     chatgptPlan?: boolean;
   }) {
     this.apiKey = opts.apiKey;
@@ -561,11 +573,26 @@ export class ResponsesProvider implements Provider {
         return;
       }
       const requestId = response.headers.get('x-request-id');
+      const loopBreaker = new StreamLoopBreaker();
+      let loopTripped = false;
       for await (const event of parseResponsesSSE(streamLines(response.body, kick, signal), { chatgptPlan: true })) {
+        const trip = loopBreaker.observe(event);
+        if (trip) {
+          loopTripped = true;
+          controller.abort(trip.reason);
+          yield {
+            type: 'error',
+            recoverable: true,
+            code: 'repetition_loop',
+            message: `Stream halted by repetition breaker (${trip.reason}).`,
+          };
+          return;
+        }
         yield event.type === 'error' && requestId
           ? { ...event, message: event.message + ' Request ID: ' + requestId + '.' }
           : event;
       }
+      void loopTripped;
     } catch (error) {
       if (req.signal?.aborted) return;
       yield responsesError({

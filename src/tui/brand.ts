@@ -20,11 +20,11 @@ export const SHADOW_LOGOTYPE: string[] = [
   '╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚══╝╚══╝ ',
 ];
 
-/** Radial snowflake for terminals too narrow for the full banner. */
+/** Compact SHADOW wordmark for terminals too narrow for the full 51-col banner. */
 export const SHADOW_ICON_ART: string[] = ICON_ART;
 
 /** Compact mark components let callers style the symbol and name separately. */
-export const SHADOW_COMPACT_MARK = '✻';
+export const SHADOW_COMPACT_MARK = '✦';
 export const SHADOW_COMPACT_NAME = 'shadow';
 export const SHADOW_COMPACT = `${SHADOW_COMPACT_MARK} ${SHADOW_COMPACT_NAME}`;
 
