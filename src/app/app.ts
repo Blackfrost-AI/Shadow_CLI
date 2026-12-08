@@ -5,9 +5,9 @@ import { GLYPHS } from '../tui/glyphs.js';
 // keeps the transcript, drives the composer, and answers permission gates. The agent, the tools,
 // the permission model, the run lock and the session log are all unchanged and untouched.
 //
-// Snowfall owns an alternate-screen viewport. The complete document lives in a ScrollView,
+// Shadow owns an alternate-screen viewport. The complete document lives in a ScrollView,
 // while a vertical stack pins the composer and status beneath the full-width conversation.
-// The shared row layer continues to serve Ink, exports, and the fullscreen transcript.
+// The shared row layer serves exports and the fullscreen Shadow transcript.
 
 import { Container, ProcessTerminal, TuiAltScreen, matchesKey, isKeyRelease } from '@earendil-works/pi-tui';
 import type { OverlayHandle, Terminal } from '@earendil-works/pi-tui';
@@ -84,7 +84,6 @@ import { discoverSkillCatalog } from '../skills/loader.js';
 import { buildSkillInvocationPrompt, listDisabledSkills, resolveSkillByName, setSkillEnabled } from '../skills/control.js';
 import { SkillCandidateStore } from '../skills/candidateStore.js';
 import { formatDuration, shortPath } from '../tui/format.js';
-import { imageMediaType, MAX_IMAGE_BYTES } from '../util/image.js';
 import { copyToClipboard, hasClipboard } from '../util/clipboard.js';
 import { tryViewerFallback } from '../util/termImage.js';
 import { redactString } from '../util/redact.js';
@@ -126,7 +125,9 @@ import {
   formatErrorWithHint,
   launchExternalEditorSync,
   oneLine,
+  pasteClipboardSmart,
   previewOf,
+  runImageSlashCommand,
 } from './appHelpers.js';
 import { ActivityPanel, type ToolDetail } from './activity.js';
 import { SHADOW_LOGOTYPE } from '../tui/brand.js';
@@ -134,7 +135,7 @@ import { missionHudLine, missionStatusLines } from '../tui/missionHud.js';
 import type { MissionSnapshot } from '../agent/mission.js';
 import { PendingDialog, dialogArmMs } from './dialogs.js';
 import { ModelSwitcher } from './modelSwitch.js';
-import { SnowfallEditor, snowfallLayout, type SnowfallState } from './snowfall.js';
+import { ShadowEditor, shadowLayout, type ShadowLayoutState } from './layout.js';
 import { runOpsSlashCommand, makeOpsAdapter } from './opsCommand.js';
 import { usageStatsLines } from './usage.js';
 import { StreamRate, formatTokPerSec } from './streamRate.js';
@@ -144,7 +145,7 @@ import { modelRows, type PickerRow } from '../util/modelGroups.js';
 import { cycleModel, doRole, openRepoBrowser } from './commands.js';
 import { showGitInfo } from './gitInfo.js';
 import { ShadowAutocompleteProvider, type SlashCommandSpec } from './autocomplete.js';
-import type { TuiOpts } from '../tui.js';
+import type { TuiOpts } from '../tui/types.js';
 import { findTerminalCommand, isLiveSafeSlash } from '../tui/commandCatalog.js';
 import { classifySlashCommand } from '../tui/slashCatalog.js';
 import {
@@ -234,7 +235,7 @@ interface HudState {
 export class ShadowApp {
   private terminal: Terminal;
   private tui: TuiAltScreen;
-  private editor: SnowfallEditor;
+  private editor: ShadowEditor;
   private transcript = new Container();
   /** Slot for the wordmark splash: mounted only while the transcript is empty. */
   private splashSlot = new Container();
@@ -261,7 +262,7 @@ export class ShadowApp {
   private readonly liveTools = new LiveToolTracker();
   private readonly opsHudCache: OpsHudCache;
   private stateRev = 0;
-  private cachedSnowfall: { rev: number; tick: number; at: number; state: SnowfallState } | null = null;
+  private cachedLayoutState: { rev: number; tick: number; at: number; state: ShadowLayoutState } | null = null;
 
   private running = false;
   private controller: AbortController | null = null;
@@ -284,7 +285,7 @@ export class ShadowApp {
 
   private queued: string[] = [];
   private promptHistory: string[] = [];
-  /** Start expanded (the Ctrl-O "everything unfolded" state); Ctrl-O still toggles to compact. */
+  /** Start expanded (the Ctrl-O "everything unfolded" state); Ctrl-O toggles to compact. */
   private showAllExpanded = true;
   private dialog: PendingDialog | null = null;
   private dialogHandle: OverlayHandle | null = null;
@@ -439,6 +440,7 @@ export class ShadowApp {
       false,
       undefined,
       buildAltScreenOptions({
+        mouse: process.env.SHADOW_MOUSE === '0' ? false : undefined,
         linkClickOpen: this.opts.cfg.linkClickOpen,
         onRightClickPaste: (text) => {
           if (this.exiting || this.tui.hasOverlay?.()) return;
@@ -448,7 +450,7 @@ export class ShadowApp {
       }),
     );
     this.streamCell.setProseMaxCols(this.opts.cfg.proseMaxCols);
-    this.editor = new SnowfallEditor(this.tui, editorTheme(), () => this.snowfallState(), () => this.terminal.rows);
+    this.editor = new ShadowEditor(this.tui, editorTheme(), () => this.layoutState(), () => this.terminal.rows);
   }
 
   /** All writers follow the shared holder after /fork; standalone mounts use opts.sessionLog. */
@@ -554,20 +556,20 @@ export class ShadowApp {
 
   private bumpState(): void {
     this.stateRev++;
-    this.cachedSnowfall = null;
+    this.cachedLayoutState = null;
   }
 
-  private snowfallState(): SnowfallState {
+  private layoutState(): ShadowLayoutState {
     const now = Date.now();
     if (
-      this.cachedSnowfall &&
-      this.cachedSnowfall.rev === this.stateRev &&
-      this.cachedSnowfall.tick === this.tick &&
-      now - this.cachedSnowfall.at < 16
+      this.cachedLayoutState &&
+      this.cachedLayoutState.rev === this.stateRev &&
+      this.cachedLayoutState.tick === this.tick &&
+      now - this.cachedLayoutState.at < 16
     ) {
-      return this.cachedSnowfall.state;
+      return this.cachedLayoutState.state;
     }
-    const state: SnowfallState = {
+    const state: ShadowLayoutState = {
       ...this.hudState(), version: this.opts.version, workspace: shortPath(this.opts.workspaceRoot),
       tick: this.tick, reducedMotion: !!this.opts.cfg.reducedMotion, bypass: !!this.opts.bypass,
       agents: [...this.subAgents.values()],
@@ -575,7 +577,7 @@ export class ShadowApp {
       effort: this.effort,
       fastMode: Boolean(this.opts.cfg.fastMode),
     };
-    this.cachedSnowfall = { rev: this.stateRev, tick: this.tick, at: now, state };
+    this.cachedLayoutState = { rev: this.stateRev, tick: this.tick, at: now, state };
     return state;
   }
 
@@ -586,7 +588,7 @@ export class ShadowApp {
     this.document.addChild(this.splashSlot);
     this.document.addChild(this.streamCell);
     this.tui.setLayoutRoot(
-      snowfallLayout(this.document, this.editor, () => this.snowfallState(), () => this.terminal.rows).root,
+      shadowLayout(this.document, this.editor, () => this.layoutState(), () => this.terminal.rows).root,
     );
 
     this.editor.onSubmit = (text: string) => this.submit(text);
@@ -779,10 +781,10 @@ export class ShadowApp {
     this.commit(item);
   }
 
-  /** Push an image cell; on terminals without inline pixels, save + open the OS viewer (Ink's fallback). */
+  /** Push an image cell; when fullscreen inline pixels cannot render for this payload/terminal, open OS viewer. */
   private pushImageCell(bytes: string, mediaType: string, alt: string, source: string): void {
     this.pushLine({ kind: 'image', text: '', image: { bytes, mediaType, alt, source } });
-    const saved = tryViewerFallback(bytes, mediaType, alt);
+    const saved = tryViewerFallback(bytes, mediaType, alt, { fullscreen: true });
     if (saved) this.pushLine({ kind: 'info', text: `Image opened in viewer · ${saved}`, color: C.dim });
   }
 
@@ -1454,6 +1456,21 @@ export class ShadowApp {
         }
       }
 
+      // Ctrl+V pastes a clipboard screenshot (if present) or clipboard text into the composer.
+      if (matchesKey(data, 'ctrl+v')) {
+        const visionOff = this.opts.cfg.models?.find((m) => m.model === this.current.model)?.capabilities?.vision === false;
+        void pasteClipboardSmart({
+          attachments: this.imageAttachments,
+          visionExplicitlyOff: visionOff,
+          insertText: (text) => { if (!this.exiting && !this.tui.hasOverlay?.()) this.editor.insertTextAtCursor(text); },
+          pushLine: (p) => this.pushLine(p),
+          pushImageCell: (b, mt, alt, src) => this.pushImageCell(b, mt, alt, src),
+          flash: (msg, ms) => this.tui.flash(msg, ms),
+          requestRender: () => this.tui.requestRender(),
+        });
+        return { consume: true };
+      }
+
       // 4. Ctrl-O toggles folding for the whole transcript.
       if (isCtrlO(data)) {
         this.showAllExpanded = !this.showAllExpanded;
@@ -1711,7 +1728,7 @@ export class ShadowApp {
       const imgs = this.imageAttachments.splice(0);
       const content: ContentBlock[] = [
         ...buildTurnImageBlocks(imgs),
-        { type: 'text', text: taskText || effectiveTask },
+        ...(taskText ? [{ type: 'text' as const, text: taskText }] : []),
       ];
       const userMsg: Message = { role: 'user', content };
       if (this.first) {
@@ -1948,7 +1965,7 @@ export class ShadowApp {
    * and its output. This is the way back into a collapsed run — the transcript shows one row for a
    * burst, and this shows what was in it.
    */
-  private openActivity(): void {
+  private openActivity(focusN?: number): void {
     if (this.activityHandle) {
       this.activityHandle.hide();
       this.activityHandle = null;
@@ -1962,6 +1979,7 @@ export class ShadowApp {
         this.tui.requestRender();
       },
       () => this.terminal.rows,
+      focusN,
     );
     this.activityHandle = this.tui.showOverlay(panel, { anchor: 'bottom-center', width: '100%' });
     this.tui.requestRender();
@@ -2568,9 +2586,11 @@ export class ShadowApp {
         doRole({ opts: this.opts, pushLine: (p) => this.pushLine(p), selectModel: (e) => this.selectModel(e) }, arg);
         return;
       case '/activity':
-      case '/act':
-        this.openActivity();
+      case '/act': {
+        const parsedId = arg ? Number.parseInt(arg.replace(/^#/, ''), 10) : NaN;
+        this.openActivity(Number.isFinite(parsedId) && parsedId > 0 ? parsedId : undefined);
         return;
+      }
       case '/tasks':
         if (arg === 'clear') {
           this.opts.todoList?.write([]);
@@ -2900,44 +2920,15 @@ export class ShadowApp {
         return;
       }
       case '/image': {
-        if (!arg) {
-          const n = this.imageAttachments.length;
-          this.pushLine({
-            text: n
-              ? `  ${n} image(s) queued for the next message. /image clear to drop them.`
-              : '  Usage: /image <path> — attaches an image to your next message (png/jpg/gif/webp).',
-            dimColor: true,
-          });
-          return;
-        }
-        if (/^(clear|none|off)$/i.test(arg)) {
-          this.imageAttachments.length = 0;
-          this.pushLine({ text: '  Image attachments cleared.', dimColor: true });
-          return;
-        }
-        const absImg = isAbsolute(arg) ? arg : resolve(this.opts.workspaceRoot, arg);
-        const mediaType = imageMediaType(absImg);
-        if (!mediaType) {
-          this.pushLine({ kind: 'error', text: `  Unsupported image type: ${arg} (use png/jpg/gif/webp).`, color: C.red });
-          return;
-        }
-        try {
-          const info = statSync(absImg);
-          if (!info.isFile()) {
-            this.pushLine({ kind: 'error', text: `  Not a file: ${absImg}`, color: C.red });
-            return;
-          }
-          if (info.size > MAX_IMAGE_BYTES) {
-            this.pushLine({ kind: 'error', text: `  Image is too large: ${arg} (${(info.size / 1024 / 1024).toFixed(1)} MiB; max 20 MiB).`, color: C.red });
-            return;
-          }
-          const data = readFileSync(absImg).toString('base64');
-          this.imageAttachments.push({ mediaType, data });
-          this.pushImageCell(data, mediaType, basename(absImg), absImg);
-          this.pushLine({ text: `  Attached ${basename(absImg)} (${mediaType}) — sends with your next message.`, color: C.cyan });
-        } catch (e) {
-          this.pushLine({ kind: 'error', text: `  Could not read ${arg}: ${(e as Error).message}`, color: C.red });
-        }
+        const visionOff = this.opts.cfg.models?.find((m) => m.model === this.current.model)?.capabilities?.vision === false;
+        void runImageSlashCommand(arg, {
+          workspaceRoot: this.opts.workspaceRoot,
+          attachments: this.imageAttachments,
+          visionExplicitlyOff: visionOff,
+          pushLine: (p) => this.pushLine(p),
+          pushImageCell: (b, mt, alt, src) => this.pushImageCell(b, mt, alt, src),
+          requestRender: () => this.tui.requestRender(),
+        });
         return;
       }
       case '/init': {
@@ -3033,12 +3024,18 @@ export class ShadowApp {
         }
         return;
       }
-      case '/expand':
+      case '/expand': {
+        const parsedId = arg ? Number.parseInt(arg.replace(/^#/, ''), 10) : NaN;
+        if (Number.isFinite(parsedId) && parsedId > 0) {
+          this.openActivity(parsedId);
+          return;
+        }
         this.showAllExpanded = !this.showAllExpanded;
         this.rebuildRuns();
         this.tui.requestRender();
         this.pushLine({ text: `  ${this.showAllExpanded ? 'expanded — everything unfolded' : 'collapsed — folds back in'}`, dimColor: true });
         return;
+      }
       case '/sessions': void this.openSessionLibrary(arg); return;
       case '/agents': {
         const parts = arg.split(/\s+/).filter(Boolean);
@@ -3752,18 +3749,15 @@ export class ShadowApp {
   private showPiKeybindings(arg: string): void {
     if (arg && arg !== 'show' && arg !== 'list') {
       this.pushLine({
-        text: '  Shadow uses fixed bindings. Custom key maps and /keybindings init: SHADOW_TUI=ink shadow.',
+        text: '  Shadow uses fixed terminal keybindings. Run /keybindings to list them.',
         color: C.yellow,
       });
       return;
     }
     this.pushLine({
       kind: 'system',
-      text: 'pi keybindings',
-      lines: [
-        ...PI_KEYS.map(({ key, action }) => ({ text: `  ${key.padEnd(20)} ${action}`, dimColor: true })),
-        { text: '~/.shadow/keybindings.json is Ink-only. Use SHADOW_TUI=ink shadow for custom maps.', color: C.yellow },
-      ],
+      text: 'shadow keybindings',
+      lines: PI_KEYS.map(({ key, action }) => ({ text: `  ${key.padEnd(20)} ${action}`, dimColor: true })),
     });
   }
 

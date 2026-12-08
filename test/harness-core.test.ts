@@ -305,14 +305,13 @@ test('runtime readiness distinguishes fixed late CLI tools from nonexistent or u
     });
 
     const webPlan = evaluateHarnessRuntimeReadiness(stack, {
-      availableTools: plannedSessionHarnessTools({ offline: false, vision: false }),
+      availableTools: plannedSessionHarnessTools({ offline: false }),
     });
     assert.deepEqual(webPlan.tools.missing, ['agent', 'ghost_tool']);
 
     const cliPlan = evaluateHarnessRuntimeReadiness(stack, {
       availableTools: plannedSessionHarnessTools({
         offline: false,
-        vision: false,
         deferred: CLI_LATE_NATIVE_HARNESS_TOOLS,
       }),
     });
@@ -321,7 +320,6 @@ test('runtime readiness distinguishes fixed late CLI tools from nonexistent or u
     const offlinePlan = evaluateHarnessRuntimeReadiness(stack, {
       availableTools: plannedSessionHarnessTools({
         offline: true,
-        vision: false,
         deferred: CLI_LATE_NATIVE_HARNESS_TOOLS,
       }),
     });
@@ -329,7 +327,6 @@ test('runtime readiness distinguishes fixed late CLI tools from nonexistent or u
 
     const actual = plannedSessionHarnessTools({
       offline: false,
-      vision: false,
       deferred: CLI_LATE_NATIVE_HARNESS_TOOLS,
     });
     assert.throws(

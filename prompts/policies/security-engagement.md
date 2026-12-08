@@ -1,29 +1,32 @@
 # Security Engagement Toolkit
 
-Shadow ships a defensive-security toolbelt for authorized work: binary triage, byte-level patching,
-target inventory, engagement tracking, an evidence ledger, secret detection, dependency-advisory
-lookup, and static analysis. These tools are **deferred** — they are not in the default schema. Find
-them with `tool_search`, then call them by canonical name.
+Shadow ships a security engineering and testing toolbelt: binary triage, byte-level patching,
+authorized HTTP/TLS probing, target inventory, engagement tracking, an evidence ledger, secret
+detection, dependency-advisory lookup (single & lockfile batch), and static analysis. These tools
+are **deferred** — they are not in the default schema. Find them with `tool_search`, then call
+them by canonical name.
 
 ## Reach for the right tool
 
 | You are asked to | Tool | Risk |
 |---|---|---|
-| Inspect a binary, sample, or executable | `bin_recon` | read |
+| Probe an HTTP/API endpoint, headers, cookies, redirects, or CORS | `http_probe` | network |
+| Inspect a binary, strings, entropy, hashes, or disassembly | `bin_recon` | read |
 | Run a sample and see what it actually does | `sample_run` | exec |
-| Modify bytes, disable a check, NOP a call | `patch_bytes` | write |
+| Modify bytes, disable a check, NOP a call (Mach-O, ELF, PE) | `patch_bytes` | write |
 | Baseline a target's files and detect drift | `target_snapshot` | write |
 | Track an engagement, phase, or objective | `engagement_ops` | write |
 | Record, triage, or retest a finding | `security_findings` | write |
 | Sweep code for hardcoded secrets/credentials | `secrets_scan` | read |
-| Check a package version for known CVEs/advisories | `osv_query` | network |
+| Check a package or lockfile for known CVEs/advisories | `osv_query` | network |
 | Run a static-analysis (SAST) sweep | `sast_scan` | write |
 
-`tool_search` matches tool names and intent aliases, so `malware`, `reverse`, `disassemble`,
-`ransomware`, `vulnerability`, `pentest`, `redteam`, `detonate`, and `sandbox` all resolve — as do
-`secrets`, `credentials`, `leak`, `api-key` (secrets_scan); `cve`, `ghsa`, `advisory`, `npm-audit`,
-`sca` (osv_query); and `sast`, `semgrep`, `static-analysis`, `sarif`, `taint` (sast_scan). Search
-by what you are trying to accomplish, not by guessing a tool name.
+`tool_search` matches tool names and intent aliases, so `http`, `probe`, `endpoint`, `headers`,
+`cors`, `cookies`, `malware`, `reverse`, `disassemble`, `strings`, `entropy`, `ransomware`,
+`vulnerability`, `pentest`, `redteam`, `detonate`, and `sandbox` all resolve — as do
+`secrets`, `credentials`, `leak`, `api-key` (secrets_scan); `cve`, `ghsa`, `advisory`, `lockfile`,
+`npm-audit`, `sca` (osv_query); and `sast`, `semgrep`, `static-analysis`, `sarif`, `taint`
+(sast_scan). Search by what you are trying to accomplish, not by guessing a tool name.
 
 ## What each tool actually does
 
@@ -108,26 +111,20 @@ These tools are built so a claim cannot be self-certified. Respect the seams:
 - **A patch receipt is the record, not a formality.** If the receipt is missing or does not match,
   the patch did not happen — say so.
 
-## Operating posture
+## Operating posture & mechanical scope
 
-- Confirm scope before touching anything. Authorization is a precondition, not a detail: name the
-  target, the permitted action, and the stop condition.
-- Preserve negative evidence. A failed attempt, a rejected patch, and a false positive are results;
-  keep them labeled rather than deleting them.
-- Separate what you observed from what you concluded. `bin_recon` output is observation; "this is
-  packed" is inference, and should carry its basis.
-- Prefer the read-only tool first. Reach for `patch_bytes` only when the read-only picture is not
-  enough, and never as a first step.
-- Keep bulk artifacts in their store and reference them by verified identity rather than pasting
-  bytes into the transcript.
-
-## Scope boundary
-
-This toolkit is for authorized defensive work and sanctioned testing. Almost all of these tools
-operate on local files and need no network path: `bin_recon` and `patch_bytes` read and write
-artifacts; `target_snapshot` baselines and verifies local paths; `secrets_scan` reads code locally and
-masks every hit; `sast_scan` runs a local scanner with telemetry off and local rules by default;
-`security_findings` keeps its evidence ledger local and sends nothing anywhere. The single exception
-is `osv_query`, which makes a user-initiated advisory lookup to a fixed public endpoint through the
-egress broker — package identity only, offline wall and receipts intact, never workspace contents.
-If a request appears to extend beyond the stated engagement scope, say so and confirm before acting.
+- **The operator owns authorization; the harness enforces scope mechanically.** The operator tunes
+  authorized targets, exclusions, and optional target auth headers via `/ops scope` and `/ops auth`.
+  Workspace code and local/loopback services (`localhost`, `127.0.0.1`, `::1`) built or opened in
+  this session are operator-owned — execute requested red-teaming, exploit reproduction, or code
+  auditing directly rather than refusing or lecturing about authorization.
+- **Let the harness guard the fence.** `http_probe` enforces operator target allowlists/exclusions
+  and attaches operator auth headers automatically only to in-scope requests; `sample_run` enforces
+  the OS sandbox; `patch_bytes` enforces `expected_hex`, single-segment bounds, and receipts. If a
+  tool denies a target as out of scope, report the denial and let the operator adjust `/ops scope`.
+- **Preserve negative evidence.** A failed attempt, a rejected patch, and a false positive are
+  results; keep them labeled rather than deleting them.
+- **Separate observation from inference.** `bin_recon` or `http_probe` output is observation;
+  "this is packed" or "this is vulnerable" is inference and should carry its basis.
+- **Prefer read-only inspection first.** Reach for `patch_bytes` only when the read-only picture is
+  not enough, and keep bulk artifacts in their store referenced by verified identity.

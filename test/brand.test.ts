@@ -137,34 +137,13 @@ test('the compact mark is a single-width star plus the word shadow', () => {
   assert.ok([...SHADOW_COMPACT].length <= 20, 'the compact mark must stay narrow');
 });
 
-// ── the stale-constant fix ───────────────────────────────────────────────────
+// ── the shared renderer applies the ladder ───────────────────────────────────
 
-test('the layout width constant matches the art it describes', () => {
-  // This is the regression guard for the actual bug: src/tui/layout.ts pinned
-  // `SHADOW_LOGO_WIDTH = 50`, which matched the OLD figlet art while its comment
-  // pointed at the snowflake. fitsWideBanner() then over-reserved by 25 columns
-  // and suppressed the side-by-side layout on terminals that could have held it.
-  //
-  // layout.ts must now derive from the brand module instead of pinning a number.
-  const layout = readFileSync(join(import.meta.dirname, '../src/tui/layout.ts'), 'utf8');
-  assert.ok(
-    !/const SHADOW_LOGO_WIDTH\s*=\s*\d+/.test(layout),
-    'src/tui/layout.ts must not hardcode SHADOW_LOGO_WIDTH to a literal — derive it from src/tui/brand.js',
-  );
-  assert.ok(
-    layout.includes('SHADOW_LOGOTYPE_WIDTH'),
-    'src/tui/layout.ts must take the logo width from the brand module',
-  );
-});
-
-test('the shared renderer applies the ladder, so both shells get three tiers', () => {
-  // renderBrand is the layer both the Ink and pi shells draw through. Applying the
-  // ladder there (rather than in either shell) is what stops one renderer being
-  // left two-tiered — the divergence pattern this whole module exists to end.
+test('the shared renderer applies the ladder, so all narrow terminals degrade cleanly', () => {
   const rows = readFileSync(join(import.meta.dirname, '../src/tui/rows.ts'), 'utf8');
   assert.ok(
     rows.includes('degradeArt('),
-    'src/tui/rows.ts must call degradeArt() so the icon tier is reachable in BOTH shells',
+    'src/tui/rows.ts must call degradeArt() so the icon tier is reachable in narrow terminals',
   );
 });
 
@@ -209,7 +188,7 @@ test('no module restates its own SHADOW art', () => {
   // (figlet block letters) that disagreed with wordmark.ts, so onboarding and the
   // session splash showed different marks. v10 requires ONE brand module, so the
   // consumers that used to draw art must now import it.
-  const offenders = ['src/onboard/ui.ts', 'src/tui.tsx', 'src/app/app.ts'];
+  const offenders = ['src/onboard/ui.ts', 'src/app/app.ts'];
   for (const rel of offenders) {
     const src = readFileSync(join(import.meta.dirname, '..', rel), 'utf8');
     assert.ok(
@@ -228,7 +207,7 @@ test('no module restates its own SHADOW art', () => {
 });
 
 test('the block-letter banner stays centralized in the brand module', () => {
-  const files = ['src/onboard/ui.ts', 'src/tui.tsx', 'src/app/app.ts'];
+  const files = ['src/onboard/ui.ts', 'src/app/app.ts'];
   for (const rel of files) {
     const src = readFileSync(join(import.meta.dirname, '..', rel), 'utf8');
     assert.ok(

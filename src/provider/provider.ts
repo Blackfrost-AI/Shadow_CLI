@@ -219,6 +219,10 @@ export type ToolChoice =
 
 export interface Provider {
   readonly name: string;
+  /** Resolved endpoint base URL when configured (used by privacy-preserving fallback checks). */
+  readonly baseUrl?: string;
+  /** True when explicitly configured as a self-hosted endpoint (blocks silent failover to cloud). */
+  readonly selfHosted?: boolean;
   /**
    * True when this adapter keeps a prompt-cache-stable prefix (system + persisted history) and
    * delivers `systemVolatileSuffix` at the message tail, AFTER the rolling cache breakpoint.

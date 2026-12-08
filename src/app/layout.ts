@@ -12,7 +12,7 @@ import { SubAgentsCell } from './subagents.js';
 import { ToastCell, type Toast } from './toast.js';
 import { bgAnsi, RESET, style } from './ansi.js';
 
-export interface SnowfallState {
+export interface ShadowLayoutState {
   version: string;
   workspace: string;
   providerModel: string;
@@ -59,8 +59,8 @@ function fill(line: string, width: number, background: string): string {
   return bgAnsi(background) + row.replaceAll(RESET, RESET + bgAnsi(background)) + ' '.repeat(Math.max(0, width - visibleWidth(row))) + RESET;
 }
 
-export class SnowfallHeader implements Component {
-  constructor(private state: () => SnowfallState) {}
+export class ShadowHeader implements Component {
+  constructor(private state: () => ShadowLayoutState) {}
   invalidate(): void {}
   render(width: number): string[] {
     const s = this.state();
@@ -74,8 +74,8 @@ export class SnowfallHeader implements Component {
   }
 }
 
-export class SnowfallStatus implements Component {
-  constructor(private state: () => SnowfallState, private now = Date.now) {}
+export class ShadowStatus implements Component {
+  constructor(private state: () => ShadowLayoutState, private now = Date.now) {}
   invalidate(): void {}
   render(width: number): string[] {
     const s = this.state();
@@ -131,10 +131,10 @@ export class SnowfallStatus implements Component {
 
 /** The editor keeps its own cursor/wrapping logic. Crop around its cursor only on short screens,
  * and map mouse coordinates back to those original rows so clicks still edit the visible text. */
-export class SnowfallEditor extends Editor {
+export class ShadowEditor extends Editor {
   private rowMap: number[] = [];
   private shadowAutocomplete: (AutocompleteProvider & { consumeAppliedSubmit?: () => boolean }) | null = null;
-  constructor(tui: TUI, theme: EditorTheme, private getState: () => SnowfallState, private rows: () => number) {
+  constructor(tui: TUI, theme: EditorTheme, private getState: () => ShadowLayoutState, private rows: () => number) {
     super(tui, theme, { paddingX: SPACING.page, autocompleteMaxVisible: 8 });
   }
   override setAutocompleteProvider(provider: AutocompleteProvider): void {
@@ -178,10 +178,10 @@ export class SnowfallEditor extends Editor {
   }
 }
 
-export function snowfallLayout(
+export function shadowLayout(
   document: Component,
   editor: Component,
-  state: () => SnowfallState,
+  state: () => ShadowLayoutState,
   rows?: () => number,
 ): { root: VStack; scroll: ScrollView; agents: SubAgentsCell } {
   const scroll = new ScrollView(document, {
@@ -197,13 +197,13 @@ export function snowfallLayout(
   const toasts = new ToastCell(() => state().toasts);
   const content = (component: Component): Component => centeredRow(component);
   const root = new VStack([
-    { component: content(new SnowfallHeader(state)), basis: 2, shrink: 0, visible: ({ height }) => height >= 10 },
+    { component: content(new ShadowHeader(state)), basis: 2, shrink: 0, visible: ({ height }) => height >= 10 },
     { component: content(scroll), basis: 0, grow: 1, shrink: 1, minSize: 0 },
     { component: content(editor), basis: 'auto', shrink: 0 },
     { component: content(toasts), basis: 'auto', shrink: 0, visible: ({ height }) => height >= 12 },
     { component: content(agents), basis: 'auto', shrink: 0, visible: ({ height }) => height >= 12 },
     { component: content(new Spacer(1)), basis: 1, shrink: 0, visible: ({ height }) => height >= STATUS_SPACER_MIN_ROWS },
-    { component: content(new SnowfallStatus(state)), basis: 1, shrink: 0 },
+    { component: content(new ShadowStatus(state)), basis: 1, shrink: 0 },
   ]);
   return { root, scroll, agents };
 }

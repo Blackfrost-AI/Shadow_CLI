@@ -56,16 +56,18 @@ export function spanToAnsi(span: StyledSpan, theme: ViewportTheme): string {
   const text = span.text;
   if (!text) return '';
   const color = span.color ?? (span.dim ? theme.dim : undefined);
+  const styled = !!(color || span.bg || span.bold || span.italic || span.underline);
   const parts: string[] = [];
-  if (color || span.bg || span.bold || span.italic) parts.push(RESET);
+  if (styled) parts.push(RESET);
   const bg = bgAnsi(span.bg);
   if (bg) parts.push(bg);
   const f = fgAnsi(color);
   if (f) parts.push(f);
   if (span.bold) parts.push('\x1b[1m');
   if (span.italic) parts.push('\x1b[3m');
+  if (span.underline) parts.push('\x1b[4m');
   parts.push(text);
-  if (color || span.bg || span.bold || span.italic) parts.push(RESET);
+  if (styled) parts.push(RESET);
   return parts.join('');
 }
 

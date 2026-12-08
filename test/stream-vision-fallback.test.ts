@@ -41,7 +41,8 @@ test('stripImagesFromBody drops image parts, keeps text, collapses to a string (
   assert.equal(typeof userContent, 'string'); // collapsed
   assert.match(userContent as string, /Loaded image standings\.png/); // text preserved
   assert.match(userContent as string, /image omitted/); // note appended
-  assert.match(userContent as string, /describe_media/); // steer text-only agents to eyes tool
+  assert.match(userContent as string, /no vision support/);
+  assert.doesNotMatch(userContent as string, /describe_media/); // legacy vision plugin removed
   assert.doesNotMatch(userContent as string, /base64|image_url/); // image gone
 });
 

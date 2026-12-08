@@ -1,6 +1,6 @@
 import { normalizeEffort } from '../agent/effort.js';
 import { type AutonomyLevel } from '../safety/permissions.js';
-import { type OutputStyle } from '../styles.js';
+import { type OutputStyle } from '../agent/styles.js';
 import { normalizeThemeName, THEME_NAMES, type CanonicalThemeName } from '../tui/theme.js';
 
 /** Parsed CLI flags for an interactive / one-shot `shadow` run. */
@@ -21,6 +21,8 @@ export interface Flags {
   maxIterations?: number;
   contextBudget?: number;
   maxWallSec?: number;
+  /** --long-horizon: unlimited iterations, no wall-clock ceiling, and extended sub-agent headroom. */
+  longHorizon?: boolean;
   workspace?: string;
   addDir?: string[];
   fast?: boolean;
@@ -42,8 +44,8 @@ export interface Flags {
   planMode?: boolean;
   /** --theme <name>: override the UI color theme for this run. */
   theme?: CanonicalThemeName;
-  /** --renderer <pi|ink>: select the terminal renderer (default pi / fullscreen Shadow). */
-  renderer?: 'pi' | 'ink';
+  /** --renderer <pi>: select the terminal renderer (fullscreen Shadow pi-tui). */
+  renderer?: 'pi';
   /** --web: also mirror this session to a loopback browser console (read-only). */
   web?: boolean;
   /** --web-port N: port for the mirror; 0/absent picks a free one. */
@@ -185,7 +187,11 @@ export function parseArgs(argv: string[]): Flags {
         f.contextBudget = parsePositiveInt('--context-budget', next());
         break;
       case '--max-wall-sec':
-        f.maxWallSec = parsePositiveInt('--max-wall-sec', next());
+        f.maxWallSec = parseNonNegInt('--max-wall-sec', next());
+        break;
+      case '--long-horizon':
+        noInlineValue();
+        f.longHorizon = true;
         break;
       case '--workspace':
         f.workspace = next();
@@ -267,8 +273,7 @@ export function parseArgs(argv: string[]): Flags {
       case '--renderer': {
         const rawRenderer = next().toLowerCase();
         if (rawRenderer === 'pi' || rawRenderer === 'shadow' || rawRenderer === 'fullscreen') f.renderer = 'pi';
-        else if (rawRenderer === 'ink') f.renderer = 'ink';
-        else throw new Error('--renderer must be pi (default) or ink');
+        else throw new Error('--renderer must be pi (or shadow)');
         break;
       }
       case '--plan-mode':

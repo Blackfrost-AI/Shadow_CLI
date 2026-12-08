@@ -15,7 +15,7 @@ import type { MdSpan, MdBlock } from '../util/markdown.js';
 import { segmentTableLine, TABLE_COLLAPSE_THRESHOLD } from '../util/tableStyle.js';
 import { CHART_LANGS, parseChartSpec, renderChart } from '../util/chart.js';
 import type { ChartSpan } from '../util/chart.js';
-import { hyperlink, supportsHyperlinks } from '../util/hyperlinks.js';
+import { hyperlink, splitOsc8Link, supportsHyperlinks } from '../util/hyperlinks.js';
 import { inlineImageEsc, formatBytes, supportsInlineImages } from '../util/termImage.js';
 import { renderBrand, renderToolResult, renderToolChild, renderReasoning, renderToolStack } from './rows.js';
 import type { BannerLine, BrandInfo, ToolInfo, ToolRun } from './rows.js';
@@ -142,6 +142,7 @@ export interface StyledSpan {
   dim?: boolean;
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
 }
 
 /** One terminal row of the flattened transcript. */
@@ -286,7 +287,11 @@ export function wrapSpansWord(spans: StyledSpan[], cols: number): StyledSpan[][]
   // Replaces three near-identical `.slice(0, w - curLen)` loops, all of which cut by CHARACTER and
   // so produced over-wide rows for CJK — the rows Ink then truncated away.
   const emitHardSplit = (sp: StyledSpan, token: string): void => {
-    let rest = token;
+    // Preserve OSC 8 hyperlinks across wrapped line boundaries: split the visible label and
+    // re-wrap every emitted chunk in the same hyperlink instead of letting stripInvisible drop it.
+    const osc = splitOsc8Link(token);
+    let rest = osc ? osc.label : token;
+    const wrapText = (s: string): string => (osc ? hyperlink(s, osc.url) : s);
     while (rest !== '') {
       const room = w - curW;
       if (room <= 0) {
@@ -300,12 +305,12 @@ export function wrapSpansWord(spans: StyledSpan[], cols: number): StyledSpan[][]
           continue;
         }
         const cluster = nextCluster(stripInvisible(rest), 0) || rest.slice(0, 1); // wider than `cols` itself
-        cur.push({ ...sp, text: cluster });
+        cur.push({ ...sp, text: wrapText(cluster) });
         rest = rest.slice(cluster.length + (rest.length - stripInvisible(rest).length));
         flush();
         continue;
       }
-      cur.push({ ...sp, text: head });
+      cur.push({ ...sp, text: wrapText(head) });
       curW += width;
       rest = tail;
       if (rest !== '') flush();
@@ -467,11 +472,9 @@ function mdSpanToStyled(s: MdSpan, theme: ViewportTheme): StyledSpan {
   if (s.code) return { text: s.text, color: theme.cyan, bg: theme.codeBg, italic: s.italic };
   if (s.linkLabel) {
     // When the terminal renders OSC 8 hyperlinks, wrap the label as a real clickable link (the URL
-    // becomes the click target / hover) and DROP the dim " (url)" tail below — no duplication.
-    // Ink passes the raw escape through <Text> unsanitized (see syncOutput's DEC-2026 wrapping), so
-    // embedding it in span text reaches the terminal. The click modifier is the terminal's binding
-    // (⌘ on macOS iTerm2/Terminal, Ctrl on Linux).
-    if (LINKS && s.url) return { text: hyperlink(s.text, s.url), color: theme.cyan, italic: s.italic };
+    // becomes the click target / hover), underline it so clickable links are visibly clear, and
+    // DROP the dim " (url)" tail below — no duplication.
+    if (LINKS && s.url) return { text: hyperlink(s.text, s.url), color: theme.cyan, underline: true, italic: s.italic };
     return { text: s.text, color: theme.cyan, italic: s.italic };
   }
   if (s.link) {
@@ -566,12 +569,15 @@ function blockToLines(
               ? theme.dim
               : theme.fg;
       const deepItalic = block.level === 4 || block.level >= 6;
-      const spans = block.spans.map(s => ({
-        text: s.text,
-        color: hue,
-        bold: true,
-        italic: s.italic || deepItalic,
-      }));
+      const spans = block.spans
+        .filter((s) => !(LINKS && s.link))
+        .map((s) => ({
+          text: LINKS && s.linkLabel && s.url ? hyperlink(s.text, s.url) : s.text,
+          color: s.linkLabel ? theme.cyan : hue,
+          bold: true,
+          underline: !!(LINKS && s.linkLabel && s.url),
+          italic: s.italic || deepItalic,
+        }));
       out.push(...wrapLine(`${keyPrefix}h`, spans, cols));
       if (block.level <= 2) {
         const titleW = Math.min(
@@ -638,11 +644,13 @@ function blockToLines(
       // rendered as ONE run-on line with a doubled space where the paragraph break was. Split on
       // blank lines first, emit a spacer row between paragraphs, and reflow each paragraph
       // independently.
-      const quoteStyle = (s: { text: string; italic?: boolean }): StyledSpan => ({
-        text: s.text,
-        color: theme.dim,
-        italic: s.italic,
-      });
+      const quoteStyle = (s: MdSpan): StyledSpan => {
+        if (LINKS && s.link) return { text: '', color: theme.dim };
+        if (LINKS && s.linkLabel && s.url) {
+          return { text: hyperlink(s.text, s.url), color: theme.cyan, underline: true, italic: s.italic };
+        }
+        return { text: s.text, color: s.linkLabel ? theme.cyan : theme.dim, italic: s.italic };
+      };
       const paragraphs: StyledSpan[][] = [];
       let current: StyledSpan[] = [];
       for (const s of block.spans) {

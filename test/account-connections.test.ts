@@ -5,8 +5,6 @@ import { join } from 'node:path';
 import { isolateHome, assertStoreIsolated } from './helpers/isolateHome.js';
 import type { ModelEntry } from '../src/config.js';
 import type { SwitchHost } from '../src/app/modelSwitch.js';
-import type { SlashCtx } from '../src/tui/slash.js';
-import type { CompletionRequest, ProviderEvent } from '../src/provider/provider.js';
 
 const { home } = isolateHome('account-connections');
 const store = await import('../src/state/globalStore.js');
@@ -26,7 +24,6 @@ const { Context } = await import('../src/agent/context.js');
 const { createAgentSession } = await import('../src/agent/bootstrap.js');
 const { providerDiagnostic } = await import('../src/doctor/provider.js');
 const { INSTALL_DIR } = await import('../src/installDir.js');
-const { runSlashCommand } = await import('../src/tui/slash.js');
 
 const envKeys = ['SHADOW_PROVIDER', 'SHADOW_MODEL', 'SHADOW_BASE_URL', 'SHADOW_PROFILE', 'SHADOW_ALLOW_IMPORT', 'SHADOW_WIRE_API', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'];
 const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
@@ -51,21 +48,6 @@ function fixtureHost(): SwitchHost {
   const context = new Context({ contextBudget: cfg.contextBudget, triggerRatio: cfg.summarizeTriggerRatio, keepLastTurns: cfg.keepLastTurns });
   return { cfg, context, baseContextPolicy: context.policy(), provider: createProvider({ provider: 'mock', model: 'lead' }),
     current: { provider: 'mock', model: 'lead' }, loop: null, isRunning: () => false, pushLine: () => {} };
-}
-
-function slashFixture(cfg: SwitchHost['cfg'], baseUrl?: string) {
-  const output: string[] = [];
-  let flushed!: () => void;
-  const done = new Promise<void>((resolve) => { flushed = resolve; });
-  const ctx: Partial<SlashCtx> = {
-    opts: { cfg } as SlashCtx['opts'], setLine: () => {}, setMenuIndex: () => {},
-    currentRef: { current: { provider: cfg.provider, model: cfg.model } },
-    providerRef: { current: createProvider({ provider: 'mock', model: 'fixture-lead' }) },
-    activeTargetRef: { current: { baseUrl, selfHosted: false } }, asyncCommandRef: { current: false },
-    flushQueueRef: { current: () => flushed() },
-    pushLine: (line) => output.push([line.text, ...(line.lines ?? []).map((row) => row.text)].join('\n')),
-  };
-  return { output, done, ctx, run: (line: string) => runSlashCommand(ctx as SlashCtx, { name: line.split(' ')[0]!, desc: 'fixture' }, line) };
 }
 
 test('account connections have explicit serializable profile identities and reject unknown kinds', () => {
@@ -280,69 +262,4 @@ test('account persistence distinguishes identical models on different accounts a
   assert.equal(cfg.baseUrl, undefined);
   assert.equal(cfg.selfHosted, undefined);
   assert.ok(cfg.models.filter((entry) => entry.connection).every((entry) => !entry.apiKey && !entry.authToken && !entry.credRef));
-});
-
-test('slash model tests use native account providers despite endpoint env overrides without changing the active session', async (t) => {
-  process.env.OPENAI_BASE_URL = 'https://api-override.example.test/v1';
-  process.env.ANTHROPIC_BASE_URL = 'https://anthropic-override.example.test';
-  process.env.OPENAI_API_KEY = 'fixture-environment-key';
-  const requested: string[] = [];
-  const response = async function* (req: CompletionRequest): AsyncIterable<ProviderEvent> {
-    requested.push(req.model);
-    yield { type: 'text', delta: 'fixture response' };
-    yield { type: 'done', stopReason: 'end_turn' };
-  };
-  t.mock.method(ChatGPTProvider.prototype, 'send', response);
-  t.mock.method(ClaudeCodeProvider.prototype, 'send', response);
-  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('fixture probes must not contact a live account'); });
-  for (const entry of [chatEntry(), claudeEntry()]) {
-    const cfg = loadConfig(home, { provider: 'mock', model: 'lead', models: [entry] });
-    const before = JSON.stringify(cfg);
-    const fixture = slashFixture(cfg);
-    fixture.run(`/model test "${entry.label}"`);
-    await fixture.done;
-    assert.match(fixture.output.join('\n'), /Verdict:/);
-    assert.doesNotMatch(fixture.output.join('\n'), /Model test failed|does not match|Remove the custom base URL/);
-    assert.equal(fixture.ctx.asyncCommandRef!.current, false);
-    assert.equal(JSON.stringify(cfg), before, 'testing a preset does not switch or persist the active connection');
-    assert.ok(requested.includes(entry.model));
-  }
-  assert.equal(fetch.mock.callCount(), 0);
-});
-
-test('slash model tests contain invalid account errors before launching or probing and release command state', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('invalid account preset must not probe'); });
-  const entry = { ...chatEntry(), autoModel: true, gguf: '/fixture/never-launch.gguf', baseUrl: 'https://fixture.example.test/v1' };
-  const cfg = loadConfig(home, { provider: 'mock', model: 'lead', models: [entry] });
-  const fixture = slashFixture(cfg);
-  fixture.run(`/model test "${entry.label}"`);
-  await fixture.done;
-  assert.match(fixture.output.join('\n'), /Model test failed: Subscription presets cannot use local model launchers/);
-  assert.doesNotMatch(fixture.output.join('\n'), /running capability probes|Local model failed/);
-  assert.equal(fixture.ctx.asyncCommandRef!.current, false);
-  assert.equal(fetch.mock.callCount(), 0);
-});
-
-test('slash provider status distinguishes matching API presets from the selected subscription account', () => {
-  process.env.OPENAI_API_KEY = 'fixture-environment-key';
-  for (const account of [chatEntry(), claudeEntry()]) {
-    const api: ModelEntry = { label: 'API duplicate', provider: account.provider, model: account.model, baseUrl: account.provider === 'openai' ? 'https://api.openai.com/v1' : undefined, apiKey: 'fixture-inline-key' };
-    const cfg = loadConfig(home, { ...defaultModelPatch(account), lastModel: undefined, models: [api, account] });
-    const fixture = slashFixture(cfg, api.baseUrl);
-    fixture.run('/provider');
-    const output = fixture.output.join('\n');
-    assert.match(output, /auth: subscription connection configured \(sign-in not checked\)/);
-    assert.match(output, account.provider === 'openai' ? /configured credential source: ChatGPT account: fixture-personal/ : /configured credential source: official Claude Code subscription/);
-    assert.doesNotMatch(output, /model-specific key|OPENAI_API_KEY|api key missing|fixture-inline-key|fixture-environment-key/);
-    if (account.provider === 'anthropic') assert.match(output, /endpoint: official Claude Code account service/);
-
-    const recalled = slashFixture({ ...cfg, connection: undefined, lastModel: account.label }, api.baseUrl);
-    recalled.run('/provider');
-    assert.match(recalled.output.join('\n'), /auth: subscription connection configured/);
-
-    const apiFixture = slashFixture({ ...cfg, connection: undefined, lastModel: api.label }, api.baseUrl);
-    apiFixture.run('/provider');
-    assert.match(apiFixture.output.join('\n'), /configured credential source: model-specific key/);
-    assert.doesNotMatch(apiFixture.output.join('\n'), /subscription connection configured/);
-  }
 });

@@ -23,6 +23,17 @@ import { JobStore } from '../../state/jobStore.js';
 import { EvidenceStore } from '../evidence.js';
 import { readEngagement, engagementProblem } from '../../tools/opsDispatch.js';
 import type { OpsToolDeps } from '../../tools/opsTools.js';
+import {
+  buildPresetAuth,
+  clearEngagementAuth,
+  ENGAGEMENT_PRESETS,
+  normalizeScopeRule,
+  readEngagementAuth,
+  renderEngagementAuthSummary,
+  validateAuthHeader,
+  writeEngagementAuth,
+  type OperatorEngagementAuth,
+} from '../engagementAuth.js';
 
 export interface OpsCommandIo {
   workspace: string;
@@ -35,7 +46,7 @@ export interface OpsCommandIo {
 }
 
 const USAGE =
-  'Usage: /ops [status] · graph · pause · resume · stop <intentId> · recover · prove <goalId> --reason <text> · complete · abort';
+  'Usage: /ops [status] · scope [preset|add|remove|exclude|network|local|note|clear] · auth [list|set|clear] · graph · pause · resume · stop <intentId> · recover · prove <goalId> --reason <text> · complete · abort';
 
 /** Open a read/write graph for one command; returns undefined (with a pushed note) when
  *  the DB does not exist yet — a UI path must never CREATE the ops store. */
@@ -67,6 +78,164 @@ function latestRun(g: OpsGraph): ReturnType<OpsGraph['activeRun']> {
   return g.activeRun() ?? g.listRuns().sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
+function ensureBaseAuth(workspace: string): OperatorEngagementAuth {
+  return readEngagementAuth(workspace) ?? {
+    version: 1,
+    preset: 'custom',
+    targets: [workspace.replace(/\/+$/, '') || '/'],
+    exclude: [],
+    allowNetwork: true,
+    allowLocalTargets: true,
+    headers: {},
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function handleScopeSubcommand(rest: string[], io: OpsCommandIo): void {
+  const action = (rest[0] ?? 'show').toLowerCase();
+  const args = rest.slice(1);
+  if (action === 'show' || action === 'status') {
+    for (const line of renderEngagementAuthSummary(readEngagementAuth(io.workspace))) {
+      io.pushLine(line, { system: true });
+    }
+    return;
+  }
+  if (action === 'preset') {
+    const raw = (args[0] ?? '').toLowerCase();
+    const validPresets = ENGAGEMENT_PRESETS.filter((p) => p !== 'custom');
+    if (!validPresets.includes(raw as (typeof validPresets)[number])) {
+      io.pushLine(`Usage: /ops scope preset <${validPresets.join('|')}>`, { error: true });
+      return;
+    }
+    const existing = readEngagementAuth(io.workspace);
+    const next = buildPresetAuth(raw as Exclude<OperatorEngagementAuth['preset'], 'custom'>, io.workspace);
+    if (existing && Object.keys(existing.headers).length > 0) next.headers = { ...existing.headers };
+    writeEngagementAuth(io.workspace, next);
+    for (const line of renderEngagementAuthSummary(next)) io.pushLine(line, { system: true });
+    return;
+  }
+  if (action === 'add' || action === 'exclude') {
+    if (args.length === 0) {
+      io.pushLine(`Usage: /ops scope ${action} <target...> (host, host:port, http(s)://origin[/path], *.domain, IP/CIDR, or /path)`, { error: true });
+      return;
+    }
+    const cur = ensureBaseAuth(io.workspace);
+    const added: string[] = [];
+    const rejected: string[] = [];
+    const list = action === 'add' ? cur.targets : cur.exclude;
+    for (const raw of args) {
+      const norm = normalizeScopeRule(raw);
+      if (!norm) { rejected.push(raw); continue; }
+      if (!list.includes(norm)) { list.push(norm); added.push(norm); }
+    }
+    if (rejected.length) {
+      io.pushLine(`Rejected invalid/blocked target(s): ${rejected.join(', ')}`, { error: true });
+    }
+    if (added.length) {
+      writeEngagementAuth(io.workspace, cur);
+      io.pushLine(`${action === 'add' ? 'Authorized' : 'Excluded'}: ${added.join(', ')}`, { system: true });
+    } else if (!rejected.length) {
+      io.pushLine(`Already present in ${action === 'add' ? 'targets' : 'exclude'}.`, { system: true });
+    }
+    return;
+  }
+  if (action === 'remove' || action === 'rm' || action === 'unexclude') {
+    if (args.length === 0) {
+      io.pushLine(`Usage: /ops scope ${action} <target...>`, { error: true });
+      return;
+    }
+    const cur = readEngagementAuth(io.workspace);
+    if (!cur) { io.pushLine('No engagement scope configured.', { system: true }); return; }
+    const normArgs = new Set(args.map((a) => normalizeScopeRule(a) ?? a.trim()));
+    const key = action === 'unexclude' ? 'exclude' : 'targets';
+    const before = cur[key].length;
+    cur[key] = cur[key].filter((t) => !normArgs.has(t));
+    writeEngagementAuth(io.workspace, cur);
+    io.pushLine(`Removed ${before - cur[key].length} entry(s) from ${key}.`, { system: true });
+    return;
+  }
+  if (action === 'network' || action === 'local') {
+    const val = (args[0] ?? '').toLowerCase();
+    if (val !== 'on' && val !== 'off') {
+      io.pushLine(`Usage: /ops scope ${action} <on|off>`, { error: true });
+      return;
+    }
+    const cur = ensureBaseAuth(io.workspace);
+    if (action === 'network') cur.allowNetwork = val === 'on';
+    else cur.allowLocalTargets = val === 'on';
+    writeEngagementAuth(io.workspace, cur);
+    io.pushLine(`Engagement scope ${action} → ${val}.`, { system: true });
+    return;
+  }
+  if (action === 'note') {
+    const text = args.join(' ').trim();
+    const cur = ensureBaseAuth(io.workspace);
+    cur.notes = text || undefined;
+    writeEngagementAuth(io.workspace, cur);
+    io.pushLine(text ? `Engagement note updated.` : 'Engagement note cleared.', { system: true });
+    return;
+  }
+  if (action === 'clear' || action === 'reset') {
+    const removed = clearEngagementAuth(io.workspace);
+    io.pushLine(removed ? 'Cleared workspace engagement scope and auth headers.' : 'No engagement scope was configured.', { system: true });
+    return;
+  }
+  io.pushLine('Usage: /ops scope [show|preset <name>|add <target...>|remove <target...>|exclude <target...>|unexclude <target...>|network <on|off>|local <on|off>|note <text>|clear]', { error: true });
+}
+
+function handleAuthSubcommand(rest: string[], io: OpsCommandIo): void {
+  const action = (rest[0] ?? 'list').toLowerCase();
+  if (action === 'list' || action === 'show') {
+    const cur = readEngagementAuth(io.workspace);
+    const names = cur ? Object.keys(cur.headers) : [];
+    if (!names.length) {
+      io.pushLine('No engagement auth headers configured. Add one with: /ops auth set <Header-Name> <value>', { system: true });
+      return;
+    }
+    io.pushLine(`Configured engagement auth headers (values masked, attached only to in-scope http_probe requests): ${names.join(', ')}`, { system: true });
+    return;
+  }
+  if (action === 'set') {
+    const headerName = rest[1] ?? '';
+    const headerValue = rest.slice(2).join(' ');
+    if (!headerName || !headerValue) {
+      io.pushLine('Usage: /ops auth set <Header-Name> <value>  (e.g. /ops auth set Authorization Bearer <token>)', { error: true });
+      return;
+    }
+    const v = validateAuthHeader(headerName, headerValue);
+    if (!v.ok) { io.pushLine(v.reason, { error: true }); return; }
+    const cur = ensureBaseAuth(io.workspace);
+    cur.headers[v.name] = v.value;
+    writeEngagementAuth(io.workspace, cur);
+    // NEVER echo the raw secret back to the transcript.
+    io.pushLine(`Saved engagement auth header "${v.name}" (${v.value.length} chars, 0600, masked). Attached automatically on in-scope http_probe calls.`, { system: true });
+    return;
+  }
+  if (action === 'clear' || action === 'remove' || action === 'rm') {
+    const cur = readEngagementAuth(io.workspace);
+    if (!cur || Object.keys(cur.headers).length === 0) {
+      io.pushLine('No engagement auth headers to clear.', { system: true });
+      return;
+    }
+    const target = rest[1];
+    if (target) {
+      if (!(target in cur.headers)) {
+        io.pushLine(`No engagement auth header named "${target}".`, { error: true });
+        return;
+      }
+      delete cur.headers[target];
+      writeEngagementAuth(io.workspace, cur);
+      io.pushLine(`Removed engagement auth header "${target}".`, { system: true });
+      return;
+    }
+    cur.headers = {};
+    writeEngagementAuth(io.workspace, cur);
+    io.pushLine('Cleared all engagement auth headers.', { system: true });
+    return;
+  }
+  io.pushLine('Usage: /ops auth [list|set <Header-Name> <value>|clear [Header-Name]]', { error: true });
+}
+
 /**
  * Run one `/ops <args>` line. Synchronous by construction; never throws.
  */
@@ -75,6 +244,17 @@ export function runOpsCommand(arg: string, io: OpsCommandIo): void {
   const sub = rawSub.toLowerCase();
   if (sub === 'help' || sub === '--help' || sub === '-h' || sub === '?') {
     io.pushLine(USAGE, { system: true });
+    return;
+  }
+  // Operator engagement scope & auth work in ANY workspace immediately, before an ops DB exists.
+  if (sub === 'scope') {
+    try { handleScopeSubcommand(rest, io); }
+    catch (e) { io.pushLine(`ops scope error: ${e instanceof Error ? e.message : String(e)}`, { error: true }); }
+    return;
+  }
+  if (sub === 'auth') {
+    try { handleAuthSubcommand(rest, io); }
+    catch (e) { io.pushLine(`ops auth error: ${e instanceof Error ? e.message : String(e)}`, { error: true }); }
     return;
   }
   let opened: { g: OpsGraph; release: () => void } | undefined;

@@ -8,7 +8,7 @@ import { style } from './ansi.js';
 import { C } from '../tui/theme.js';
 import { digitInput, isKeyChar, printableText } from './overlayInput.js';
 
-interface WorkAction { label: string; command?: string; artifacts?: boolean; job?: boolean; confirm?: boolean }
+interface WorkAction { label: string; command?: string; artifacts?: boolean; job?: boolean; confirm?: boolean; confirmText?: string }
 export function workActions(item: WorkItem): WorkAction[] {
   const actions: WorkAction[] = [];
   if (item.jobId) actions.push({ label: 'Inspect job and acceptance', job: true });
@@ -21,9 +21,21 @@ export function workActions(item: WorkItem): WorkAction[] {
   if (item.type === 'bgshell' && item.status === 'running') actions.push({ label: 'Stop background command', command: `kill ${item.id}` });
   // Watchers are detached by design, so stopping one is a durable-state action, not a signal to
   // this process — it deletes the registration and kills the recorded PID.
-  if (item.type === 'watcher' && item.status === 'running') actions.push({ label: 'Stop watcher (removes it)', command: `kill ${item.id}`, confirm: true });
+  if (item.type === 'watcher' && item.status === 'running') {
+    actions.push({
+      label: 'Stop watcher (removes it)',
+      command: `kill ${item.id}`,
+      confirm: true,
+      confirmText: 'Stopping this watcher removes its registration and terminates the recorded PID.',
+    });
+  }
   if (item.type === 'subagent' && item.retryable && ['failed', 'partial', 'cancelled', 'interrupted', 'completed'].includes(item.status)) {
-    actions.push({ label: 'Retry as a new attempt (may repeat effects)', command: `retry ${item.id} --confirm`, confirm: true });
+    actions.push({
+      label: 'Retry as a new attempt (may repeat effects)',
+      command: `retry ${item.id} --confirm`,
+      confirm: true,
+      confirmText: 'A retry starts new execution and can repeat external effects.',
+    });
   }
   if (item.type === 'subagent' && item.status === 'queued') for (const priority of ['high', 'normal', 'low']) {
     actions.push({ label: `Priority: ${priority}`, command: `priority ${item.id} ${priority}` });
@@ -64,7 +76,11 @@ export class WorkBrowser implements Component {
     let lines: string[];
     let hint = '↑/↓ or number · Enter details · / search · Esc close';
     if (this.confirm) {
-      lines = [this.confirm.label, 'A retry starts new execution and can repeat external effects.', 'Enter to start · Escape to return'];
+      lines = [
+        this.confirm.label,
+        this.confirm.confirmText ?? 'Confirm this action to proceed.',
+        'Enter to confirm · Escape to return',
+      ];
       hint = 'Enter confirm · Esc back';
     } else if (this.actionIndex !== null && item) {
       lines = workActions(item).map((action, i) => i === this.actionIndex ? style.fg(C.accent, `› ${action.label}`) : `  ${action.label}`);
@@ -114,12 +130,15 @@ export class WorkBrowser implements Component {
         if (action?.confirm) this.confirm = action;
         else if (action?.command) { this.message = this.options.command(action.command); this.actionIndex = null; }
       } else if (item) { this.detail = true; this.digits = ''; }
+    } else if (this.confirm) {
+      // Confirm dialog owns the keyboard: ignore navigation/shortcut keys behind it.
+      return;
     } else if (matchesKey(data, 'up') || matchesKey(data, 'down') || isKeyChar(data, 'k') || isKeyChar(data, 'j')) {
       const delta = matchesKey(data, 'up') || isKeyChar(data, 'k') ? -1 : 1;
       if (this.actionIndex !== null && item) this.actionIndex = Math.max(0, Math.min(workActions(item).length - 1, this.actionIndex + delta));
       else if (this.detail) this.offset = Math.max(0, this.offset + delta);
       else { this.index = Math.max(0, Math.min(items.length - 1, this.index + delta)); this.selectedId = items[this.index]?.id; this.digits = ''; }
-    } else if (isKeyChar(data, 'a') && this.detail) this.actionIndex = 0;
+    } else if ((isKeyChar(data, 'a') || isKeyChar(data, 'A')) && item) this.actionIndex = 0;
     else if (isKeyChar(data, '/') && !this.detail) this.searching = true;
     else if (digitInput(data) && !this.detail) {
       this.digits = (this.digits + digitInput(data)!).slice(0, 6);

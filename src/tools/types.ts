@@ -11,6 +11,9 @@ export interface ToolResult<T = unknown> {
   ok: boolean;
   summary: string; // concise, model-facing description of the outcome
   data?: T; // structured payload (tool-specific)
+  /** When true, `summary` already carries the full model-facing (e.g. enveloped) payload;
+   *  the loop will not re-append `JSON.stringify(data)` outside it. */
+  summaryOnly?: boolean;
   // Images to inject into the model's context this turn (e.g. view_image). The loop
   // appends these as ImageBlocks in the tool-result user turn — NOT serialized into the
   // text content (so the base64 never bloats `summary`/`data`). Provider adapters render

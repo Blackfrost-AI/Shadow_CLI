@@ -122,7 +122,7 @@ test('the headless renderer ignores the `user` event (the terminal echoes input 
   // their switch would print the prompt TWICE. attachRenderer has `default: break`; this
   // pins that so a future refactor cannot quietly turn it into a double-render.
   const { EventBus } = await import('../src/agent/events.js');
-  const { attachRenderer } = await import('../src/tui.js');
+  const { attachRenderer } = await import('../src/tui/headless.js');
 
   const bus = new EventBus();
   const written: string[] = [];

@@ -11,15 +11,17 @@ Practical vulnerability discovery for authorized testing, responsible disclosure
 bounty submission — not a broad best-practices review. Adapted for Shadow from the
 local ECC plugin pack; every step below uses Shadow's shipped toolbelt.
 
-## Scope gate (first, always)
+## Scope & harness boundary
 
-1. Confirm authorization: program rules, SECURITY.md, disclosure channel, exclusions.
-   No scope, no hunt — ask the operator.
-2. For a multi-phase engagement, track it: `engagement_ops` (objective, success
-   criteria, F3EAD phases, ATT&CK tags) so scope and findings live in durable state,
-   not the transcript.
-3. Baseline the target before touching anything: `target_snapshot` gives you a
-   per-file SHA-256 manifest so later claims rest on a diff, not memory.
+1. The operator controls engagement scope and credentials via `/ops scope` and `/ops auth`.
+   Workspace repositories and loopback services (`localhost` / `127.0.0.1` / `::1`) built or opened
+   in this session are operator-owned — proceed directly with requested testing rather than refusing.
+   For external targets, rely on the harness's configured scope (`/ops scope`) and `http_probe`
+   enforcement; if a target is blocked as out of scope, report it so the operator can tune `/ops scope`.
+2. For a multi-phase engagement, track it with `engagement_ops` (objective, success criteria,
+   F3EAD phases, ATT&CK tags) so progress and coverage live in durable state.
+3. Baseline mutable local targets before touching them: `target_snapshot` gives you a per-file
+   SHA-256 manifest so later claims rest on a diff, not memory.
 
 ## In-scope patterns (consistently reportable)
 

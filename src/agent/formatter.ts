@@ -34,6 +34,8 @@ export interface FormatterConfig {
   enabled?: boolean; // default true
   /** Extension-like key (".ts" or "ts") → formatter for that extension, or "off" to skip. */
   overrides?: Record<string, FormatterOverride>;
+  /** Permit Prettier to execute workspace JS/TS config files (.prettierrc.js/cjs/mjs, prettier.config.*). Default false. */
+  trustJsConfig?: boolean;
 }
 
 export interface ExecOutcome {
@@ -61,6 +63,7 @@ export type FormatSkipReason =
   | 'outside-workspace' // file not inside the project dir
   | 'not-detected' // no formatter detected and no override applies
   | 'override-off' // an override explicitly disables this extension
+  | 'untrusted-js-config' // prettier JS/TS config present without formatters.trustJsConfig
   | 'binary-missing'; // detected, but the binary is not on PATH
 
 export interface FormatOutcome {
@@ -288,6 +291,16 @@ export function insideProject(projectDir: string, absPath: string): boolean {
   }
 }
 
+const PRETTIER_JS_CONFIG_RE = /^(?:\.prettierrc|prettier\.config)\.(?:[cm]?js|[cm]?ts)$/i;
+
+/** True when the workspace contains an executable JS/TS Prettier config or package.json module pointer. */
+export function hasPrettierJsConfig(fs: DetectFs): boolean {
+  if (fs.readdir().some((n) => PRETTIER_JS_CONFIG_RE.test(n))) return true;
+  const pkg = readJson(fs, 'package.json');
+  // Prettier treats a string `"prettier": "pkg-or-./file.js"` in package.json as a module to require().
+  return typeof pkg?.prettier === 'string' && pkg.prettier.trim().length > 0;
+}
+
 /**
  * Build a formatter runner bound to one project dir. Everything is injectable; the
  * defaults touch only the project dir, PATH, and the detected binary.
@@ -299,6 +312,7 @@ export function createFormatter(opts: CreateFormatterOptions): Formatter {
   const detectFs = opts.detectFs ?? realDetectFs(opts.projectDir);
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const enabled = opts.config?.enabled !== false;
+  const trustJsConfig = opts.config?.trustJsConfig === true;
   const overrides = new Map<string, FormatterOverride>(
     Object.entries(opts.config?.overrides ?? {}).map(([k, v]) => [normalizeOverrideKey(k), v]),
   );
@@ -320,6 +334,9 @@ export function createFormatter(opts: CreateFormatterOptions): Formatter {
       if (override === 'off') return { ran: false, skipped: 'override-off' };
       const spec = override ? specForKind(override) : detectFormatter(opts.projectDir, detectFs);
       if (!spec) return { ran: false, skipped: 'not-detected' };
+      if (spec.kind === 'prettier' && !trustJsConfig && hasPrettierJsConfig(detectFs)) {
+        return { ran: false, skipped: 'untrusted-js-config' };
+      }
 
       const argv = spec.commandFor(absPath);
       if (!which(argv[0]!)) return { ran: false, skipped: 'binary-missing' }; // silent skip

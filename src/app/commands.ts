@@ -8,15 +8,16 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import type { OverlayHandle, Terminal, TuiAltScreen } from '@earendil-works/pi-tui';
 import type { ModelEntry } from '../config.js';
-import type { TuiOpts } from '../tui.js';
+import type { TuiOpts } from '../tui/types.js';
 import { modelEntries } from '../util/modelGroups.js';
 import { cycleEntries, nextCycleEntry } from '../util/modelCycle.js';
 import { resolveEditor } from '../tui/externalEditor.js';
 import { C } from '../tui/theme.js';
+import { parseEditorCommand } from './appHelpers.js';
 import { ChoicePicker } from './picker.js';
 import type { FlattenItem } from '../tui/flatten.js';
 import type { ModelSwitcher } from './modelSwitch.js';
-import type { SnowfallEditor } from './snowfall.js';
+import type { ShadowEditor } from './layout.js';
 
 type PushLine = (partial: Partial<FlattenItem> & { text: string }) => void;
 
@@ -76,7 +77,7 @@ export interface RepoHost {
   opts: TuiOpts;
   terminal: Terminal;
   tui: TuiAltScreen;
-  editor: SnowfallEditor;
+  editor: ShadowEditor;
   /** Live busy check — read at file-choose time, not a snapshot from /repo invocation, so a
    *  turn that starts while the picker is open still blocks the blocking editor spawn. */
   isBusy(): boolean;
@@ -127,11 +128,10 @@ export function openFileInEditor(app: RepoHost, absPath: string): void {
     app.pushLine({ text: '  External editor needs an interactive terminal.', dimColor: true });
     return;
   }
-  // Split $EDITOR into program + fixed args (e.g. "code --wait"); the file is appended as
-  // one literal argv element. No shell is involved.
-  const parts = (resolveEditor() ?? 'vi').trim().split(/\s+/).filter(Boolean);
-  const cmd = parts[0] || 'vi';
-  const args = [...parts.slice(1), absPath];
+  // Split $EDITOR into program + fixed args (preserving quoted paths with spaces); the file is
+  // appended as one literal argv element. No shell is involved.
+  const { bin: cmd, args: baseArgs } = parseEditorCommand(resolveEditor() ?? 'vi');
+  const args = [...baseArgs, absPath];
   try {
     app.tui.stop({ preserveScreen: true });
     const r = spawnSync(cmd, args, { stdio: 'inherit' });

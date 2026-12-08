@@ -37,9 +37,9 @@ export class OpenAIProvider implements Provider {
   readonly promptCaching = true;
   private readonly apiKey: string | undefined;
   private readonly extraHeaders: Record<string, string> | undefined;
-  private readonly baseUrl: string;
+  readonly baseUrl: string;
   private readonly model: string;
-  private readonly selfHosted: boolean;
+  readonly selfHosted: boolean;
   private readonly dashScope: boolean;
   // Per-endpoint stream knobs (P1A-04). A vLLM/SGLang frontier serve sends NO SSE keepalives during
   // prefill, so a big-context Qwen 3.8 Max first-token can exceed the 120s default; `idleTimeoutMs`

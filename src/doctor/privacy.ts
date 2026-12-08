@@ -101,7 +101,6 @@ export interface PrivacyConfigView {
   lastModel?: string;
   /** Set when a profile is active; a profile that declares a model outranks lastModel (P2-11). */
   profile?: { model?: string };
-  vision?: { baseUrl: string };
   hooks?: Record<string, string[] | undefined>;
   statusLine?: string;
   sandbox?: 'auto' | 'off';
@@ -349,21 +348,7 @@ export function buildPrivacyReport(cfg: PrivacyConfigView, env: PrivacyEnv): Pri
       : 'only when you run `shadow plugin add <git-url>` — scrubbed env, receipt journaled (purpose plugin-clone)',
   });
 
-  // (e) Vision endpoint — describe_media POSTs the image bytes (base64) to YOUR configured vision
-  // model. Not registered at all in offline mode.
-  if (cfg.vision?.baseUrl) {
-    const visionLocal = isLocalBaseUrl(cfg.vision.baseUrl);
-    egress.push({
-      name: 'Vision endpoint (describe_media)',
-      target: hostOf(cfg.vision.baseUrl),
-      active: !offline,
-      scope: 'on-tool-use',
-      note: offline ? 'not registered in offline mode' : visionLocal ? 'local endpoint — image bytes stay on your network' : 'uploads image bytes (base64) when the agent describes media',
-    });
-    if (!offline && !visionLocal) warnings.push(`Images passed to describe_media go to ${hostOf(cfg.vision.baseUrl)} (your configured vision endpoint).`);
-  }
-
-  // (f) Repo-id model presets — the FIRST serve downloads the weights from huggingface.co (cached
+  // (e) Repo-id model presets — the FIRST serve downloads the weights from huggingface.co (cached
   // thereafter). A directory target, or a repo id already in the HF cache, never touches the network.
   for (const m of cfg.models ?? []) {
     const repoId = m.mlx && !isMlxDir(m.mlx) ? m.mlx : m.vllm && !isMlxDir(m.vllm) ? m.vllm : undefined;

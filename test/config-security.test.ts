@@ -300,7 +300,7 @@ test('maxIterations:0 with no budget gets a wall-clock backstop injected (never 
       typeof cfg.budget.maxWallClockSec === 'number' && cfg.budget.maxWallClockSec > 0,
       'a wall-clock backstop is injected so "unlimited" can never mean "no cap at all"',
     );
-    assert.equal(cfg.budget.maxWallClockSec, 6 * 60 * 60, 'default backstop remains 6h');
+    assert.equal(cfg.budget.maxWallClockSec, 72 * 60 * 60, 'default backstop is 72h for long-horizon sessions');
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
@@ -360,6 +360,33 @@ test('an explicit budget.maxWallClockSec is never overridden by the backstop inj
       'the explicit ceiling wins — the injection is skipped entirely when maxWallClockSec is set',
     );
   } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('SHADOW_LONG_HORIZON and SHADOW_MAX_WALL_SEC=0 disable the wall-clock ceiling', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'cfgsec8-'));
+  const prevLong = process.env.SHADOW_LONG_HORIZON;
+  const prevWall = process.env.SHADOW_MAX_WALL_SEC;
+  try {
+    process.env.SHADOW_LONG_HORIZON = '1';
+    delete process.env.SHADOW_MAX_WALL_SEC;
+    const cfgLong = loadConfig(ws);
+    assert.equal(cfgLong.maxIterations, 0);
+    assert.equal(cfgLong.budget.maxWallClockSec, undefined);
+    assert.equal(cfgLong.subagentWallClockMinutes, 360);
+
+    delete process.env.SHADOW_LONG_HORIZON;
+    process.env.SHADOW_MAX_WALL_SEC = '0';
+    writeFileSync(join(ws, 'shadow.config.json'), JSON.stringify({ maxIterations: 0 }));
+    const cfgZero = loadConfig(ws);
+    assert.equal(cfgZero.maxIterations, 0);
+    assert.equal(cfgZero.budget.maxWallClockSec, undefined);
+  } finally {
+    if (prevLong === undefined) delete process.env.SHADOW_LONG_HORIZON;
+    else process.env.SHADOW_LONG_HORIZON = prevLong;
+    if (prevWall === undefined) delete process.env.SHADOW_MAX_WALL_SEC;
+    else process.env.SHADOW_MAX_WALL_SEC = prevWall;
     rmSync(ws, { recursive: true, force: true });
   }
 });

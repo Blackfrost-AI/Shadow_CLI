@@ -5,15 +5,15 @@ import { readFileSync } from 'node:fs';
 import { getCapabilities, setCapabilities } from '@earendil-works/pi-tui';
 import { THEME_NAMES } from '../src/tui/theme.js';
 import { FlatCell } from '../src/app/cells.js';
-import { fullscreenImageProtocol } from '../src/util/termImage.js';
+import { canRenderFullscreenInline, fullscreenImageProtocol, hasPngTranscoder } from '../src/util/termImage.js';
 import { fixture, snowfallFixtureState } from './helpers/snowfallTerminal.js';
-import { SnowfallStatus } from '../src/app/snowfall.js';
+import { ShadowStatus } from '../src/app/layout.js';
 import { stripInvisible } from '../src/util/width.js';
 
 test('elapsed status rolls seconds into minutes and hours at the boundaries', () => {
   const state = { ...snowfallFixtureState(), running: true, startedAt: 1000 };
   for (const [elapsed, expected] of [[0, '0s'], [59999, '59s'], [60000, '1m 0s'], [125000, '2m 5s'], [3599999, '59m 59s'], [3600000, '1h 0m 0s']] as const) {
-    const status = new SnowfallStatus(() => state, () => state.startedAt + elapsed);
+    const status = new ShadowStatus(() => state, () => state.startedAt + elapsed);
     for (const width of [80, 120, 200]) {
       assert.ok(stripInvisible(status.render(width)[0]!).includes(`working ${expected}`));
     }
@@ -148,14 +148,20 @@ test('fullscreen scroll, search, semantic prompt jumps, short resize, paste and 
   } finally { if (!f.terminal.stopped) f.tui.stop({ preserveScreen: true }); f.terminal.screen.dispose(); }
 });
 
-test('fullscreen image policy uses managed Kitty PNGs and readable fallbacks', () => {
+test('fullscreen image policy uses managed Kitty graphics (with PNG transcoder) and readable fallbacks', () => {
   for (const name of ['kitty', 'ghostty', 'WezTerm']) {
     assert.equal(fullscreenImageProtocol('image/png', { isTTY: true, env: { TERM_PROGRAM: name } }), 'kitty');
   }
   assert.equal(fullscreenImageProtocol('image/png', { isTTY: true, env: { TERM_PROGRAM: 'iTerm.app' } }), null);
-  assert.equal(fullscreenImageProtocol('image/jpeg', { isTTY: true, env: { TERM_PROGRAM: 'kitty' } }), null);
+  assert.equal(
+    fullscreenImageProtocol('image/jpeg', { isTTY: true, env: { TERM_PROGRAM: 'kitty' } }),
+    hasPngTranscoder() ? 'kitty' : null,
+  );
+  assert.equal(fullscreenImageProtocol('image/tiff', { isTTY: true, env: { TERM_PROGRAM: 'kitty' } }), null);
   assert.equal(fullscreenImageProtocol('image/png', { isTTY: true, env: { TERM_PROGRAM: 'kitty', TMUX: 'yes' } }), null);
   assert.equal(fullscreenImageProtocol('image/png', { isTTY: false, env: { TERM_PROGRAM: 'kitty' } }), null);
+  assert.equal(canRenderFullscreenInline('image/png', 2_000_000, { isTTY: true, env: { TERM_PROGRAM: 'ghostty' } }), false);
+  assert.equal(canRenderFullscreenInline('image/png', 1000, { isTTY: true, env: { TERM_PROGRAM: 'iTerm.app' } }), false);
 });
 
 test('image metadata and malformed base64 cannot inject terminal controls', () => {

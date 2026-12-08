@@ -1,4 +1,4 @@
-import { Editor, isKeyRelease, matchesKey, type Component, type EditorTheme, type TUI } from '@earendil-works/pi-tui';
+import { Editor, isKeyRelease, matchesKey, type Component, type EditorTheme, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from '@earendil-works/pi-tui';
 import { panelRows } from './panel.js';
 import { approvalText } from '../util/approvalText.js';
 
@@ -22,5 +22,8 @@ export class InputPrompt implements Component {
     if (isKeyRelease(data)) return;
     if (matchesKey(data, 'escape')) { this.options.close(); return; }
     this.editor.handleInput(data); this.options.repaint();
+  }
+  handleMouse(_event: TuiMouseEvent): TuiMouseEventResult {
+    return { handled: true };
   }
 }

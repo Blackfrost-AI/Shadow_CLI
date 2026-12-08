@@ -12,9 +12,9 @@
 // construction rather than by convention.
 
 import type { Component } from '@earendil-works/pi-tui';
-import { Image, visibleWidth, truncateToWidth } from '@earendil-works/pi-tui';
+import { Image, setImageTranscoder, visibleWidth, truncateToWidth } from '@earendil-works/pi-tui';
 
-import { flattenItem, type FlattenItem, type ViewportLine } from '../tui/flatten.js';
+import { flattenItem, flattenItemCached, type FlattenItem, type ViewportLine } from '../tui/flatten.js';
 import type { BrandInfo, ToolRun } from '../tui/rows.js';
 import { renderBrand } from '../tui/rows.js';
 import { groupKind, type CollapseKind } from '../tui/toolDisplay.js';
@@ -22,7 +22,10 @@ import { clampTail } from '../tui/streamCommit.js';
 import { PIN_THEME, RESET, bgAnsi, lineToAnsi, style } from './ansi.js';
 import { SPACING } from '../tui/glyphs.js';
 import { approvalText } from '../util/approvalText.js';
-import { formatBytes, fullscreenImageProtocol } from '../util/termImage.js';
+import { canRenderFullscreenInline, formatBytes, transcodeImageToPng } from '../util/termImage.js';
+
+// Enable inline JPEG/GIF/WebP rendering on Kitty-protocol terminals (Ghostty, Kitty, WezTerm).
+setImageTranscoder(transcodeImageToPng);
 
 /** Left/right page margin — floats transcript content off the terminal edges. */
 export const PAGE_MARGIN = SPACING.page;
@@ -99,7 +102,7 @@ export class FlatCell implements Component {
     this.sig = runSig(toolRun);
     // Graphics protocols embed the payload verbatim. Only base64 may cross that boundary;
     // a tool-supplied escape must never terminate the image and become a terminal command.
-    if (item.image && fullscreenImageProtocol(item.image.mediaType) && item.image.bytes.length <= 1_400_000 && /^[A-Za-z0-9+/]+={0,2}$/.test(item.image.bytes)) {
+    if (item.image && canRenderFullscreenInline(item.image.mediaType, item.image.bytes.length) && /^[A-Za-z0-9+/]+={0,2}$/.test(item.image.bytes)) {
       this.image = new Image(item.image.bytes, item.image.mediaType, { fallbackColor: style.dim }, {
         maxWidthCells: 72, maxHeightCells: 20, filename: approvalText(item.image.alt ?? 'image'),
       });
@@ -153,13 +156,20 @@ export class FlatCell implements Component {
     if (this.item.kind === 'image' && this.item.image) {
       const im = this.item.image;
       const label = `[image] ${approvalText(im.alt || 'image')} · ${approvalText(im.mediaType.replace(/^image\//, ''))} ${formatBytes(Buffer.byteLength(im.bytes, 'base64'))}`;
-      const source = im.source ? `  ${approvalText(im.source)}` : '  Use /image <path> to attach a local image.';
+      const source = im.source ? `  ${approvalText(im.source)}` : '  Use /image <path>, /image paste, or Ctrl+V to attach.';
+      this.lines = [
+        { key: `${this.item.id}:img0`, spans: [{ text: label, color: PIN_THEME.dim }] },
+        { key: `${this.item.id}:img1`, spans: [{ text: source, color: PIN_THEME.dim }] },
+      ];
       const lines = ['', style.dim(truncateToWidth(label, width)), style.dim(truncateToWidth(source, width)), ...(this.image?.render(width) ?? [])];
       this.cachedWidth = width;
       this.cachedLines = lines;
       return lines;
     }
-    this.lines = flattenItem(this.item, w, this.collapsed, PIN_THEME, this.continuation, this.foldTables, this.toolRun);
+    this.lines =
+      this.item.kind === 'reasoning'
+        ? flattenItem(this.item, w, this.collapsed, PIN_THEME, this.continuation, this.foldTables, this.toolRun)
+        : flattenItemCached(this.item, w, this.collapsed, PIN_THEME, this.continuation, this.foldTables, this.toolRun);
     const isUser = this.item.kind === 'user';
     const band = isUser ? PIN_THEME.userBg : undefined;
     const pad = ' '.repeat(Math.min(PAGE_MARGIN, Math.max(0, width - 1)));

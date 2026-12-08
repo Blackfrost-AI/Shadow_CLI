@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fuzzyRank, fuzzyScore, isSubsequence, containsCI } from '../src/util/fuzzy.js';
-import { supportsHyperlinks, hyperlink } from '../src/util/hyperlinks.js';
+import { supportsHyperlinks, hyperlink, splitOsc8Link } from '../src/util/hyperlinks.js';
+import { parseInline } from '../src/util/markdown.js';
+import { wrapSpansWord } from '../src/tui/flatten.js';
 import { copyToClipboard, hasClipboard, resolveClipboardBin } from '../src/util/clipboard.js';
 import { categorizeContext, contextSuggestions, blockTokenEstimate } from '../src/tui/contextViz.js';
 import type { Message } from '../src/provider/provider.js';
@@ -29,11 +31,28 @@ test('fuzzyRank drops non-matches and sorts', () => {
 });
 
 // ---- hyperlinks ----
-test('hyperlinks: detection is conservative (no TTY → false)', () => {
+test('hyperlinks: detection covers Ghostty env vars and modern terminals conservatively', () => {
   assert.equal(supportsHyperlinks({ isTTY: false, env: { TERM_PROGRAM: 'iTerm.app' } }), false);
   assert.equal(supportsHyperlinks({ isTTY: true, env: { TERM_PROGRAM: 'iTerm.app' } }), true);
   assert.equal(supportsHyperlinks({ isTTY: true, env: { TERM: 'xterm-256color' } }), false);
   assert.equal(supportsHyperlinks({ isTTY: true, env: { TERM: 'xterm-kitty' } }), true);
+  assert.equal(supportsHyperlinks({ isTTY: true, env: { GHOSTTY_RESOURCES_DIR: '/Applications/Ghostty.app/Contents/Resources/ghostty' } }), true);
+  assert.equal(supportsHyperlinks({ isTTY: true, env: { TERM_PROGRAM: 'WarpTerminal' } }), true);
+  assert.equal(supportsHyperlinks({ isTTY: true, env: { WT_SESSION: '1' } }), true);
+});
+
+test('hyperlinks: bare URLs parse as links and OSC 8 escapes survive hard line wrapping', () => {
+  const spans = parseInline('Check https://example.com/a/very/long/path, and <https://foo.test/x> now.');
+  const urls = spans.filter((s) => s.linkLabel && s.url).map((s) => s.url);
+  assert.deepEqual(urls, ['https://example.com/a/very/long/path', 'https://foo.test/x']);
+
+  const wrapped = wrapSpansWord([{ text: hyperlink('https://example.com/very/long/path', 'https://example.com/very/long/path') }], 16);
+  assert.ok(wrapped.length >= 2, 'long URL wraps onto multiple lines');
+  for (const row of wrapped) {
+    const parsed = splitOsc8Link(row[0]!.text);
+    assert.ok(parsed, 'every wrapped segment keeps its OSC 8 hyperlink');
+    assert.equal(parsed.url, 'https://example.com/very/long/path');
+  }
 });
 
 test('hyperlinks: wrapper emits OSC 8 and strips control chars from url (no injection)', () => {

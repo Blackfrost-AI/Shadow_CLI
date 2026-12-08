@@ -82,7 +82,7 @@ export default tseslint.config(
     // import anywhere else in src/ is a policy bypass, so it fails lint. The broker itself,
     // and the web console's browser-side JS (which runs in the user's tab, not in Shadow's
     // Node process), are exempt.
-    files: ['src/**/*.ts', 'src/**/*.tsx'],
+    files: ['src/**/*.ts'],
     ignores: ['src/safety/egress.ts', 'src/web/ui/**', 'src/web/bundledAssets.ts'],
     rules: {
       'no-restricted-imports': [

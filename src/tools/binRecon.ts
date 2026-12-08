@@ -13,7 +13,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { readFileSync, statSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { RE2JS } from 're2js';
 import { resolveWithin } from '../safety/workspaceJail.js';
@@ -53,6 +53,8 @@ import { fail, ok, type Tool, type ToolResult, type ToolContext } from './types.
 
 const MAX_FILE_BYTES = 512 * 1024 * 1024; // refuse images above 512 MiB
 const MAX_SYMBOL_RESULTS = 500;
+const MAX_STRING_RESULTS = 500;
+const MAX_STRING_SCAN_BYTES = 32 * 1024 * 1024; // cap string scan at 32 MiB
 const MAX_BYTE_WINDOW = 512;
 const MAX_DISASM_INSTRUCTIONS = 256;
 const MAX_OUTPUT_CHARS = 24000;
@@ -68,13 +70,17 @@ const schema = z
       'bytes',
       'va_to_offset',
       'offset_to_va',
+      'hashes',
+      'entropy',
+      'strings',
     ]),
     path: z.string().min(1).max(2000),
     arch: z.string().max(16).optional(),
     va: z.string().max(20).optional(),
     offset: z.number().int().min(0).optional(),
     count: z.number().int().min(1).optional(),
-    filter: z.string().max(500).describe('RE2 regular expression for symbol names; backreferences and lookaround are not supported.').optional(),
+    min_length: z.number().int().min(4).max(64).describe('Minimum string length for action=strings (default 6).').optional(),
+    filter: z.string().max(500).describe('RE2 regular expression for symbol names or extracted strings; backreferences and lookaround are not supported.').optional(),
   })
   .strict();
 
@@ -432,6 +438,178 @@ function reconElfPe(
   }
 }
 
+/** Shannon entropy in bits/byte (0.000..8.000). */
+export function shannonEntropy(buf: Buffer): number {
+  if (buf.length === 0) return 0;
+  const counts = new Uint32Array(256);
+  for (let i = 0; i < buf.length; i++) counts[buf[i]!]! += 1;
+  let h = 0;
+  const n = buf.length;
+  for (let i = 0; i < 256; i++) {
+    const c = counts[i]!;
+    if (c === 0) continue;
+    const p = c / n;
+    h -= p * Math.log2(p);
+  }
+  return Math.round(h * 1000) / 1000;
+}
+
+/** Extract bounded printable ASCII and UTF-16LE strings with file offsets. */
+export function extractBinaryStrings(
+  buf: Buffer,
+  opts: { minLength?: number; limit?: number; filter?: RE2JS } = {},
+): { entries: Array<{ offset: number; encoding: 'ascii' | 'utf16le'; value: string }>; truncated: boolean; scannedBytes: number } {
+  const minLen = opts.minLength ?? 6;
+  const limit = Math.min(opts.limit ?? 200, MAX_STRING_RESULTS);
+  const scanLen = Math.min(buf.length, MAX_STRING_SCAN_BYTES);
+  const entries: Array<{ offset: number; encoding: 'ascii' | 'utf16le'; value: string }> = [];
+  let truncated = buf.length > scanLen;
+  const push = (offset: number, encoding: 'ascii' | 'utf16le', value: string): boolean => {
+    const capped = value.length > 256 ? value.slice(0, 256) : value;
+    if (opts.filter && !opts.filter.test(capped)) return true;
+    if (entries.length >= limit) {
+      truncated = true;
+      return false;
+    }
+    entries.push({ offset, encoding, value: capped });
+    return true;
+  };
+
+  // ASCII scan
+  let runStart = -1;
+  for (let i = 0; i <= scanLen; i++) {
+    const b = i < scanLen ? buf[i]! : 0;
+    const printable = b >= 0x20 && b <= 0x7e;
+    if (printable) {
+      if (runStart < 0) runStart = i;
+    } else if (runStart >= 0) {
+      if (i - runStart >= minLen) {
+        if (!push(runStart, 'ascii', buf.subarray(runStart, i).toString('ascii'))) break;
+      }
+      runStart = -1;
+    }
+  }
+
+  // UTF-16LE scan (Windows PE / firmware strings)
+  if (entries.length < limit) {
+    let uStart = -1;
+    let chars: number[] = [];
+    for (let i = 0; i + 1 < scanLen; i += 2) {
+      const lo = buf[i]!;
+      const hi = buf[i + 1]!;
+      if (hi === 0 && lo >= 0x20 && lo <= 0x7e) {
+        if (uStart < 0) uStart = i;
+        chars.push(lo);
+      } else {
+        if (uStart >= 0 && chars.length >= minLen) {
+          if (!push(uStart, 'utf16le', String.fromCharCode(...chars))) break;
+        }
+        uStart = -1;
+        chars = [];
+      }
+    }
+    if (uStart >= 0 && chars.length >= minLen && entries.length < limit) {
+      push(uStart, 'utf16le', String.fromCharCode(...chars));
+    }
+  }
+
+  return { entries, truncated, scannedBytes: scanLen };
+}
+
+function detectFormat(buf: Buffer): 'macho' | 'elf' | 'pe' | 'unknown' {
+  if (isElf(buf)) return 'elf';
+  if (isPe(buf)) return 'pe';
+  try {
+    layout(buf);
+    return 'macho';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function runUniversalRecon(
+  input: BinReconInput,
+  buf: Buffer,
+  start: number,
+): ToolResult<unknown> {
+  const format = detectFormat(buf);
+  if (input.action === 'hashes') {
+    const data = {
+      path: input.path,
+      format,
+      sizeBytes: buf.length,
+      magicHex: buf.subarray(0, Math.min(16, buf.length)).toString('hex'),
+      md5: createHash('md5').update(buf).digest('hex'),
+      sha1: createHash('sha1').update(buf).digest('hex'),
+      sha256: createHash('sha256').update(buf).digest('hex'),
+    };
+    return ok('bin_recon', 'read', Date.now() - start, clamp(JSON.stringify({ action: 'hashes', ...data }), MAX_OUTPUT_CHARS), data);
+  }
+  if (input.action === 'entropy') {
+    const overall = shannonEntropy(buf);
+    const regions: Array<{ name: string; offset: number; size: number; entropy: number; highEntropy: boolean }> = [];
+    const pushRegion = (name: string, offset: number, size: number) => {
+      if (offset < 0 || size <= 0 || offset >= buf.length) return;
+      const end = Math.min(buf.length, offset + size);
+      const ent = shannonEntropy(buf.subarray(offset, end));
+      regions.push({ name, offset, size: end - offset, entropy: ent, highEntropy: ent >= 7.2 });
+    };
+    try {
+      if (format === 'elf') {
+        const elf = parseElf(buf);
+        for (const s of elf.sections) if (s.size > 0 && s.type !== 8) pushRegion(s.name || `section_${s.index}`, s.offset, s.size);
+      } else if (format === 'pe') {
+        const pe = parsePe(buf);
+        for (const s of pe.sections) if (s.rawDataSize > 0) pushRegion(s.name || `section_${s.index}`, s.rawDataPointer, s.rawDataSize);
+      } else if (format === 'macho') {
+        const parsed = layout(buf);
+        const sl = parsed.kind === 'fat'
+          ? (input.arch ? parsed.slices.find((s) => s.archName === input.arch) : parsed.slices[0]) ?? parsed.slices[0]!
+          : parsed.slice;
+        const info = parseSlice(buf, sl);
+        for (const seg of info.segments) {
+          if (seg.filesize > 0) pushRegion(seg.name, sl.offset + seg.fileoff, seg.filesize);
+        }
+      }
+    } catch {
+      /* fall back to whole-file entropy when format header is malformed */
+    }
+    const highEntropySections = regions.filter((r) => r.highEntropy).map((r) => r.name);
+    const data = {
+      path: input.path,
+      format,
+      sizeBytes: buf.length,
+      overallEntropy: overall,
+      likelyPackedOrEncrypted: overall >= 7.2 || highEntropySections.length > 0,
+      highEntropySections,
+      regions: regions.slice(0, 128),
+    };
+    return ok('bin_recon', 'read', Date.now() - start, clamp(JSON.stringify({ action: 'entropy', ...data }), MAX_OUTPUT_CHARS), data);
+  }
+  // action === 'strings'
+  let re: RE2JS | undefined;
+  if (input.filter) {
+    try {
+      re = RE2JS.compile(input.filter);
+    } catch (e) {
+      return fail('bin_recon', 'read', Date.now() - start, 'bad_filter', `Invalid or unsupported RE2 filter: ${(e as Error).message}`);
+    }
+  }
+  const minLength = input.min_length ?? 6;
+  const scan = extractBinaryStrings(buf, { minLength, limit: input.count ?? 200, filter: re });
+  const data = {
+    path: input.path,
+    format,
+    sizeBytes: buf.length,
+    scannedBytes: scan.scannedBytes,
+    minLength,
+    returned: scan.entries.length,
+    truncated: scan.truncated,
+    strings: scan.entries,
+  };
+  return ok('bin_recon', 'read', Date.now() - start, clamp(JSON.stringify({ action: 'strings', ...data }), MAX_OUTPUT_CHARS), data);
+}
+
 export const binRecon: Tool<BinReconInput> = {
   name: 'bin_recon',
   risk: 'read',
@@ -500,6 +678,9 @@ export const binRecon: Tool<BinReconInput> = {
         );
       }
       buf = readFileSync(resolved);
+      if (input.action === 'hashes' || input.action === 'entropy' || input.action === 'strings') {
+        return runUniversalRecon(input, buf, start);
+      }
       // Non-Mach-O formats take a parallel handler with the same action contract.
       // The Mach-O path below is unchanged.
       if (isElf(buf) || isPe(buf)) {

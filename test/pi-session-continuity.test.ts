@@ -53,20 +53,19 @@ function records(path: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-test('the renderer-neutral catalog advertises implemented pi commands and filters Ink-only rows', () => {
+test('the terminal command catalog advertises implemented Shadow commands and omits retired Ink commands', () => {
   const pi = terminalCommandsFor('pi');
   const names = pi.map((command) => command.name);
 
-  for (const required of ['/fork', '/provider', '/local', '/mcp', '/plugins', '/table', '/team', '/consult']) {
-    assert.ok(names.includes(required), `${required} is advertised by the pi command catalog`);
+  for (const required of ['/fork', '/provider', '/local', '/mcp', '/plugins', '/table', '/team', '/consult', '/image']) {
+    assert.ok(names.includes(required), `${required} is advertised by the Shadow command catalog`);
   }
-  for (const unsupported of ['/vim', '/statusline']) {
-    assert.ok(!names.includes(unsupported), `${unsupported} is omitted from pi autocomplete/help`);
-    const catalogRow = TERMINAL_COMMANDS.find((command) => command.name === unsupported);
-    assert.ok(catalogRow?.renderers.pi.unavailable, `${unsupported} records why pi cannot offer it`);
+  for (const retired of ['/vim', '/statusline']) {
+    assert.ok(!names.includes(retired), `${retired} is omitted from autocomplete/help`);
+    assert.equal(TERMINAL_COMMANDS.find((command) => command.name === retired), undefined, `${retired} was removed with the legacy Ink shell`);
   }
-  assert.equal(new Set(names).size, names.length, 'pi advertises each command once');
-  assert.ok(pi.every((command) => command.renderers.pi.handler), 'every advertised pi row has a handler');
+  assert.equal(new Set(names).size, names.length, 'Shadow advertises each command once');
+  assert.ok(pi.every((command) => command.renderers.pi.handler), 'every advertised row has a handler');
 });
 
 test('a successful model switch publishes the resolved runtime endpoint metadata without network I/O', async (t) => {

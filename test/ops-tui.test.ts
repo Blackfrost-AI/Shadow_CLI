@@ -47,12 +47,10 @@ function setup() {
   };
 }
 
-test('catalog: /ops registered for BOTH renderers with a handler', () => {
+test('catalog: /ops registered in the command catalog with a handler', () => {
   const cmd = findTerminalCommand('/ops');
-  assert.ok(cmd, '/ops must be in the shared catalog');
-  assert.equal(commandHandler(cmd!, 'ink'), 'ops');
-  assert.equal(commandHandler(cmd!, 'pi'), 'ops'); // 'pi' = the Snowfall engine
-  assert.ok(terminalCommandsFor('ink').some((c) => c.name === '/ops'));
+  assert.ok(cmd, '/ops must be in the catalog');
+  assert.equal(commandHandler(cmd!, 'pi'), 'ops');
   assert.ok(terminalCommandsFor('pi').some((c) => c.name === '/ops'));
 });
 

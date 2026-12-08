@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { isolateHome, assertStoreIsolated } from './helpers/isolateHome.js';
 import { HeadlessTerminal } from './helpers/snowfallTerminal.js';
 import { removeFixtureTree } from './helpers/removeFixtureTree.js';
-import type { SnowfallEditor } from '../src/app/snowfall.js';
+import type { ShadowEditor } from '../src/app/layout.js';
 
 const isolated = isolateHome('functionality-ui');
 const { GLOBAL_DIR } = await import('../src/state/globalStore.js');
@@ -37,7 +37,7 @@ test('feature menus preview locally, preserve source controls and launch only th
     bus: new EventBus(), registry: new ToolRegistry(), sessionLog: log, context, system: 'fixture',
     runNativeTool: async (name, input) => { toolCalls.push({ name, input }); return { ok: true, summary: 'Workflow fixture finished', meta: { tool: name, risk: 'read', durationMs: 1 } }; },
     workspaceRoot: root, autonomy: 'manual', bypass: false, offline: true, version: 'test' }, terminal);
-  const inspect = app as unknown as { runSlash(raw: string): void; running: boolean; closePicker(): void; editor: SnowfallEditor };
+  const inspect = app as unknown as { runSlash(raw: string): void; running: boolean; closePicker(): void; editor: ShadowEditor };
   const run = app.run(); const screen = () => terminal.lines().join('\n');
   try {
     inspect.runSlash('/context pin guide.txt'); await terminal.flush();

@@ -49,7 +49,6 @@ export type EgressPurpose =
   | 'model-list' // selected account's authenticated model catalog
   | 'mcp' // MCP Streamable-HTTP connector
   | 'oauth' // opt-in `shadow login codex`
-  | 'vision' // describe_media endpoint
   | 'local-probe' // gguf/mlx/vllm serve health + metadata probes (loopback/LAN)
   | 'update-check' // opt-in daily version check
   | 'update-binary' // `shadow update` binary/manifest download
@@ -59,6 +58,7 @@ export type EgressPurpose =
   | 'plugin-index' // user-configured plugin registry lookup (P3-07; off unless pluginIndexUrl is set)
   | 'plugin-clone' // `shadow plugin add <git-url>` — git child process (broker-bypass), journaled here
   | 'osv' // osv_query tool — package vulnerability lookup (api.osv.dev, user-initiated)
+  | 'http-probe' // http_probe tool — authorized HTTP/API security probing under operator scope
   | 'ops-enrich' // ops network enricher egress (osv-lookup; operator-approved via allow-network engagement scope)
   | 'dispatch'; // caught at the dispatcher layer without a broker purpose
 
@@ -707,7 +707,7 @@ export const EGRESS_DERIVED_ALLOW: readonly string[] = ['duckduckgo.com', '*.duc
 // 'image' deliberately errs toward flagging: it covers BOTH markdown-image fetches from model
 // output AND the operator's `/image <url>` attach flow. Over-flagging an operator-typed URL in
 // enforce mode is a documented convenience trade — allowlisting it is one line.
-const TOOL_PURPOSES: ReadonlySet<string> = new Set(['web', 'search', 'image']);
+const TOOL_PURPOSES: ReadonlySet<string> = new Set(['web', 'search', 'image', 'osv', 'http-probe', 'ops-enrich']);
 
 /** Host-entry match: exact ("example.com") or wildcard ("*.example.com" = any subdomain, NOT the apex). */
 export function hostMatchesEntry(host: string, entry: string): boolean {

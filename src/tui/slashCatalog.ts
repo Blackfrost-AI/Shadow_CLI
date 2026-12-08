@@ -11,7 +11,7 @@ import type { ShadowConfig } from '../config.js';
 import { effortDescription } from '../agent/effort.js';
 import { listLocalModels } from '../local/garage.js';
 import type { RewindableTurn } from '../state/rewind.js';
-import { customStyleNames } from '../styles.js';
+import { customStyleNames } from '../agent/styles.js';
 import { fuzzyRank } from '../util/fuzzy.js';
 import {
   TERMINAL_COMMANDS,
@@ -153,6 +153,8 @@ export const SHARED_ARG_COMPLETIONS: Record<string, ArgProvider> = {
     { value: 'disable', desc: 'Disable a server: /mcp disable <name>' },
   ],
   '/ops': [
+    { value: 'scope', desc: 'Configure operator engagement scope: /ops scope [preset|add|exclude|network|local|clear]' },
+    { value: 'auth', desc: 'Manage masked target auth headers: /ops auth [list|set <Header> <val>|clear]' },
     { value: 'status', desc: 'Show current security ops run status and goals' },
     { value: 'graph', desc: 'Show security ops graph overview' },
     { value: 'pause', desc: 'Pause dispatch of new ops workers' },
@@ -433,8 +435,7 @@ export function classifySlashCommand<TCustom extends CustomCommandLike>(
     const handler = commandHandler(builtin, renderer);
     if (handler) return { kind: 'command', command: builtin, handler, typed, arg };
     const reason =
-      builtin.renderers[renderer].unavailable ??
-      (renderer === 'pi' ? 'Start SHADOW_TUI=ink shadow to use it.' : 'Start SHADOW_TUI=pi shadow to use it.');
+      builtin.renderers[renderer].unavailable ?? 'This command is unavailable in this renderer.';
     return { kind: 'unavailable', command: builtin, reason, typed };
   }
   const lowerTyped = typed.toLowerCase();

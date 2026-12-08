@@ -44,6 +44,8 @@ export interface ProviderOptions {
    *  provider reasoning within the current user turn's tool trajectory (KV-cache friendly);
    *  'last' replays only on the newest qualifying assistant turn; 'none' disables capture+replay. */
   reasoningRoundtrip?: 'turn' | 'last' | 'none';
+  /** Optional bearer refresh callback for long-horizon (>1h) imported OAuth sessions. */
+  refreshApiKey?: (signal?: AbortSignal) => Promise<string | undefined>;
 }
 
 /**
@@ -140,6 +142,7 @@ export function createProvider(opts: ProviderOptions): Provider {
             firstByteTimeoutMs: opts.firstByteTimeoutMs,
             streamRetries: opts.streamRetries,
             reasoningRoundtrip: opts.reasoningRoundtrip,
+            refreshApiKey: opts.refreshApiKey,
           })
         : new OpenAIProvider({
             apiKey: opts.apiKey,

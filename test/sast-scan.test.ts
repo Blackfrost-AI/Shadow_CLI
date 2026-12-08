@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, chmodSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sastScan, __resetSemgrepProbeForTests } from '../src/tools/sastScan.js';
+import { setOfflineMode } from '../src/safety/egress.js';
 import { EvidenceStore } from '../src/security/evidence.js';
 
 function ctxFor(ws: string) {
@@ -151,6 +152,22 @@ test('sast_scan: registry config refused without allowRegistry; allowed with it'
       assert.equal(allowed.data!.registryUsed, true);
     });
   } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('sast_scan: offline mode refuses registry configs even with allowRegistry:true', async () => {
+  const ws = workspace();
+  const { binDir } = installFakeSemgrep(ws);
+  setOfflineMode(true);
+  try {
+    await withPath(binDir, async () => {
+      const res = await sastScan.run({ action: 'scan', config: 'p/security-audit', allowRegistry: true }, ctxFor(ws));
+      assert.equal(res.ok, false);
+      assert.equal(res.error!.code, 'offline');
+    });
+  } finally {
+    setOfflineMode(false);
     rmSync(ws, { recursive: true, force: true });
   }
 });

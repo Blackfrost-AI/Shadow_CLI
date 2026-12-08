@@ -48,17 +48,6 @@ npx tsc -p tsconfig.web.json
 echo "→ embedding web UI (binary has no src/web/ui/ on disk)…"
 node scripts/embed-webui.mjs
 
-# Ink's reconciler only `import('./devtools.js')` when DEV=true (never in production), but the
-# bundler must still resolve the static `import 'react-devtools-core'` inside it. Drop in an empty
-# stub so the build is offline + lean (the real DevTools package never runs in a shipped binary).
-STUB="node_modules/react-devtools-core"
-if [ ! -e "$STUB/index.js" ]; then
-  echo "→ stubbing react-devtools-core (Ink dev-only dep)…"
-  mkdir -p "$STUB"
-  printf '{"name":"react-devtools-core","version":"0.0.0-stub","type":"module","main":"index.js"}\n' > "$STUB/package.json"
-  printf 'export default { connectToDevTools() {} };\nexport function connectToDevTools() {}\n' > "$STUB/index.js"
-fi
-
 TARGET_ARGS=()
 [ -n "$TARGET" ] && TARGET_ARGS=(--target "$TARGET")
 

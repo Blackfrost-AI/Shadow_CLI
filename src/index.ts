@@ -110,12 +110,11 @@ import { recoverOrphanJobsIfPresent } from './state/jobStore.js';
 import { SessionLog } from './state/session.js';
 import { isDumbTerm, queryTerminalBackground, themeForBackground } from './util/themeDetect.js';
 import { normalizeThemeName } from './tui/theme.js';
-import { type OutputStyle } from './styles.js';
+import { type OutputStyle } from './agent/styles.js';
 import type { PrivacyConfigView } from './doctor/privacy.js';
 import { DEV_UNRESTRICTED, resolveUnrestricted } from './buildProfile.js';
 import { unconfinedBanner } from './safety/sandbox.js';
 import { attachRenderer } from './tui/headless.js';
-import { terminalRenderer } from './tui/renderer.js';
 import { INSTALL_DIR } from './installDir.js';
 import { readVersion } from './version.js';
 import { runHookPhase } from './hooks/runner.js';
@@ -230,15 +229,16 @@ function helpText(): string {
     '                       harness + autonomy + context + runtime limits (also SHADOW_PROFILE)',
     '  --harness <id>       use a local harness add-on for this new session (repeatable; also --addon)',
     '  --style <name>       proactive | explanatory | learning | procedural',
-    '  --theme <name>       override UI color theme for this run (snowfall, og, shadow, light, …)',
-    '  --renderer <pi|ink>  terminal renderer: pi (default fullscreen Shadow) or ink (compatibility)',
+    '  --theme <name>       override UI color theme for this run (shadow, og, light, matrix, …)',
+    '  --renderer <pi>      terminal renderer (Shadow fullscreen pi-tui)',
     '  --base-url <url>     override provider base URL (also ANTHROPIC_BASE_URL / OPENAI_BASE_URL)',
     '  --effort <level>     reasoning depth on Claude 4.6+: low | medium | high | xhigh | max  (default high)',
     '  --fast               Anthropic fast mode (premium low-latency; disables extended thinking)',
     '  --max-output-tokens <n>  per-call output cap (raise for verbose "thinking" models)',
-    '  --max-iterations <n>     loop iteration cap (default 25; raise for big multi-file tasks)',
+    '  --max-iterations <n>     loop iteration cap (default 200; 0 = unlimited)',
     '  --context-budget <n>     token budget before summarization (default 100000)',
-    '  --max-wall-sec <n>       wall-clock ceiling in seconds (safety stop for long autonomous runs)',
+    '  --max-wall-sec <n>       wall-clock ceiling in seconds (0 = disable wall-clock stop)',
+    '  --long-horizon           long-horizon coding/CI mode: unlimited iterations, no wall-clock stop, 6h sub-agent headroom',
     '  --workspace <path>   workspace root (default cwd)',
     '  --add-dir <path>     grant read/write to a dir outside the workspace (repeatable; widens jail + sandbox)',
     '  --dry-run            write/exec tools become no-ops that report intent',
@@ -1669,7 +1669,14 @@ async function main(): Promise<void> {
     contextBudget: flags.contextBudget,
     harnesses: flags.harnesses,
   };
-  if (flags.maxWallSec != null) overrides.budget = { maxWallClockSec: flags.maxWallSec };
+  if (flags.longHorizon) {
+    if (flags.maxIterations == null) overrides.maxIterations = 0;
+    overrides.subagentWallClockMinutes = 360;
+    if (flags.maxWallSec == null) overrides.budget = { backstopWallClockSec: 0 };
+  }
+  if (flags.maxWallSec != null) {
+    overrides.budget = flags.maxWallSec === 0 ? { backstopWallClockSec: 0 } : { maxWallClockSec: flags.maxWallSec };
+  }
   // `flags.profile` falls back to SHADOW_PROFILE inside loadConfig (P2-11 named profiles).
   let cfg = loadConfig(cwd, overrides, flags.profile);
 
@@ -2659,13 +2666,8 @@ async function main(): Promise<void> {
     if (bg && themeForBackground(bg) === 'light') cfg.lastTheme = 'light';
   }
   try {
-    // Load the default Pi-TUI directly without importing React/Ink/Yoga (src/tui.tsx); only
-    // dynamically load legacy Ink when explicitly requested via --renderer ink / SHADOW_TUI=ink.
-    const launchTui =
-      terminalRenderer() === 'pi'
-        ? (await import('./app/run.js')).runPiTui
-        : (await import('./tui.js')).runTui;
-    await launchTui({
+    const { runPiTui } = await import('./app/run.js');
+    await runPiTui({
       provider,
       activeBaseUrl: session.startBaseUrl,
       activeSelfHosted: session.startSelfHosted,

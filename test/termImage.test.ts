@@ -51,7 +51,7 @@ test('inlineImageEsc: iTerm2 → OSC 1337 with inline=1, width, name, and inline
     assert.ok(esc, 'iTerm2 is supported → non-null');
     assert.ok(esc!.startsWith('\x1b]1337;File=inline=1;'), 'OSC 1337 inline header');
     assert.ok(esc!.includes('width=40;'), 'cell width set');
-    assert.ok(esc!.includes('name=dot.png;'), 'name set');
+    assert.ok(esc!.includes(`name=${Buffer.from('dot.png').toString('base64')};`), 'base64-encoded name set per iTerm2 OSC 1337 spec');
     assert.ok(esc!.endsWith('\x07'), 'BEL-terminated');
     assert.ok(esc!.includes(PNG.toString('base64')), 'base64 bytes inlined');
   });

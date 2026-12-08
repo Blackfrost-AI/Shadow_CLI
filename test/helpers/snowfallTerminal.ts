@@ -2,7 +2,7 @@ import xterm from '@xterm/headless';
 import { Container, TuiAltScreen } from '@earendil-works/pi-tui';
 import type { Terminal as PiTerminal } from '@earendil-works/pi-tui';
 import { FlatCell, BrandSplash } from '../../src/app/cells.js';
-import { SnowfallEditor, snowfallLayout, type SnowfallState } from '../../src/app/snowfall.js';
+import { ShadowEditor, shadowLayout, type ShadowLayoutState } from '../../src/app/layout.js';
 import { style } from '../../src/app/ansi.js';
 import { applyTheme, C, type CanonicalThemeName } from '../../src/tui/theme.js';
 import { SHADOW_LOGOTYPE } from '../../src/tui/brand.js';
@@ -57,7 +57,7 @@ export class HeadlessTerminal implements PiTerminal {
   }
 }
 
-export const snowfallFixtureState = (): SnowfallState => ({
+export const snowfallFixtureState = (): ShadowLayoutState => ({
   version: '10.0.0', workspace: '~/work/snowfall', providerModel: 'local / frost-coder',
   autonomy: 'auto-read', planMode: false, bypass: false, running: false, startedAt: 0,
   tick: 0, reducedMotion: true, queued: 0, toolLine: null, contextPct: 0.28, costUSD: 0.0123,
@@ -88,11 +88,11 @@ export function fixture(theme: CanonicalThemeName, width: number, height = 36, s
   const state = snowfallFixtureState();
   if (splash) document.addChild(new BrandSplash({ version: state.version, workspace: state.workspace, providerModel: state.providerModel, help: '/help · /model · @ files' }, SHADOW_LOGOTYPE));
   else for (const item of snowfallFixtureItems()) document.addChild(new FlatCell(item, item.kind === 'reasoning'));
-  const editor = new SnowfallEditor(tui, {
+  const editor = new ShadowEditor(tui, {
     borderColor: (text) => style.fg(C.border ?? C.dim, text),
     selectList: { selectedPrefix: style.cyan, selectedText: style.cyan, description: style.dim, scrollInfo: style.dim, noMatch: style.dim },
   }, () => state, () => terminal.rows);
-  const layout = snowfallLayout(document, editor, () => state);
+  const layout = shadowLayout(document, editor, () => state);
   tui.setLayoutRoot(layout.root);
   tui.setFocus(editor);
   tui.start();

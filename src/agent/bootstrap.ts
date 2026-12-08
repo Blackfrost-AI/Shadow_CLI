@@ -39,7 +39,6 @@ import {
   makeSkillManageTool,
   makeRepositoryContextTool,
   makeToolSearch,
-  makeDescribeMediaTool,
   registerBuiltinTools,
 } from '../tools/index.js';
 import { registerMcpServers } from '../mcp/client.js';
@@ -82,7 +81,7 @@ import {
   triggerRatioForBudget,
 } from '../util/contextBudget.js';
 import { makeTodoTool } from '../tools/todo.js';
-import { type OutputStyle } from '../styles.js';
+import { type OutputStyle } from './styles.js';
 import {
   promptCapabilitiesWithout,
   resolveSystem,
@@ -509,7 +508,6 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   const plannedHarnessRuntime = evaluateHarnessRuntimeReadiness(harness, {
     availableTools: plannedSessionHarnessTools({
       offline: !!flags.offline,
-      vision: !!cfg.vision?.baseUrl,
       deferred: opts.deferredHarnessTools,
     }),
   });
@@ -645,25 +643,11 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   // ordinary key leaves the configured base URL in force.
   let resolvedBaseUrl = providerCred.baseUrl ?? configuredBaseUrl;
 
-  // Auto endpoint (`autoModel`): ask the endpoint what it is serving RIGHT NOW and use that id.
-  // A self-hosted box gets restarted with a different model constantly, and a preset naming one id
-  // breaks the moment that changes; this makes the box's current load the source of truth. The
-  // probe also returns the base URL that actually answered, so a URL written without `/v1` is
-  // corrected instead of being a coin flip. Never fatal: an unreachable box keeps the declared id
-  // and reports a real connection error at request time.
-  const auto = await resolveAutoModel(activeModelEntry);
-  if (auto.error && activeModelEntry?.autoModel) {
-    write(lc.yellow(`⚠ ${auto.error}\n`));
-  }
-  if (auto.baseUrl && auto.baseUrl !== resolvedBaseUrl) resolvedBaseUrl = auto.baseUrl;
-  const wireModel = auto.model ?? cfg.model;
-  if (auto.detected && auto.model !== activeModelEntry?.model) {
-    write(lc.gray(`Endpoint serves ${auto.model}${auto.models.length > 1 ? ` (of ${auto.models.length})` : ''}.\n`));
-  }
   // ── Offline Shadow Mode: hard no-cloud, no-web. Requires a LOCAL model (a gguf
   // preset, or a baseUrl whose host is localhost/LAN). Fail fast + friendly when the
-  // active model is a cloud provider — before we spin up anything or touch the network.
-  // (`offline` is read above, before the subscription refresh, so the two cannot disagree.)
+  // active model is a cloud provider — BEFORE resolveAutoModel or anything else can touch
+  // the network. (`offline` is read above, before the subscription refresh, so the two
+  // cannot disagree.)
   // P2-01: arm the egress broker's offline wall (and the dispatcher-layer backstop behind it)
   // BEFORE anything can touch the network — the wall is a hard invariant, not a banner promise.
   setOfflineMode(offline);
@@ -677,6 +661,7 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
       // A repo-id MLX target only counts as local once its weights are CACHED — otherwise the
       // first serve would download from huggingface.co mid-"offline" session.
       mlx: activeModelEntry?.mlx && mlxOfflineReady(activeModelEntry.mlx) ? activeModelEntry.mlx : undefined,
+      vllm: activeModelEntry?.vllm,
       baseUrl: resolvedBaseUrl,
     });
     if (!decision.ok) fail(lc.red(decision.error!) + '\n');
@@ -686,6 +671,19 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     if (!offlineEgressEnforced({ yolo: flags.yolo, noSandbox: flags.noSandbox, unrestricted }, sandboxToolAvailable())) {
       write(lc.yellow('⚠ ' + OFFLINE_UNENFORCED_WARNING) + '\n');
     }
+  }
+
+  // Auto endpoint (`autoModel`): ask the endpoint what it is serving RIGHT NOW and use that id.
+  // Runs AFTER the offline wall is armed so a remote autoModel preset cannot leak an outbound
+  // HTTP probe under `--offline`, while local/LAN autoModel boxes still probe cleanly.
+  const auto = await resolveAutoModel(activeModelEntry);
+  if (auto.error && activeModelEntry?.autoModel) {
+    write(lc.yellow(`⚠ ${auto.error}\n`));
+  }
+  if (auto.baseUrl && auto.baseUrl !== resolvedBaseUrl) resolvedBaseUrl = auto.baseUrl;
+  const wireModel = auto.model ?? cfg.model;
+  if (auto.detected && auto.model !== activeModelEntry?.model) {
+    write(lc.gray(`Endpoint serves ${auto.model}${auto.models.length > 1 ? ` (of ${auto.models.length})` : ''}.\n`));
   }
   // Local endpoints: ALWAYS clamp soft budget to the real server window (or a 32k default).
   // Config contextBudget:128000 on a 32k llama.cpp is a no-op for capacity — without this clamp
@@ -762,6 +760,10 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   // P1A-04: the operator escape hatch beats any per-entry config — a rescue env must apply
   // to a live wedged session without editing config.json. Strict positive-int only; a bogus
   // value is ignored so a typo cannot silently disable the watchdog.
+  const importedSubForRefresh =
+    allowImport && !activeModelEntry?.connection && !local && providerCred.source === 'subscription'
+      ? subProviderFor(startProvider, wireModel)
+      : undefined;
   const providerOptions: ProviderOptions = {
     // P1A-04 knobs + P1A-06 capability block, SHADOW_IDLE_MS env override included (F10-01:
     // one shared helper with the TUI rebuild sites so the contract can't drift between them).
@@ -778,6 +780,18 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     wire: local ? undefined : providerCred.wire,
     selfHosted: startSelfHosted,
     reasoningRoundtrip: cfg.reasoningRoundtrip,
+    ...(importedSubForRefresh
+      ? {
+          refreshApiKey: async (signal?: AbortSignal) => {
+            const res = await ensureFreshSubscriptionCredential(importedSubForRefresh, {
+              nowSec: Math.floor(Date.now() / 1000),
+              signal,
+              allowNetwork: !offline,
+            });
+            return res.refreshed ? res.cred?.token : undefined;
+          },
+        }
+      : {}),
   };
   const provider = createProvider(providerOptions);
   const capabilityTarget = capabilityTargetFromProviderOptions(providerOptions, cfg.activeProfile);
@@ -812,15 +826,9 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     // Offline mode: do NOT register the web tools (web_fetch / web_search). They are simply
     // absent from the registry — the model can't choose what it doesn't have.
     network: !offline,
+    vision: activeModelEntry?.capabilities?.vision !== false,
     watchers,
   }); // M1 tools + M5 web tools (web tools gated off when offline)
-
-  // Shadow's "eyes": register describe_media only when the user configured an OpenAI-compatible
-  // vision endpoint in ~/.shadow. Absent config → the tool isn't offered.
-  // Gated off when offline (it's a network call to the user's own endpoint).
-  if (cfg.vision?.baseUrl && !offline) {
-    registry.register(makeDescribeMediaTool(cfg.vision));
-  }
 
   // M4: project memory (known facts) — load, expose as a tool. The prompt INDEX is rendered
   // LIVE per provider request via `factsProvider` below (11.6.0 B4 — single facts render site),

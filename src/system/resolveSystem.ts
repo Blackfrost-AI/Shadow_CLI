@@ -48,7 +48,6 @@ const PROMPT_REFERENCED_TOOLS: readonly string[] = [
   'enter_plan_mode',
   'mission_update',
   'view_image',
-  'describe_media',
   'tool_search',
   'repository_context',
   'project_checks',

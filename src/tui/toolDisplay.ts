@@ -107,8 +107,6 @@ export function displayToolName(name: string): string {
       return 'Agent';
     case 'ask_user_question':
       return 'Ask';
-    case 'describe_media':
-      return 'See';
     case 'worktree_create':
     case 'worktree_remove':
     case 'worktree_list':

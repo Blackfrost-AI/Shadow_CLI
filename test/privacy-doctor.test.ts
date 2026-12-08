@@ -104,34 +104,6 @@ test('a local model endpoint is offline-eligible and raises no provider egress w
   assert.ok(!r.warnings.some((w) => w.includes('prompts')), 'no cloud-egress warning for a local model');
 });
 
-test('a configured vision endpoint is on-tool-use egress + warning; absent config, no line', () => {
-  const cfg: PrivacyConfigView = {
-    provider: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    vision: { baseUrl: 'https://vision.example.com/v1' },
-  };
-  const r = buildPrivacyReport(cfg, baseEnv());
-  const vision = find(r, 'Vision endpoint');
-  assert.equal(vision.target, 'vision.example.com');
-  assert.equal(vision.active, true);
-  assert.equal(vision.scope, 'on-tool-use');
-  assert.ok(r.warnings.some((w) => w.includes('vision.example.com')), 'warns that images go to the vision host');
-
-  const bare = buildPrivacyReport({ provider: 'openai', baseUrl: 'https://api.openai.com/v1' }, baseEnv());
-  assert.ok(!bare.egress.some((e) => e.name.startsWith('Vision endpoint')), 'no vision line without vision config');
-});
-
-test('a LOCAL vision endpoint is listed but raises no egress warning', () => {
-  const cfg: PrivacyConfigView = {
-    provider: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    vision: { baseUrl: 'http://127.0.0.1:8001/v1' },
-  };
-  const r = buildPrivacyReport(cfg, baseEnv());
-  assert.equal(find(r, 'Vision endpoint').active, true);
-  assert.ok(!r.warnings.some((w) => w.includes('describe_media')), 'local vision endpoint is not a leak warning');
-});
-
 test('an uncached repo-id preset surfaces the first-serve HuggingFace weight download; no repo-id presets, no line', () => {
   // A repo id that cannot exist in the local HF cache — the download line MUST appear.
   const cfg: PrivacyConfigView = {

@@ -475,9 +475,9 @@ test('the activity panel scrolls and closes on esc', () => {
     },
     () => 24,
   );
-  const first = panel.render(80)[0]!;
+  const before = panel.render(80).join('\n');
   panel.handleInput('\x1b[B'); // down
-  assert.notEqual(panel.render(80)[0], first, 'the panel must scroll');
+  assert.notEqual(panel.render(80).join('\n'), before, 'the panel must scroll');
   panel.handleInput('\x1b'); // esc
   assert.ok(closed, 'esc must close the panel');
 });

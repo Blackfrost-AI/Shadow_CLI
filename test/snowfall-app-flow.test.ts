@@ -4,10 +4,10 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { TuiAltScreen } from '@earendil-works/pi-tui';
-import type { TuiOpts } from '../src/tui.js';
+import type { TuiOpts } from '../src/tui/types.js';
 import type { ApprovalGate, ApprovalDecision, ApprovalRequest } from '../src/agent/approval.js';
 import type { Provider, ProviderEvent } from '../src/provider/provider.js';
-import type { SnowfallEditor } from '../src/app/snowfall.js';
+import type { ShadowEditor } from '../src/app/layout.js';
 import type { FlattenItem } from '../src/tui/flatten.js';
 import type { ShadowAutocompleteProvider } from '../src/app/autocomplete.js';
 import type { LoopEvent } from '../src/agent/events.js';
@@ -61,7 +61,7 @@ test('/effort offers completions and a cancelable picker, persists the choice an
     context: new Context({ contextBudget: 32768, triggerRatio: 0.8, keepLastTurns: 4 }),
     system: 'Effort test.', workspaceRoot: root, autonomy: 'manual', bypass: false, offline: true, version: 'test',
   }, terminal);
-  const inspect = app as unknown as { tui: TuiAltScreen; editor: SnowfallEditor; running: boolean; autocomplete: ShadowAutocompleteProvider; runSlash(command: string): void };
+  const inspect = app as unknown as { tui: TuiAltScreen; editor: ShadowEditor; running: boolean; autocomplete: ShadowAutocompleteProvider; runSlash(command: string): void };
   const run = app.run();
   const screen = () => terminal.lines().join('\n');
   try {
@@ -435,7 +435,7 @@ test('production fullscreen shell: commands, queued paste, interrupt, safe overl
   const terminal = new HeadlessTerminal(120, 36);
   const app = new ShadowApp(opts, terminal);
   const inspect = app as unknown as {
-    tui: TuiAltScreen; editor: SnowfallEditor; gate: ApprovalGate;
+    tui: TuiAltScreen; editor: ShadowEditor; gate: ApprovalGate;
     running: boolean; queued: string[]; streamBuf: string; items: Array<{ text: string }>;
   };
   const run = app.run();

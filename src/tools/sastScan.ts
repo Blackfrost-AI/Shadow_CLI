@@ -21,6 +21,8 @@ import { join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { resolveWithin } from '../safety/workspaceJail.js';
+import { isOfflineMode } from '../safety/egress.js';
+import { wrapCommand } from '../safety/sandbox.js';
 import { scrubbedEnv } from '../util/safeEnv.js';
 import { EvidenceStore } from '../security/evidence.js';
 import { clamp } from './util.js';
@@ -156,6 +158,9 @@ export const sastScan: Tool<SastScanInput, SastScanData> = {
         return failNow('config_required', "Provide a local rules path via config (e.g. a semgrep rules YAML/dir). Registry rules (p/...) require allowRegistry:true. 'auto' is intentionally not the default.");
       }
       const registry = isRegistryConfig(config);
+      if (registry && isOfflineMode()) {
+        return failNow('offline', `Offline mode blocks registry config "${config}" (network egress). Provide a local rules path instead.`);
+      }
       if (registry && !input.allowRegistry) {
         return failNow('registry_denied', `Config "${config}" fetches rules from the semgrep registry (network egress). Set allowRegistry:true only with operator authorization, or use a local rules path.`);
       }
@@ -205,7 +210,15 @@ export const sastScan: Tool<SastScanInput, SastScanData> = {
         SEMGREP_ENABLE_VERSION_CHECK: '0',
       });
       const timeoutMs = (input.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000;
-      const res = spawnSync(probe.path, argv, {
+      const wrapped = wrapCommand({
+        command: '',
+        execArgv: [probe.path, ...argv],
+        workspaceRoot: ctx.workspaceRoot,
+        additionalRoots: ctx.additionalRoots,
+        allowNetwork: registry,
+        enabled: true,
+      });
+      const res = spawnSync(wrapped.argv[0]!, wrapped.argv.slice(1), {
         timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: MAX_SARIF_BYTES,
@@ -262,7 +275,7 @@ export const sastScan: Tool<SastScanInput, SastScanData> = {
         metricsOff: true,
       };
       const summary = clamp(JSON.stringify(data), MAX_OUTPUT_CHARS);
-      return ok('sast_scan', 'exec', Date.now() - start, summary, data);
+      return { ...ok('sast_scan', 'exec', Date.now() - start, summary, data), summaryOnly: true };
     } catch (e) {
       return failNow('scan_error', (e as Error).message);
     }

@@ -93,6 +93,23 @@ export class Budget {
     if (Number.isFinite(durationMs) && durationMs > 0) this.startMs += durationMs;
   }
 
+  /** Extend the active wall-clock limit by `addSec` seconds (long-horizon continuation). */
+  extendWallClock(addSec: number): void {
+    if (!Number.isFinite(addSec) || addSec <= 0) return;
+    if (this.limits.maxWallClockSec != null) this.limits.maxWallClockSec += addSec;
+  }
+
+  /** Disable the active wall-clock ceiling for the rest of this turn. */
+  clearWallClock(): void {
+    delete this.limits.maxWallClockSec;
+  }
+
+  /** Extend the iteration limit by `addN` (no-op when already unlimited). */
+  extendIterations(addN: number): void {
+    if (!Number.isFinite(addN) || addN <= 0 || this.limits.maxIterations === 0) return;
+    this.limits.maxIterations += Math.floor(addN);
+  }
+
   /**
    * Re-price against the model actually in use (D5).
    *

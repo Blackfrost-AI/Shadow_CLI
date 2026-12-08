@@ -935,7 +935,7 @@ export function stripImagesFromBody(body: unknown, reason?: string): boolean {
     texts.push(
       reason
         ? `[image omitted — ${reason}]`
-        : '[image omitted — the current model has no vision support; use the describe_media tool to see it]',
+        : '[image omitted — the current model has no vision support]',
     );
     msg.content = texts.join('\n');
     stripped = true;

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v13.0.1-7fb4d8?style=flat-square" alt="Release v13.0.1"></a>
+  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v13.1.0-7fb4d8?style=flat-square" alt="Release v13.1.0"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19.0-3c873a?style=flat-square" alt="Node ≥ 22.19.0">
   <img src="https://img.shields.io/badge/telemetry-zero-2ea043?style=flat-square" alt="Zero telemetry">
   <img src="https://img.shields.io/badge/providers-any-8b949e?style=flat-square" alt="Provider-neutral">
@@ -12,7 +12,7 @@
 
 # Shadow CLI
 
-Current build: **`v13.0.1`** — fixes `/goal` and plan-mode deadlocks (permitting `plans/*.md` writes, normalizing model `plan_write`/`exit_plan_mode` schemas, showing rich plan previews in the approval dialog, making `/plan` & `/goal` live-safe mid-turn, and syncing `/goal clear` + `planMode: false` persistence) on top of the full `v13.0.0` architectural upgrade (`@earendil-works/pi-tui@1.8.0`, 1M self-hosted context auto-scaling with server-governed sampling, KV prefix caching, O(1) in-stream loop breaker, live sub-agent telemetry, patched session deltas, minified `0.11s` binaries, and pure-Shadow branding). Local-first and zero-telemetry throughout; the only network paths are brokered, fixed-endpoint, and identity-only.
+Current build: **`v13.1.0`** — long-horizon coding (`--long-horizon`, `--max-wall-sec 0`, 72h default backstop, 2h foreground shell/consultation ceilings, mid-session OAuth refresh), operator-tunable cybersecurity engagement auth & scope (`/ops scope`, `/ops auth`, authorized `http_probe`, offline `auditor`, OSV lockfile batch scanning, `bin_recon` hashes/entropy/strings, ELF/PE `patch_bytes`), Ghostty OSC 8 clickable links + inline image transcoding + `Ctrl+V` clipboard screenshots, security/sandbox/offline hardening, and 100% pure `pi-tui` Shadow consolidation (retiring legacy Ink/React and `describe_media`, −26k net lines). Local-first and zero-telemetry throughout; the only network paths are brokered, receipted, and policy-gated.
 
 Shadow is a local-first, provider-neutral security, coding, and ML engineering agent. Its built-in
 Security foundation covers investigation, hardening, incident response, defensive automation, secure
@@ -24,6 +24,15 @@ telemetry service.
 **Built for security, coding, and ML engineers who want zero telemetry and full control.** Every
 model call goes to the endpoint *you* configure; every network request is brokered, receipted, and
 can be switched off entirely with `--offline`. Nothing phones home.
+
+## What's new in v13.1.0
+
+- **Long-horizon coding & 6-hour clock fix.** Raised the `maxIterations: 0` default wall-clock backstop from 6h to **72h**; added `--long-horizon` / `SHADOW_LONG_HORIZON=1` (unlimited iterations, no wall-clock stop, 6h sub-agent headroom) and `--max-wall-sec 0` / `SHADOW_MAX_WALL_SEC=0`; raised foreground `run_shell` and consultation ceilings to 2h; added mid-session OAuth token refresh for long imported Codex runs; and surfaced clear wall-clock/budget ceiling diagnostics.
+- **Operator-tunable cybersecurity engagement auth & `http_probe`.** Added `/ops scope` (`local-app`, `lab`, `web-engagement`, `offline-audit` presets, targets, exclusions, network/local toggles) and `/ops auth` (0600 masked target auth headers never echoed into transcripts). Added the deferred `http_probe` tool (raw headers, `Set-Cookie` flag audit, CSP/HSTS/CORS security headers, manual redirects, DNS-pinned `shadowFetch`, automatic in-scope auth attachment, and zero-friction loopback probing for locally built apps even under `--offline`). Fixed offline `auditor` dispatch.
+- **Cyber toolbelt upgrades.** Added OSV lockfile batch scanning (`package-lock.json`, `requirements.txt`, `go.mod`, `Cargo.lock`) via `api.osv.dev/v1/querybatch`, `bin_recon` `hashes`/`entropy`/`strings` (ASCII + UTF-16LE + packing detection), and Mach-O + ELF + PE support in `patch_bytes`.
+- **Ghostty links, inline images, clipboard screenshots & TUI polish.** Fixed OSC 8 clickable hyperlinks across Ghostty/Kitty/WezTerm/Alacritty/Warp/Zed and hard-wrapped lines; auto-linked bare URLs in markdown; wired JPEG/WebP/TIFF→PNG transcoding for inline images with reliable OS viewer fallback; added `/image` and `Ctrl+V` clipboard screenshot paste; retired the overlapping legacy vision plugin (`describe_media`) in favor of native multimodal API vision; and framed `ActivityPanel` + fixed `/activity <id>`, picker clicks, dialogs, and work browser polish.
+- **Security, sandbox & offline hardening.** Made `formatters` global-only and blocked untrusted Prettier JS/TS configs; masked secret files in all `bwrap` sandbox modes and expanded macOS Seatbelt realpaths; armed the offline wall before `resolveAutoModel`; kept local `--base-url` fallback isolated from cloud providers; sandboxed `semgrep`; fixed multi-line private-key detection in `secrets_scan`; and quarantined `osv`/`ops-enrich`/`http-probe` under `egress.mode='enforce'`.
+- **Pure `pi-tui` Shadow consolidation.** Consolidated to a single `main` branch, removed the legacy Ink/React renderer (`ink`, `react`, `@types/react`, `ink-testing-library` and 40 dead source files / 60 legacy test files, −26k net lines), and renamed internal layout symbols to Shadow.
 
 ## What's new in v13.0.1
 
@@ -107,7 +116,7 @@ The public installers download standalone binaries and verify their signed check
 pinned public key) before anything is placed on your PATH.
 
 Shadow's website and installers are at [blackfrostai.com/shadow](https://blackfrostai.com/shadow).
-The latest signed binary release is [v13.0.1](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v13.0.1).
+The latest signed binary release is [v13.1.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v13.1.0).
 Existing standalone installations can upgrade with `shadow update`.
 
 macOS / Linux:

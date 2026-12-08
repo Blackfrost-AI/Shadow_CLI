@@ -14,7 +14,6 @@ import {
 } from '../src/state/sessionState.js';
 import { listResumableSessions } from '../src/state/resume.js';
 import { recordSessionHarnessBinding } from '../src/state/sessionHarnessBinding.js';
-import { findSlashCommand, runSlashCommand, type SlashCtx } from '../src/tui/slash.js';
 
 const contextOptions = { contextBudget: 10_000, triggerRatio: 0.75, keepLastTurns: 4 };
 
@@ -67,34 +66,7 @@ test('in-process harness boundary requires exact ordered identities and handles 
   assert.match(message ?? '', /exact version and digest/);
 });
 
-test('Ink /resume refuses a saved context from a different harness before mutating live state', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'shadow-ink-resume-harness-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const { pick, bindingsDir } = seedSession(root, harness('target', 'target-stack'));
-  const output: string[] = [];
-  let loaded = false;
-  const ctx: Partial<SlashCtx> = {
-    setLine: () => {},
-    setMenuIndex: () => {},
-    pushLine: (line) => output.push(line.text),
-    runningRef: { current: false },
-    opts: {
-      workspaceRoot: root,
-      cfg: contextOptions,
-      harness: harness('active', 'active-stack'),
-      harnessBindingsDir: bindingsDir,
-    } as unknown as SlashCtx['opts'],
-    context: { loadState: () => { loaded = true; } } as unknown as SlashCtx['context'],
-  };
-
-  runSlashCommand(ctx as SlashCtx, findSlashCommand('/resume')!, `/resume ${pick.id}`);
-
-  assert.equal(loaded, false);
-  assert.match(output.join('\n'), /Cannot resume in this process/);
-  assert.match(output.join('\n'), new RegExp(`shadow resume ${pick.id}`));
-});
-
-test('Snowfall /resume refuses a saved context from a different harness before adopting its log', (t) => {
+test('Shadow /resume refuses a saved context from a different harness before adopting its log', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'shadow-snowfall-resume-harness-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const { pick, bindingsDir } = seedSession(root, harness('target', 'target-stack'));

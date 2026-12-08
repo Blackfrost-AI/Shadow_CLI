@@ -18,7 +18,7 @@ async function captureHeadless(
   emit: (bus: { emit: (e: Record<string, unknown>) => void }) => void,
 ): Promise<string> {
   const { EventBus } = await import('../src/agent/events.js');
-  const { attachRenderer } = await import('../src/tui.js');
+  const { attachRenderer } = await import('../src/tui/headless.js');
   const bus = new EventBus();
   const written: string[] = [];
   const realWrite = process.stdout.write.bind(process.stdout);

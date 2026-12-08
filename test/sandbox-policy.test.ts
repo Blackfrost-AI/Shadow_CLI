@@ -13,14 +13,10 @@ import {
   untrustedSandboxPolicy,
   writableRoots,
 } from '../src/safety/sandboxPolicy.js';
-import {
-  applyEscalation,
-  createEscalationState,
-  looksLikeSandboxDenial,
-  recordDecline,
-  sandboxDenial,
-  validateEscalation,
-} from '../src/safety/escalation.js';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { secretDenyBwrapFlags } from '../src/safety/sandbox.js';
 
 test('the ladder is strictly widening and complete', () => {
   assert.deepEqual([...SANDBOX_MODES], ['read-only', 'workspace-write', 'danger-full-access']);
@@ -78,71 +74,17 @@ test('describeSandboxPolicy never claims confinement that is not there', () => {
   assert.match(describeSandboxPolicy(resolveSandboxPolicy({ mode: 'read-only', workspaceRoot: '/tmp/ws' })), /NOT writable/);
 });
 
-test('escalation must move exactly one rung', () => {
-  const s = createEscalationState('read-only');
-  assert.deepEqual(validateEscalation(s, { from: 'read-only', to: 'workspace-write', reason: 'need to write' }), {
-    ok: true,
-  });
-  const skipped = validateEscalation(s, { from: 'read-only', to: 'danger-full-access', reason: 'just let me' });
-  assert.equal(skipped.ok, false);
-  assert.match(skipped.ok === false ? skipped.reason : '', /exactly one rung/);
-});
-
-test('escalation rejects a stale "from"', () => {
-  const s = createEscalationState('workspace-write');
-  const r = validateEscalation(s, { from: 'read-only', to: 'workspace-write', reason: 'x' });
-  assert.equal(r.ok, false);
-});
-
-test('a declined rung is not re-prompted', () => {
-  let s = createEscalationState('read-only');
-  s = recordDecline(s, 'workspace-write');
-  const r = validateEscalation(s, { from: 'read-only', to: 'workspace-write', reason: 'again' });
-  assert.equal(r.ok, false);
-  assert.match(r.ok === false ? r.reason : '', /already declined/);
-});
-
-test('applyEscalation moves the mode without clearing declined history', () => {
-  let s = createEscalationState('read-only');
-  s = recordDecline(s, 'workspace-write');
-  const s2 = applyEscalation(s, { from: 'read-only', to: 'workspace-write', reason: 'ok' });
-  assert.equal(s2.mode, 'workspace-write');
-  assert.ok(s2.declined.has('workspace-write'), 'declined history must survive an escalation');
-});
-
-test('nothing escalates past the top of the ladder', () => {
-  const s = createEscalationState('danger-full-access');
-  const r = validateEscalation(s, { from: 'danger-full-access', to: 'danger-full-access', reason: 'x' });
-  assert.equal(r.ok, false);
-  assert.match(r.ok === false ? r.reason : '', /widest mode/);
-});
-
-test('a denial tells the model the mode, the policy, and the next rung', () => {
-  const res = sandboxDenial(resolveSandboxPolicy({ mode: 'read-only', workspaceRoot: '/tmp/ws' }), 'write failed');
-  assert.equal(res.ok, false);
-  assert.equal(res.error?.code, 'sandbox_denied');
-  assert.match(res.summary, /read-only/, 'must name the mode it ran under');
-  assert.match(res.summary, /workspace-write/, 'must name the next rung');
-  assert.match(res.summary, /confinement working as intended/, 'must not read as a bug');
-  assert.equal(res.error?.recoverable, true);
-});
-
-test('a denial at the top rung is not recoverable', () => {
-  const res = sandboxDenial(resolveSandboxPolicy({ mode: 'danger-full-access', workspaceRoot: '/tmp/ws' }), 'x');
-  assert.equal(res.error?.recoverable, false);
-});
-
-test('a denial after a decline says so instead of inviting another prompt', () => {
-  const res = sandboxDenial(resolveSandboxPolicy({ mode: 'read-only', workspaceRoot: '/tmp/ws' }), 'x', {
-    declined: new Set(['workspace-write' as const]),
-  });
-  assert.match(res.summary, /already declined/);
-  assert.equal(res.error?.recoverable, false);
-});
-
-test('denial detection recognises real confinement errors but not ordinary failures', () => {
-  assert.ok(looksLikeSandboxDenial('bash: /tmp/x: Operation not permitted'));
-  assert.ok(looksLikeSandboxDenial('touch: /ws/f: Read-only file system'));
-  assert.ok(!looksLikeSandboxDenial('bash: command not found: nope'));
-  assert.ok(!looksLikeSandboxDenial(''));
+test('secretDenyBwrapFlags masks directories with --tmpfs and regular files with --ro-bind /dev/null', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sbx-mask-'));
+  try {
+    const credDir = join(dir, '.ssh');
+    const credFile = join(dir, '.netrc');
+    const missing = join(dir, '.missing');
+    mkdirSync(credDir);
+    writeFileSync(credFile, 'machine example.com password secret\n');
+    const flags = secretDenyBwrapFlags([credDir, credFile, missing]);
+    assert.deepEqual(flags, ['--tmpfs', credDir, '--ro-bind', '/dev/null', credFile]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

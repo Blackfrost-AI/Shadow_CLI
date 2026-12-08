@@ -48,7 +48,6 @@ export const SHARED_SESSION_HARNESS_TOOLS = Object.freeze([
  */
 export function plannedSessionHarnessTools(options: {
   offline: boolean;
-  vision: boolean;
   deferred?: readonly string[];
 }): Set<string> {
   const names = new Set<string>([
@@ -58,7 +57,6 @@ export function plannedSessionHarnessTools(options: {
   if (!options.offline) {
     names.add('web_fetch');
     names.add('web_search');
-    if (options.vision) names.add('describe_media');
   }
   return names;
 }

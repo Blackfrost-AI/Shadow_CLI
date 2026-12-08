@@ -11,6 +11,7 @@ import type { ShadowConfig } from '../config.js';
 import { runHooks, runHookPhase, combineHookContexts } from '../hooks/runner.js';
 import { diagnosticsNoteFor } from './diagnostics.js';
 import { runtimeContextBlock } from './runtimeContext.js';
+import { readEngagementAuth, renderEngagementAuthPromptBlock } from '../security/engagementAuth.js';
 import type { SandboxMode } from '../safety/sandboxPolicy.js';
 import { getLspService, lspNoteFor } from './lsp/index.js';
 import type { LspServiceConfig } from './lsp/service.js';
@@ -174,6 +175,9 @@ export interface LoopDeps {
   sessionName?: string;
   models?: ModelEntry[];
   fallbackModel?: string;
+  /** Resolved endpoint baseUrl / selfHosted flag for privacy-safe fallback checks. */
+  baseUrl?: string;
+  selfHosted?: boolean;
   /** Activate a fallback's complete entry (provider, endpoint and credentials), not just its id. */
   resolveFallback?: (entry: ModelEntry, signal?: AbortSignal) => Promise<{ provider: Provider; model: string }>;
   parallelTools?: boolean;
@@ -723,16 +727,25 @@ export class AgentLoop {
    * writes; a model told confinement is waived stops assuming a boundary it does not have.
    */
   private runtimeContext(): string {
-    if (!this.deps.sandboxMode) return '';
-    return runtimeContextBlock({
-      workspaceRoot: this.deps.workspaceRoot,
-      sandboxMode: this.deps.sandboxMode,
-      // undefined = explicit waiver; false = requested but no backend; true = really confined.
-      confinementEnforced: this.deps.shellConfined,
-      additionalRoots: this.deps.additionalRoots,
-      offline: this.deps.offline,
-      sessionName: this.deps.sessionName,
-    });
+    const blocks: string[] = [];
+    if (this.deps.sandboxMode) {
+      blocks.push(
+        runtimeContextBlock({
+          workspaceRoot: this.deps.workspaceRoot,
+          sandboxMode: this.deps.sandboxMode,
+          // undefined = explicit waiver; false = requested but no backend; true = really confined.
+          confinementEnforced: this.deps.shellConfined,
+          additionalRoots: this.deps.additionalRoots,
+          offline: this.deps.offline,
+          sessionName: this.deps.sessionName,
+        }),
+      );
+    }
+    if (!this.deps.nestedAgent) {
+      const authBlock = renderEngagementAuthPromptBlock(readEngagementAuth(this.deps.workspaceRoot));
+      if (authBlock) blocks.push(authBlock);
+    }
+    return blocks.join('\n\n');
   }
 
   private async maybeCompact(
@@ -871,7 +884,29 @@ export class AgentLoop {
       }
 
       const stop = budget.check(this.now());
-      if (stop) return this.stop(stop, finalAnswer);
+      if (stop) {
+        if (!this.deps.nestedAgent) {
+          const snap = budget.snapshot(this.now());
+          const axis = stop === 'budget' ? budget.spendingAxis(this.now()) : undefined;
+          const elapsedMin = Math.round(snap.elapsedSec / 60);
+          const elapsedText = elapsedMin >= 60 ? `${Math.floor(elapsedMin / 60)}h ${elapsedMin % 60}m` : `${Math.round(snap.elapsedSec)}s`;
+          const detail =
+            stop === 'max_iterations'
+              ? `Reached iteration ceiling (${snap.iterations}/${budget.iterationLimit}). Pass --long-horizon or --max-iterations 0 for long runs.`
+              : axis === 'wallclock'
+                ? `Reached wall-clock ceiling after ${elapsedText}. Pass --long-horizon or --max-wall-sec 0 (or set budget.backstopWallClockSec: 0) to run without a wall-clock stop, or continue with --resume.`
+                : axis === 'cost'
+                  ? `Reached cost ceiling ($${snap.costUSD.toFixed(2)}).`
+                  : `Reached token ceiling (${snap.totalTokens.toLocaleString()} tokens).`;
+          bus.emit({
+            type: 'finding',
+            severity: 'warn',
+            title: stop === 'max_iterations' ? 'Iteration limit reached' : `Budget ceiling reached (${axis ?? 'budget'})`,
+            body: detail,
+          });
+        }
+        return this.stop(stop, finalAnswer);
+      }
 
       // Spend guardrails: consulted before dispatching the next model call. Warns
       // once per threshold crossing; when exceeded, pauses and asks via the gate.
@@ -1724,7 +1759,11 @@ export class AgentLoop {
           !turn.badJsonMsg &&
           isFallbackEligible(err.code, err.message, parseHttpStatus(err.code))
         ) {
-          const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, { provider: activeProvider.name });
+          const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, {
+            provider: activeProvider.name,
+            baseUrl: activeProvider.baseUrl ?? this.deps.baseUrl,
+            selfHosted: activeProvider.selfHosted ?? this.deps.selfHosted,
+          });
           if (
             !req.signal?.aborted &&
             !this.fallbackUsed &&
@@ -1752,7 +1791,11 @@ export class AgentLoop {
         if (req.signal?.aborted) return interruptedTurn();
         const e = err as Error;
         const code = e.message.split(':')[0]?.trim() ?? 'error';
-        const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, { provider: activeProvider.name });
+        const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, {
+            provider: activeProvider.name,
+            baseUrl: activeProvider.baseUrl ?? this.deps.baseUrl,
+            selfHosted: activeProvider.selfHosted ?? this.deps.selfHosted,
+          });
         if (
           attempt === 0 &&
           activeProvider.allowAutomaticFallback !== false &&
@@ -2867,7 +2910,7 @@ export class AgentLoop {
 
   private serialize(result: ToolResult, toolName = 'tool', toolCallId = 'call'): string {
     let body = result.summary;
-    if (result.data !== undefined) {
+    if (result.data !== undefined && !result.summaryOnly) {
       const json = safeJson(result.data);
       if (json) body += `\n${json}`;
     }
@@ -3342,6 +3385,9 @@ export function touchesConfigFile(call: ToolCall, roots?: readonly string[]): bo
   // natural way to write it did not match) and `.SHADOW/CONFIG.JSON`, which IS the global config on
   // a case-insensitive filesystem.
   if (/(^|[/\\]|\.)shadow\.config\.json([/\\]|$|\.(?!ts$))/i.test(p)) return true;
+  // Operator engagement scope & target auth headers (.shadow/security/engagement-auth.json)
+  // are operator-only: a model must never silently edit scope or auth headers without prompting.
+  if (/(^|[/\\])engagement-auth\.json([/\\]|$|\.)/i.test(p)) return true;
   // A path that reaches the global trusted config (~/.shadow/config.json) under ANY other name —
   // a bare `config.json`, an `--workspace` that IS `$HOME`, a symlinked home. Relative paths land
   // where the JAIL puts them (against the workspace root, not the process cwd), so every base the

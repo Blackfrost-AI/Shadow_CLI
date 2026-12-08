@@ -10,8 +10,6 @@ const store = await import('../src/state/globalStore.js');
 assertStoreIsolated(store.GLOBAL_DIR, isolated.home);
 
 const { classifySlashCommand, resolveArgCompletions, buildShadowHelpLines } = await import('../src/tui/slashCatalog.js');
-const { classifySlash, slashMatches } = await import('../src/tui/slashMenu.js');
-const { findSlashCommand, runSlashCommand } = await import('../src/tui/slash.js');
 const { isLiveSafeSlash, findTerminalCommand } = await import('../src/tui/commandCatalog.js');
 const { runOpsCommand } = await import('../src/security/ops/operator.js');
 const { runReplSlash } = await import('../src/cli/replSlash.js');
@@ -26,9 +24,8 @@ const { SessionLog } = await import('../src/state/session.js');
 
 after(() => rmSync(isolated.home, { recursive: true, force: true }));
 
-test('slash classification is case-insensitive, passes filesystem paths through, and explains unavailable commands in both renderers', () => {
+test('slash classification is case-insensitive, passes filesystem paths through, and suggests typos', () => {
   assert.equal(findTerminalCommand('/HELP')?.name, '/help');
-  assert.equal(findSlashCommand('/MODEL')?.name, '/model');
 
   const upperPi = classifySlashCommand('/HELP keys', 'pi', []);
   assert.equal(upperPi.kind, 'command');
@@ -37,20 +34,10 @@ test('slash classification is case-insensitive, passes filesystem paths through,
     assert.equal(upperPi.arg, 'keys');
   }
 
-  // Filesystem paths never trigger "Unknown command" in either renderer.
+  // Filesystem paths never trigger "Unknown command".
   for (const path of ['/Users/craigmac/file.ts', '/etc/hosts', '/tmp']) {
     assert.equal(classifySlashCommand(path, 'pi', []).kind, 'message', `pi path ${path}`);
-    assert.equal(classifySlashCommand(path, 'ink', []).kind, 'message', `ink path ${path}`);
   }
-
-  // Renderer-unavailable commands report explicit unavailability instead of a typo in BOTH renderers.
-  const jobsInInk = classifySlash('/jobs', []);
-  assert.equal(jobsInInk.kind, 'unavailable');
-  assert.match(jobsInInk.unavailableReason ?? '', /default Shadow terminal/);
-
-  const vimInPi = classifySlashCommand('/vim', 'pi', []);
-  assert.equal(vimInPi.kind, 'unavailable');
-  if (vimInPi.kind === 'unavailable') assert.match(vimInPi.reason, /Ink-only/);
 
   // Transposition typos get a suggestion.
   const typo = classifySlashCommand('/modle', 'pi', []);
@@ -69,19 +56,19 @@ test('multi-word argument completions survive spaces and aliases inherit canonic
   } as never;
   const ctx = { cfg, workspaceRoot: '/tmp', sessions: [], turns: [], extraRoots: [] };
 
-  // Multi-word argument completions work after spaces in Ink slashMatches and shared resolver.
-  const cfgMatches = slashMatches('/config set temp', undefined, ctx);
-  assert.ok(cfgMatches.some((m) => m.name === '/config set temperature'));
+  // Multi-word argument completions work after spaces in shared resolver.
+  const cfgMatches = resolveArgCompletions('/config', 'set temp', ctx);
+  assert.ok(cfgMatches.some((m) => m.value === 'set temperature'));
 
-  const motionMatches = slashMatches('/accessibility motion o', undefined, ctx);
-  assert.ok(motionMatches.some((m) => m.name === '/accessibility motion off'));
-  assert.ok(motionMatches.some((m) => m.name === '/accessibility motion on'));
+  const motionMatches = resolveArgCompletions('/accessibility', 'motion o', ctx);
+  assert.ok(motionMatches.some((m) => m.value === 'motion off'));
+  assert.ok(motionMatches.some((m) => m.value === 'motion on'));
 
-  const mcpMatches = slashMatches('/mcp enable b', undefined, ctx);
-  assert.ok(mcpMatches.some((m) => m.name === '/mcp enable browser'));
+  const mcpMatches = resolveArgCompletions('/mcp', 'enable b', ctx);
+  assert.ok(mcpMatches.some((m) => m.value === 'enable browser'));
 
-  const localMatches = slashMatches('/local use Local', undefined, ctx);
-  assert.ok(localMatches.some((m) => m.name === '/local use LocalGemma'));
+  const localMatches = resolveArgCompletions('/local', 'use Local', ctx);
+  assert.ok(localMatches.some((m) => m.value === 'use LocalGemma'));
 
   // Shadow fullscreen autocomplete inherits completions for aliases (/color -> /theme) and covers /ops, /work, /skills.
   const specs = buildShadowCommandSpecs({
@@ -121,47 +108,6 @@ test('live-safe metadata marks read-only inspection commands while keeping state
   for (const cmd of ['/clear', '/compact', '/effort low', '/model opus', '/resume', '/rewind 0', '/fork']) {
     assert.equal(isLiveSafeSlash(cmd, 'pi'), false, `${cmd} must stay deferred while busy`);
   }
-});
-
-test('Ink /model <label>, /memory set/show/delete, /skills unknown subcommand, and /copy validation match Shadow', (t) => {
-  const ws = mkdtempSync(join(tmpdir(), 'shadow-ink-parity-'));
-  t.after(() => rmSync(ws, { recursive: true, force: true }));
-  const selected: string[] = [];
-  const output: string[] = [];
-  const ctx = {
-    setLine() {},
-    setMenuIndex() {},
-    pushLine: (l: { text?: string; lines?: { text: string }[] }) => {
-      if (l.text) output.push(l.text);
-      for (const row of l.lines ?? []) output.push(row.text);
-    },
-    selectModelRef: { current: async (e: { label: string }) => { selected.push(e.label); } },
-    copyLast: () => output.push('COPIED'),
-    opts: {
-      workspaceRoot: ws,
-      cfg: {
-        provider: 'mock',
-        model: 'm',
-        models: [{ label: 'Opus', provider: 'anthropic', model: 'claude-opus-4-8' }],
-      },
-    },
-    currentRef: { current: { provider: 'mock', model: 'm' } },
-  };
-
-  runSlashCommand(ctx as never, findSlashCommand('/model')!, '/model Opus');
-  assert.deepEqual(selected, ['Opus']);
-
-  runSlashCommand(ctx as never, findSlashCommand('/memory')!, '/memory set release v12');
-  runSlashCommand(ctx as never, findSlashCommand('/memory')!, '/memory show release');
-  assert.ok(output.some((l) => l.includes('release: v12')));
-  runSlashCommand(ctx as never, findSlashCommand('/memory')!, '/memory delete release');
-
-  runSlashCommand(ctx as never, findSlashCommand('/skills')!, '/skills bogus');
-  assert.ok(output.some((l) => l.includes('usage: /skills')));
-
-  runSlashCommand(ctx as never, findSlashCommand('/copy')!, '/copy bogus');
-  assert.ok(output.some((l) => l.includes('Usage: /copy [code]')));
-  assert.ok(!output.includes('COPIED'));
 });
 
 test('/ops help prints usage even before any ops run exists', (t) => {
@@ -263,7 +209,7 @@ test('CLI flags validate enums/numbers, support -p/positional prompt/--theme/--r
   assert.equal(parseArgs(['-p', 'hello']).task, 'hello');
   assert.equal(parseArgs(['--prompt', 'hello']).task, 'hello');
   assert.equal(parseArgs(['--theme', 'dark']).theme, 'og');
-  assert.equal(parseArgs(['--renderer', 'ink']).renderer, 'ink');
+  assert.equal(parseArgs(['--renderer', 'pi']).renderer, 'pi');
   assert.equal(parseArgs(['--renderer', 'shadow']).renderer, 'pi');
 
   assert.throws(() => parseArgs(['--max-iterations', 'abc']), /non-negative integer/);

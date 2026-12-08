@@ -10,7 +10,7 @@ import { createShellLog, FileTail } from './shellLog.js';
 import { scrubbedEnv, UNIX_SAFE_ENV } from '../util/safeEnv.js';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 30 * 60 * 1000; // 30 min hard ceiling
+const MAX_TIMEOUT_MS = 2 * 60 * 60 * 1000; // 2h foreground ceiling (use run_in_background for longer)
 const MAX_CAPTURE = 8 * 1024 * 1024; // cap retained stdout/stderr per stream
 const STDOUT_CLAMP = 16_000;
 const STDERR_CLAMP = 8_000;
@@ -309,7 +309,7 @@ const inputSchema = z.object({
     .int()
     .positive()
     .optional()
-    .describe('Milliseconds before the command is killed. Defaults to the configured shellTimeoutMs; capped at 1800000 (30 min).'),
+    .describe('Milliseconds before the command is killed. Defaults to the configured shellTimeoutMs; capped at 7200000 (2h).'),
   run_in_background: z
     .boolean()
     .optional()

@@ -1,6 +1,6 @@
 // One lifecycle owner for normal return, signals, exceptions and terminal restoration.
 import { ShadowApp } from './app.js';
-import type { TuiOpts } from '../tui.js';
+import type { TuiOpts } from '../tui/types.js';
 import { backgroundSequence, themeBackground } from '../tui/theme.js';
 
 export async function runPiTui(opts: TuiOpts): Promise<void> {

@@ -101,16 +101,6 @@ if [ -f package.json ]; then
       exit 1
       ;;
   esac
-  case "$TEST_SCRIPT" in
-    *'"test/**/*.test.tsx"'*) : ;;
-    *)
-      echo "RELEASE BLOCKED: package.json test script omits TSX tests." >&2
-      echo "  found:    $TEST_SCRIPT" >&2
-      echo "  required: the literal \"test/**/*.test.tsx\" (with quotes) somewhere in the script" >&2
-      echo "  otherwise component tests such as composer-render.test.tsx silently never run." >&2
-      exit 1
-      ;;
-  esac
   # A hung test must FAIL, not wedge the suite forever. Without a timeout, one TUI test awaiting a
   # promise that can no longer settle blocks the whole run with zero output — indistinguishable
   # from "still working", and it never reports a failure at all.
@@ -123,7 +113,7 @@ if [ -f package.json ]; then
       exit 1
       ;;
   esac
-  echo "release-gate OK: test script globs all TS + TSX tests (quoted for node, not sh) with a timeout."
+  echo "release-gate OK: test script globs all TS tests (quoted for node, not sh) with a timeout."
 fi
 
 # --- static analysis must actually run ----------------------------------------------------

@@ -10,17 +10,98 @@
  * durable text placeholder + offer save/open, so an image is never truly lost when it scrolls away.
  * See the `image` TranscriptItem render in flatten.ts.
  */
-import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { homedir, tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join, basename } from 'node:path';
 
-/** Cap inline emission: a base64 string this large in a single Ink <Text> node gets slow/memory-
- *  heavy, and huge in-place images are a poor UX. Beyond this, fall back to save+open only. */
+/** Cap inline emission: a base64 string this large gets slow/memory-heavy, and huge in-place
+ *  images are a poor UX. Beyond this, fall back to save+open only. */
 const INLINE_MAX_BYTES = 1_000_000;
+/** Base64 ceiling shared by FlatCell and tryViewerFallback so inline-vs-viewer never silently drops. */
+export const FULLSCREEN_IMAGE_MAX_B64 = 1_400_000;
 
-const INLINE_IMAGE_TERMINALS = new Set(['ghostty', 'iTerm.app', 'iTerm2', 'kitty', 'WezTerm']);
+const INLINE_IMAGE_TERMINALS = new Set(['ghostty', 'iterm.app', 'iterm2', 'kitty', 'wezterm']);
+const TRANSCODABLE_TYPES = new Set(['image/jpeg', 'image/gif', 'image/webp']);
+
+let cachedTranscoder: 'sips' | 'magick' | 'convert' | 'ffmpeg' | null | undefined;
+const pngTranscodeCache = new Map<string, string | null>();
+
+function detectPngTranscoder(): 'sips' | 'magick' | 'convert' | 'ffmpeg' | null {
+  if (cachedTranscoder !== undefined) return cachedTranscoder;
+  const candidates: Array<['sips' | 'magick' | 'convert' | 'ffmpeg', string[]]> =
+    process.platform === 'darwin'
+      ? [
+          ['sips', ['--version']],
+          ['magick', ['-version']],
+          ['ffmpeg', ['-version']],
+        ]
+      : [
+          ['magick', ['-version']],
+          ['convert', ['-version']],
+          ['ffmpeg', ['-version']],
+        ];
+  for (const [bin, args] of candidates) {
+    try {
+      const r = spawnSync(bin, args, { stdio: 'ignore', timeout: 1500 });
+      if (!r.error && r.status === 0) {
+        cachedTranscoder = bin;
+        return bin;
+      }
+    } catch {
+      /* not installed */
+    }
+  }
+  cachedTranscoder = null;
+  return null;
+}
+
+/** True when a local CLI transcoder (macOS sips, ImageMagick, or ffmpeg) can convert JPEG/GIF/WebP to PNG. */
+export function hasPngTranscoder(): boolean {
+  return detectPngTranscoder() !== null;
+}
+
+/**
+ * Synchronous base64 image → base64 PNG converter for pi-tui's `setImageTranscoder()`.
+ * Lets Kitty-protocol terminals (Ghostty, Kitty, WezTerm) render JPEG/GIF/WebP inline.
+ */
+export function transcodeImageToPng(base64Data: string, mimeType: string): string | null {
+  if (mimeType === 'image/png') return base64Data;
+  if (!TRANSCODABLE_TYPES.has(mimeType)) return null;
+  const bin = detectPngTranscoder();
+  if (!bin) return null;
+  const cacheKey = `${mimeType}:${base64Data.length}:${base64Data.slice(0, 48)}:${base64Data.slice(-24)}`;
+  if (pngTranscodeCache.has(cacheKey)) return pngTranscodeCache.get(cacheKey)!;
+  const id = randomUUID();
+  const inPath = join(tmpdir(), `shadow-img-in-${id}${extFor(mimeType)}`);
+  const outPath = join(tmpdir(), `shadow-img-out-${id}.png`);
+  let out: string | null = null;
+  try {
+    writeFileSync(inPath, Buffer.from(base64Data, 'base64'), { mode: 0o600 });
+    const args =
+      bin === 'sips'
+        ? ['-s', 'format', 'png', inPath, '--out', outPath]
+        : bin === 'ffmpeg'
+          ? ['-y', '-loglevel', 'error', '-i', inPath, '-frames:v', '1', outPath]
+          : [inPath, outPath];
+    const r = spawnSync(bin, args, { stdio: 'ignore', timeout: 5000 });
+    if (!r.error && r.status === 0) {
+      const pngBytes = readFileSync(outPath);
+      if (pngBytes.length > 0 && pngBytes.length <= INLINE_MAX_BYTES * 2) {
+        out = pngBytes.toString('base64');
+      }
+    }
+  } catch {
+    out = null;
+  } finally {
+    try { rmSync(inPath, { force: true }); } catch { /* ignore */ }
+    try { rmSync(outPath, { force: true }); } catch { /* ignore */ }
+  }
+  if (pngTranscodeCache.size > 32) pngTranscodeCache.clear();
+  pngTranscodeCache.set(cacheKey, out);
+  return out;
+}
 
 export interface ImageTermOpts {
   env?: NodeJS.ProcessEnv;
@@ -28,13 +109,21 @@ export interface ImageTermOpts {
 }
 
 /** Fullscreen uses pi's managed Kitty placements (crop/delete on scroll). iTerm2's protocol
- * cannot reliably erase a partially scrolled image; keep a durable file/description there.
- * PNG is the wire format supported by Kitty's direct encoded-image transmission. */
+ *  cannot reliably erase a partially scrolled image; keep a durable file + OS viewer fallback there.
+ *  PNG renders natively; JPEG/GIF/WebP render via `transcodeImageToPng` when a transcoder exists. */
 export function fullscreenImageProtocol(mediaType: string, opts: ImageTermOpts = {}): 'kitty' | null {
-  if (mediaType !== 'image/png' || !supportsInlineImages(opts)) return null;
+  const canEncode = mediaType === 'image/png' || (TRANSCODABLE_TYPES.has(mediaType) && hasPngTranscoder());
+  if (!canEncode || !supportsInlineImages(opts)) return null;
   const env = opts.env ?? process.env;
   const terminal = `${env.TERM_PROGRAM ?? ''} ${env.TERM ?? ''}`.toLowerCase();
   return /kitty|ghostty|wezterm/.test(terminal) || env.KITTY_WINDOW_ID || env.WEZTERM_PANE || env.GHOSTTY_RESOURCES_DIR ? 'kitty' : null;
+}
+
+/** Single source of truth shared by FlatCell and tryViewerFallback: true ONLY when fullscreen pi-tui
+ *  will actually paint inline pixels for this payload. Prevents silent drops for iTerm2, non-PNGs
+ *  without a transcoder, or oversized payloads. */
+export function canRenderFullscreenInline(mediaType: string, base64Length: number, opts: ImageTermOpts = {}): boolean {
+  return fullscreenImageProtocol(mediaType, opts) !== null && base64Length <= FULLSCREEN_IMAGE_MAX_B64;
 }
 
 /** True if stdout is a TTY on a terminal known to render inline images. Conservative — unknown
@@ -43,18 +132,14 @@ export function supportsInlineImages(opts: ImageTermOpts = {}): boolean {
   const isTTY = opts.isTTY ?? !!process.stdout.isTTY;
   if (!isTTY) return false;
   const env = opts.env ?? process.env;
-  // F02-03: INSIDE tmux the OSC 1337 / Kitty payloads only reach the outer terminal when the user
-  // has explicitly configured allow-passthrough — otherwise tmux swallows them, so nothing renders
-  // AND (because this function had claimed success) the save+open fallback was suppressed too:
-  // silent failure. There is no reliable runtime signal for passthrough being on, so under tmux
-  // we claim nothing — the durable placeholder + save/open fallback always runs instead.
-  if (env.TMUX || env.TERM_PROGRAM === 'tmux') return false;
-  const tp = env.TERM_PROGRAM;
+  if (env.TMUX || (env.TERM_PROGRAM ?? '').toLowerCase() === 'tmux') return false;
+  const tp = (env.TERM_PROGRAM ?? '').toLowerCase();
   if (tp && INLINE_IMAGE_TERMINALS.has(tp)) return true;
-  const lc = env.LC_TERMINAL;
+  const lc = (env.LC_TERMINAL ?? '').toLowerCase();
   if (lc && INLINE_IMAGE_TERMINALS.has(lc)) return true;
-  const term = env.TERM ?? '';
+  const term = (env.TERM ?? '').toLowerCase();
   if (term.includes('kitty') || term.includes('wezterm') || term.includes('ghostty')) return true;
+  if (env.GHOSTTY_RESOURCES_DIR || env.KITTY_WINDOW_ID || env.WEZTERM_PANE) return true;
   return false;
 }
 
@@ -82,13 +167,13 @@ function inlineProtocol(env: NodeJS.ProcessEnv = process.env): 'iterm' | 'kitty'
 const BEL = '\x07';
 const ST = '\x1b\\'; // String Terminator (ends an APC/DCS sequence).
 
-/** iTerm2 OSC 1337 inline image: `ESC ]1337;File=inline=1;width=W;name=N:size=B:<base64> BEL`. */
+/** iTerm2 OSC 1337 inline image: `ESC ]1337;File=inline=1;width=W;name=<b64>;size=B:<base64> BEL`. */
 function itermImage(bytes: Buffer, cols: number, name: string): string {
   const b64 = bytes.toString('base64');
   const width = cols > 0 ? `width=${cols};` : ''; // cell-width: fits the terminal, scales height
   const safeName = name.replace(/[\x00-\x1f\x7f;]/g, '').slice(0, 80);
-  const namePart = safeName ? `name=${safeName};` : '';
-  return `\x1b]1337;File=inline=1;${width}${namePart}size=${bytes.length};:${b64}${BEL}`;
+  const namePart = safeName ? `name=${Buffer.from(safeName, 'utf8').toString('base64')};` : '';
+  return `\x1b]1337;File=inline=1;${width}${namePart}size=${bytes.length}:${b64}${BEL}`;
 }
 
 /**
@@ -210,11 +295,18 @@ export function saveAndOpen(bytes: Buffer, mediaType: string, name?: string): st
 }
 
 /** One-call viewer fallback for transcript image cells: if the terminal can't paint inline
- *  pixels but a viewer can be opened, save the bytes and open them. Returns the saved path (so
- *  the caller can surface it), or null when no fallback applies / the save failed. Best-effort —
- *  never throws, so a failed save/open cannot break the transcript. */
-export function tryViewerFallback(bytes: string, mediaType: string, name?: string): string | null {
-  if (supportsInlineImages() || !canOpenViewer()) return null;
+ *  pixels for this exact payload (format, size, or protocol) and a viewer can be opened, save the
+ *  bytes and open them. Returns the saved path, or null when inline renders or no viewer applies. */
+export function tryViewerFallback(
+  bytes: string,
+  mediaType: string,
+  name?: string,
+  opts: { fullscreen?: boolean } = {},
+): string | null {
+  const willRenderInline = opts.fullscreen
+    ? canRenderFullscreenInline(mediaType, bytes.length)
+    : supportsInlineImages() && Buffer.byteLength(bytes, 'base64') <= INLINE_MAX_BYTES;
+  if (willRenderInline || !canOpenViewer()) return null;
   try {
     return saveAndOpen(Buffer.from(bytes, 'base64'), mediaType, name);
   } catch {

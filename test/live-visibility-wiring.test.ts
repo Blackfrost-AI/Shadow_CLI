@@ -13,19 +13,19 @@ const ROOT = process.cwd();
 const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
 
 test('the sub-agent dock is mounted in the Snowfall layout', () => {
-  const src = read('src/app/snowfall.ts');
+  const src = read('src/app/layout.ts');
   assert.match(src, /new SubAgentsCell\(/, 'SubAgentsCell must be constructed by the layout');
   assert.match(src, /component:\s*(?:content\()?agents\)?/, 'the dock component must be an item in the VStack');
 });
 
 test('the toast channel is mounted in the Snowfall layout', () => {
-  const src = read('src/app/snowfall.ts');
+  const src = read('src/app/layout.ts');
   assert.match(src, /new ToastCell\(/, 'ToastCell must be constructed by the layout');
   assert.match(src, /component:\s*(?:content\()?toasts\)?/, 'the toast component must be an item in the VStack');
 });
 
 test('both live cells sit between the editor and the status row, never above the composer', () => {
-  const src = read('src/app/snowfall.ts');
+  const src = read('src/app/layout.ts');
   const editorAt = src.indexOf('component: content(editor)');
   const toastsAt = src.indexOf('component: content(toasts)');
   const agentsAt = src.indexOf('component: content(agents)');

@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { secretsScan } from '../src/tools/secretsScan.js';
 import { osvQuery } from '../src/tools/osvQuery.js';
-import { setOfflineMode, setEgressResolverForTests } from '../src/safety/egress.js';
+import { setOfflineMode, setEgressResolverForTests, setEgressPolicy, resetEgressPolicyForTests } from '../src/safety/egress.js';
 import { isolateHome } from './helpers/isolateHome.js';
 
 // Isolate ~/.shadow so egress receipts never touch the real home.
@@ -218,6 +218,50 @@ test('osv_query: HTTP error surfaces honestly', async () => {
     assert.equal(res.ok, false);
     assert.equal(res.error!.code, 'http_error');
   } finally {
+    globalThis.fetch = prevFetch;
+    setEgressResolverForTests(null);
+  }
+});
+
+test('secrets_scan: detects multi-line PEM private key blocks and masks them', async () => {
+  const ws = workspace();
+  try {
+    const pem = [
+      '# header comment',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEA1234567890abcdefghijklmnopqrstuvwxyz',
+      'ABCDEF0123456789+/==',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    writeFileSync(join(ws, 'id_rsa'), pem);
+    const res = await secretsScan.run({}, ctxFor(ws));
+    assert.equal(res.ok, true);
+    const hit = res.data!.findings.find((f) => f.rule === 'private-key-block');
+    assert.ok(hit, 'expected private-key-block finding on multi-line PEM');
+    assert.equal(hit.file, 'id_rsa');
+    assert.equal(hit.line, 2);
+    assert.ok(!JSON.stringify(res).includes('MIIEowIBAAKCAQEA'), 'raw PEM body leaked into output');
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('osv_query: enforces egress quarantine when mode=enforce and keeps data out of raw loop serialization', async () => {
+  const prevFetch = globalThis.fetch;
+  setEgressResolverForTests(async () => ['203.0.113.12']);
+  globalThis.fetch = (async () => new Response(JSON.stringify(OSV_RESPONSE), { status: 200 })) as typeof fetch;
+  try {
+    setEgressPolicy({ mode: 'enforce', allow: [] });
+    const denied = await osvQuery.run({ ecosystem: 'npm', name: 'lodash', version: '4.17.20' }, ctxFor(workspace()));
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error!.code, 'egress_denied');
+
+    setEgressPolicy({ mode: 'enforce', allow: ['api.osv.dev'] });
+    const allowed = await osvQuery.run({ ecosystem: 'npm', name: 'lodash', version: '4.17.20' }, ctxFor(workspace()));
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.summaryOnly, true, 'osv_query must set summaryOnly so unwrapped data never leaks past envelope');
+  } finally {
+    resetEgressPolicyForTests();
     globalThis.fetch = prevFetch;
     setEgressResolverForTests(null);
   }

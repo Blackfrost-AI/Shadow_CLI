@@ -41,7 +41,7 @@ export class ChangeReview implements Component {
       else this.options.close();
       return;
     }
-    if (!this.detail && isKeyChar(data, 'r') && this.options.review) { this.options.review(); return; }
+    if (!this.detail && (isKeyChar(data, 'r') || isKeyChar(data, 'R')) && this.options.review) { this.options.review(); return; }
     const ch = printableText(data);
     if (this.options.action && ch && /^[sudSUD]$/.test(ch)) {
       const file = this.options.changes.files[this.cursor];
@@ -60,8 +60,8 @@ export class ChangeReview implements Component {
     } else if (this.detail) {
       const delta = matchesKey(data, 'up') || isKeyChar(data, 'k') ? -1 : matchesKey(data, 'down') || isKeyChar(data, 'j') ? 1 : matchesKey(data, 'pageUp') ? -10 : matchesKey(data, 'pageDown') ? 10 : 0;
       this.offset = Math.max(0, Math.min(Math.max(0, this.detail.length - 1), this.offset + delta));
-      if (isKeyChar(data, 'n')) { const next = this.detail.findIndex((line, i) => i > this.offset && line.startsWith('@@')); if (next >= 0) this.offset = next; }
-      if (isKeyChar(data, 'p')) { for (let i = this.offset - 1; i >= 0; i--) if (this.detail[i]!.startsWith('@@')) { this.offset = i; break; } }
+      if (isKeyChar(data, 'n') || isKeyChar(data, 'N')) { const next = this.detail.findIndex((line, i) => i > this.offset && line.startsWith('@@')); if (next >= 0) this.offset = next; }
+      if (isKeyChar(data, 'p') || isKeyChar(data, 'P')) { for (let i = this.offset - 1; i >= 0; i--) if (this.detail[i]!.startsWith('@@')) { this.offset = i; break; } }
     } else if (matchesKey(data, 'up') || isKeyChar(data, 'k')) this.cursor = Math.max(0, this.cursor - 1);
     else if (matchesKey(data, 'down') || isKeyChar(data, 'j')) this.cursor = Math.min(Math.max(0, this.options.changes.files.length - 1), this.cursor + 1);
     this.options.repaint();

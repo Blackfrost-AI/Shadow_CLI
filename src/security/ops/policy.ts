@@ -74,6 +74,7 @@ export function parseScope(scopeText: string): { targets: string[]; allowNetwork
     else if (IPV4_CIDR.test(t) && validIpv4(t.split('/')[0]!)) targets.add(t);
     else if (validIpv4(t)) targets.add(t);
     else if (IPV6_CIDR.test(t) && t.includes(':')) targets.add(t);
+    else if (t.toLowerCase() === 'localhost') targets.add('localhost');
     else if (HOSTNAME.test(t)) targets.add(t.toLowerCase());
     // Anything else (URLs with schemes, prose, globs, relative paths) is deliberately ignored.
   }

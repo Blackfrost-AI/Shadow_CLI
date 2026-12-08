@@ -408,9 +408,7 @@ test('plan mode allows write_file strictly inside plans/*.md, records tasks, and
   }
 });
 
-test('/plan and /goal are live-safe mid-turn on both renderers', () => {
+test('/plan and /goal are live-safe mid-turn', () => {
   assert.equal(isLiveSafeSlash('/plan off', 'pi'), true);
   assert.equal(isLiveSafeSlash('/goal clear', 'pi'), true);
-  assert.equal(isLiveSafeSlash('/plan off', 'ink'), true);
-  assert.equal(isLiveSafeSlash('/goal clear', 'ink'), true);
 });

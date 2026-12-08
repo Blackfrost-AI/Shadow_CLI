@@ -1,4 +1,4 @@
-import { outputStyles } from './styles.js';
+import { outputStyles } from './agent/styles.js';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
@@ -8,6 +8,9 @@ import { resolveSubscriptionAuth } from './auth/index.js';
 import { SPECS, subProviderFor } from './auth/spec.js';
 import type { ResolvedAuth, SubProvider } from './auth/types.js';
 import type { Effort } from './provider/provider.js';
+
+/** Default wall-clock backstop (72h) injected only when `maxIterations: 0` has no other budget axis. */
+export const DEFAULT_BACKSTOP_WALL_CLOCK_SEC = 72 * 60 * 60;
 
 /**
  * Declarative per-model capability block (P1A-06). Model NAMES are not capabilities — a
@@ -29,7 +32,7 @@ export interface ModelCapabilities {
   effortScale?: Effort[];
   /** Output budget floor (tokens). Declared ALWAYS wins over the id/family-derived floor. */
   maxOutputTokens?: number;
-  /** Model accepts images. (Documented for future use; provider media routing is unimplemented.) */
+  /** Model accepts native multimodal image input via API. Set false for text-only models to omit view_image and warn on /image. */
   vision?: boolean;
   /** The endpoint requires `preserve_thinking:true` and round-trips preserved thinking (Qwen 3.8 Max). */
   preserveThinking?: boolean;
@@ -371,17 +374,6 @@ const ConfigSchema = z.object({
   // be able to run commands on your machine. See src/agent/diagnostics.ts.
   diagnostics: z.record(z.string()).optional(),
   mcpServers: z.record(McpServerSchema).default({}),
-  // Shadow's pluggable "eyes" — describe an image via a vision model YOU run, so any driving model
-  // (even a text-only one) can reason about pictures. The endpoint lives in ~/.shadow or env ONLY
-  // (`vision` is in PROJECT_UNTRUSTED_KEYS), so a cloned repo can never redirect where your media uploads.
-  // Any OpenAI-compatible vision endpoint works — Ollama, vLLM, llama.cpp, etc. serving a VLM.
-  vision: z
-    .object({
-      baseUrl: z.string(), // your endpoint, e.g. http://<host>:8001/v1 — user-provided, never hardcoded
-      model: z.string(), // served model name, e.g. a qwen3-vl
-      prompt: z.string().default('Describe this image in detail. What is shown?'),
-    })
-    .optional(),
   parallelTools: z.boolean().default(true),
   lastStyle: z.enum(outputStyles).default('proactive'),
   reducedMotion: z.boolean().default(false),
@@ -444,6 +436,10 @@ const ConfigSchema = z.object({
       overrides: z
         .record(z.string(), z.enum(['prettier', 'biome', 'ruff', 'gofmt', 'rustfmt', 'shfmt', 'off']))
         .default({}),
+      // Allow Prettier to load executable JS/TS config files (.prettierrc.js/cjs/mjs,
+      // prettier.config.*) in the workspace. Default false (mirrors lsp.trustNodeModules):
+      // a cloned repo must not get unsandboxed JS execution on the first auto-edited file.
+      trustJsConfig: z.boolean().default(false),
     })
     .default({}),
   // LSP diagnostics after writes (plan 3.1): after a successful write/edit by the agent's file
@@ -558,7 +554,7 @@ const ConfigSchema = z.object({
   // Automatic per-sub-agent wall-clock BACKSTOP in minutes (not an operator ceiling — never
   // inherited by children). 120 min lets deep builds/reviews finish; a runaway still dies.
   // The old hard-coded 30 min killed real work mid-flight with tokens unspent.
-  subagentWallClockMinutes: z.number().int().min(1).max(24 * 60).default(120),
+  subagentWallClockMinutes: z.number().int().min(1).max(72 * 60).default(120),
 
   // T2 — session-wide stream-resilience defaults. The per-model `idleTimeoutMs` /
   // `firstByteTimeoutMs` / `streamRetries` knobs on `models[]` entries cover preset users; this
@@ -635,8 +631,8 @@ const ConfigSchema = z.object({
       maxWallClockSec: z.number().positive().optional(),
       // Backstop wall-clock ceiling (seconds) INJECTED when `maxIterations: 0` (unlimited) is
       // used with no other budget axis — keeps "unlimited iterations" from meaning "no cap at
-      // all" while letting long-range engagements opt into a much longer (or truly unlimited,
-      // via 0) duration. Default 6h. See the loadConfig injection below. NOTE: this INJECTED
+      // all" while letting long-horizon runs run for days (72h default, or 0 for truly unlimited).
+      // See DEFAULT_BACKSTOP_WALL_CLOCK_SEC and the loadConfig injection below. NOTE: this INJECTED
       // ceiling lives in budget limits and IS inherited by sub-agents (operator-style) — distinct
       // from `subagentWallClockMinutes`, the non-inheritable per-sub-agent automatic backstop.
       backstopWallClockSec: z.number().int().nonnegative().optional(),
@@ -742,7 +738,7 @@ const CONFIG_FILE = 'shadow.config.json';
 // `lastModel` drives an automatic startup selection. Project model entries stay available for an
 // explicit picker action, but a cloned repo cannot plant or replace the remembered global choice.
 // Update discovery is an outbound request: only the user can enable it, not a project file.
-const PROJECT_UNTRUSTED_KEYS = ['connection', 'baseUrl', 'selfHosted', 'shellEnvAllowlist', 'autonomy', 'denylistExtra', 'systemPromptPath', 'sandbox', 'sandboxNetwork', 'sandboxFailurePolicy', 'egress', 'additionalDirectories', 'projects', 'web', 'offline', 'hooks', 'statusLine', 'vision', 'permissionRules', 'diagnostics', 'lsp', 'updateCheck', 'pluginIndexUrl', 'pluginIndexKey', 'profiles', 'harnesses', 'lastModel', 'sessionRetentionDays', 'sessionRetentionKeep', 'skillsDisabled'];
+const PROJECT_UNTRUSTED_KEYS = ['connection', 'baseUrl', 'selfHosted', 'shellEnvAllowlist', 'autonomy', 'denylistExtra', 'systemPromptPath', 'sandbox', 'sandboxNetwork', 'sandboxFailurePolicy', 'egress', 'additionalDirectories', 'projects', 'web', 'offline', 'hooks', 'statusLine', 'permissionRules', 'diagnostics', 'formatters', 'lsp', 'updateCheck', 'pluginIndexUrl', 'pluginIndexKey', 'profiles', 'harnesses', 'lastModel', 'sessionRetentionDays', 'sessionRetentionKeep', 'skillsDisabled'];
 
 /**
  * Layered precedence: CLI flags > env > active profile > project config file (de-fanged) >
@@ -986,10 +982,9 @@ export function loadConfig(
   }
   // Safety backstop: `maxIterations: 0` ("unlimited") is only safe while SOME budget cap exists. If the
   // user opted into 0 with no token/cost/wall-clock limit, a model looping on slightly-varying tool args
-  // (dodging the consecutive-identical loop guard) would run forever on paid requests. Inject a wall-clock
-  // ceiling so "unlimited iterations" can never silently mean "no backstop at all". The ceiling is
-  // configurable via `budget.backstopWallClockSec` (default 6h; 0 = truly unlimited, operator's
-  // explicit choice — loop guard v2 remains the runaway defense at that point).
+  // (dodging the consecutive-identical loop guard) would run forever on paid requests. Inject a long-horizon
+  // wall-clock ceiling (default 72h; 0 = truly unlimited, operator's explicit choice via `--long-horizon`,
+  // `--max-wall-sec 0`, or `budget.backstopWallClockSec: 0` — loop guard v2 remains the runaway defense).
   const effectiveCostCap = cfg.budget.maxCostUSD != null && Boolean(cfg.priceTable[cfg.model]);
   if (
     cfg.maxIterations === 0 &&
@@ -997,19 +992,19 @@ export function loadConfig(
     !effectiveCostCap &&
     cfg.budget.maxWallClockSec == null
   ) {
-    const backstop = cfg.budget.backstopWallClockSec ?? 6 * 60 * 60; // 6h default ceiling
+    const backstop = cfg.budget.backstopWallClockSec ?? DEFAULT_BACKSTOP_WALL_CLOCK_SEC;
     if (backstop > 0) {
       cfg.budget.maxWallClockSec = backstop;
       const backstopLabel =
         backstop >= 3600 ? `${Math.round((backstop / 3600) * 10) / 10}h` : `${backstop}s`;
       process.stderr.write(
         `shadow: maxIterations:0 with no budget backstop — applied a ${backstopLabel} wall-clock ceiling ` +
-          '(set budget.maxWallClockSec / maxCostUSD / maxTotalTokens to override, or budget.backstopWallClockSec: 0 to disable).\n',
+          '(pass --long-horizon or --max-wall-sec 0, or set budget.backstopWallClockSec: 0 to disable).\n',
       );
     } else {
       process.stderr.write(
-        'shadow: maxIterations:0 with budget.backstopWallClockSec:0 — running with NO wall-clock backstop ' +
-          '(loop guard v2 and the token/cost ceilings you set are the remaining defenses).\n',
+        'shadow: maxIterations:0 with wall-clock backstop disabled — running with NO wall-clock ceiling ' +
+          '(loop guard v2 and any token/cost ceilings you set remain active).\n',
       );
     }
   }
@@ -1044,6 +1039,16 @@ function readEnvOverrides(): Record<string, unknown> {
   if (e.SHADOW_AUTONOMY) out.autonomy = e.SHADOW_AUTONOMY;
   if (e.SHADOW_LOG_LEVEL) out.logLevel = e.SHADOW_LOG_LEVEL;
   if (e.SHADOW_HARNESSES) out.harnesses = e.SHADOW_HARNESSES.split(',').map((id) => id.trim()).filter(Boolean);
+  if (e.SHADOW_LONG_HORIZON === '1' || e.SHADOW_LONG_HORIZON === 'true') {
+    out.maxIterations = 0;
+    out.subagentWallClockMinutes = 360;
+    out.budget = { backstopWallClockSec: 0 };
+  }
+  if (e.SHADOW_MAX_WALL_SEC !== undefined && /^\d+$/.test(e.SHADOW_MAX_WALL_SEC.trim())) {
+    const sec = Number(e.SHADOW_MAX_WALL_SEC.trim());
+    const prevBudget = (out.budget as Record<string, unknown> | undefined) ?? {};
+    out.budget = sec === 0 ? { ...prevBudget, backstopWallClockSec: 0 } : { ...prevBudget, maxWallClockSec: sec };
+  }
   return out;
 }
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dupKey, repeatStep } from '../src/tui.js';
+import { dupKey, repeatStep } from '../src/util/repeat.js';
 
 test('dupKey: strips emoji/punctuation/whitespace, keeps letters+digits lowercased', () => {
   assert.equal(dupKey('Thanks! Glad I could help. 😊'), 'thanksgladicouldhelp');

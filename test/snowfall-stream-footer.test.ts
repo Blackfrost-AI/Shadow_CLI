@@ -15,7 +15,7 @@ const { SessionLog } = await import('../src/state/session.js');
 const { ShadowApp } = await import('../src/app/app.js');
 const { ToolRegistry } = await import('../src/tools/registry.js');
 const { HeadlessTerminal, snowfallFixtureState } = await import('./helpers/snowfallTerminal.js');
-const { SnowfallStatus } = await import('../src/app/snowfall.js');
+const { ShadowStatus } = await import('../src/app/layout.js');
 const { visibleWidth } = await import('@earendil-works/pi-tui');
 
 type Deferred = { promise: Promise<void>; release: () => void };
@@ -39,7 +39,7 @@ test('the throughput chip stays inside the footer and degrades as a whole at con
   for (const width of [80, 100, 101, 120]) {
     for (const costUSD of [0, 1.2345]) {
       const state = { ...snowfallFixtureState(), running: true, tokPerSec: '42 tok/s', toolLine: null, costUSD };
-      const row = new SnowfallStatus(() => state, () => state.startedAt).render(width)[0]!;
+      const row = new ShadowStatus(() => state, () => state.startedAt).render(width)[0]!;
       assert.equal(visibleWidth(row), width, `${width} columns retains its exact footer geometry`);
       assert.ok(row.includes('42 tok/s'), `${width} columns with cost $${costUSD} retains the rate`);
       const plain = row.replace(/\x1b\[[0-9;]*m/g, '');
@@ -48,7 +48,7 @@ test('the throughput chip stays inside the footer and degrades as a whole at con
     }
   }
   const narrow = { ...snowfallFixtureState(), running: true, tokPerSec: '42 tok/s', toolLine: null };
-  const row = new SnowfallStatus(() => narrow).render(30)[0]!;
+  const row = new ShadowStatus(() => narrow).render(30)[0]!;
   assert.equal(visibleWidth(row), 30);
   assert.ok(!row.includes('tok/s'), 'a constrained footer drops the complete optional chip instead of clipping it');
 });

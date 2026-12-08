@@ -15,7 +15,7 @@ import { C } from '../tui/theme.js';
 import { groupKind } from '../tui/toolDisplay.js';
 import { takeByWidth } from '../util/width.js';
 import { style } from './ansi.js';
-import { fitLines } from './cells.js';
+import { panelRows } from './panel.js';
 import { isKeyChar } from './overlayInput.js';
 
 /** One tool call, as the panel needs it. */
@@ -61,12 +61,16 @@ export class ActivityPanel implements Component {
   private offset = 0;
   private cachedWidth = -1;
   private cachedDoc: string[] | null = null;
+  private pendingFocusN: number | undefined;
 
   constructor(
     private details: ToolDetail[],
     private onClose: () => void,
     private getRows: () => number,
-  ) {}
+    focusN?: number,
+  ) {
+    this.pendingFocusN = focusN;
+  }
 
   invalidate(): void {
     this.cachedDoc = null;
@@ -124,19 +128,14 @@ export class ActivityPanel implements Component {
     return this.cachedDoc ?? [];
   }
 
-  private build(width: number): string[] {
+  private build(width: number): { lines: string[]; lineByN: Map<number, number> } {
     const out: string[] = [];
+    const lineByN = new Map<number, number>();
     const total = this.details.length;
-    const failed = this.details.filter((d) => !d.ok).length;
-    const tail = failed ? style.yellow(` · ✗${failed} failed`) : '';
-    out.push(`  ${style.cyan('◆')} ${style.bold('Activity')} ${style.dim(`· ${total} call${total === 1 ? '' : 's'}`)}${tail}`);
-    out.push('');
     if (!total) {
-      out.push(style.dim('  No tool calls in this session yet.'));
-      return out;
+      out.push(style.dim('No tool calls in this session yet.'));
+      return { lines: out, lineByN };
     }
-    // Turn-grouped index (P1.4): 8.7's per-turn summaries (commands / edits / reads / searches)
-    // computed from the DISPLAY classifier (groupKind), not hardcoded tool-name checks.
     let lastTurn = -1;
     for (const d of this.details) {
       if (d.turn !== lastTurn) {
@@ -149,40 +148,48 @@ export class ActivityPanel implements Component {
         }
         const failed = calls.filter((c) => !c.ok).length;
         const tail = failed ? style.yellow(` · ✗${failed} failed`) : '';
-        out.push(`  ${style.dim(`— turn ${d.turn} —`)} ${style.dim(turnSummary(counts))}${tail}`);
+        out.push(`${style.dim(`— turn ${d.turn} —`)} ${style.dim(turnSummary(counts))}${tail}`);
       }
+      lineByN.set(d.n, out.length);
       const glyph = d.ok ? style.green('✓') : style.red('✗');
       const num = style.dim(String(d.n).padStart(3));
       const name = style.bold(truncateToWidth(d.name, 14, '…'));
       const secs = d.durationMs >= 100 ? style.dim(` ${(d.durationMs / 1000).toFixed(1)}s`) : '';
-      out.push(`  ${glyph} ${num}  ${name}${secs}`);
+      out.push(`${glyph} ${num}  ${name}${secs}`);
       if (d.arg) {
-        for (const line of wrapIndent(d.arg, width - 10)) out.push(`         ${style.fg(C.body, line)}`);
+        for (const line of wrapIndent(d.arg, Math.max(10, width - 8))) out.push(`       ${style.fg(C.body, line)}`);
       }
       if (d.inputJson) {
         for (const line of d.inputJson.split('\n').slice(0, 6)) {
-          out.push(`         ${style.dim(truncateToWidth(line, Math.max(10, width - 12), '…'))}`);
+          out.push(`       ${style.dim(truncateToWidth(line, Math.max(10, width - 16), '…'))}`);
         }
       }
-      if (!d.ok) out.push(`         ${style.red(truncateToWidth(d.summary, Math.max(10, width - 10), '…'))}`);
-      else if (d.summary) out.push(`         ${style.dim(truncateToWidth(d.summary, Math.max(10, width - 10), '…'))}`);
+      if (!d.ok) out.push(`       ${style.red(truncateToWidth(d.summary, Math.max(10, width - 14), '…'))}`);
+      else if (d.summary) out.push(`       ${style.dim(truncateToWidth(d.summary, Math.max(10, width - 14), '…'))}`);
       if (d.body?.length) {
         const label = d.meta === 'diff' ? 'diff' : d.meta === 'answer' ? 'answer' : 'output';
-        out.push(`         ${style.dim(`⌄ ${label} ${d.body.length} lines`)}`);
+        out.push(`       ${style.dim(`⌄ ${label} ${d.body.length} lines`)}`);
         for (const line of d.body) {
           const color = line.startsWith('+') ? C.green : line.startsWith('-') ? C.red : C.dim;
-          out.push(`           ${style.fg(color, truncateToWidth(line, Math.max(10, width - 12), '…'))}`);
+          out.push(`         ${style.fg(color, truncateToWidth(line, Math.max(10, width - 16), '…'))}`);
         }
       }
       out.push('');
     }
-    return out;
+    return { lines: out, lineByN };
   }
 
   render(width: number): string[] {
+    const innerW = Math.max(20, width - 4);
     if (this.cachedWidth !== width || !this.cachedDoc) {
       this.cachedWidth = width;
-      this.cachedDoc = this.build(width);
+      const built = this.build(innerW);
+      this.cachedDoc = built.lines;
+      if (this.pendingFocusN !== undefined) {
+        const targetRow = built.lineByN.get(this.pendingFocusN);
+        if (targetRow !== undefined) this.offset = targetRow;
+        this.pendingFocusN = undefined;
+      }
     }
     const doc = this.cachedDoc;
     const rows = this.viewportRows();
@@ -195,12 +202,14 @@ export class ActivityPanel implements Component {
     const scroll =
       hiddenAbove || hiddenBelow
         ? style.dim(
-            `  ${hiddenAbove ? `↑${hiddenAbove}` : ''}${hiddenAbove && hiddenBelow ? ' ' : ''}${hiddenBelow ? `↓${hiddenBelow}` : ''}`,
+            `${hiddenAbove ? `↑${hiddenAbove}` : ''}${hiddenAbove && hiddenBelow ? ' ' : ''}${hiddenBelow ? `↓${hiddenBelow}` : ''}`,
           )
         : '';
-    const footer = `  ${style.dim('↑/↓ scroll · PgUp/PgDn page · g/G ends · esc close')}`;
-    const body = [scroll, ...window, footer].filter((l, i) => i > 0 || l !== '');
-    return fitLines(body, width);
+    const total = this.details.length;
+    const failed = this.details.filter((d) => !d.ok).length;
+    const title = `Activity · ${total} call${total === 1 ? '' : 's'}${failed ? ` · ✗${failed} failed` : ''}`;
+    const body = scroll ? [scroll, ...window] : window;
+    return panelRows(title, body, width, '↑/↓ scroll · PgUp/PgDn page · g/G ends · esc close');
   }
 }
 

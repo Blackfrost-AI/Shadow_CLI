@@ -45,6 +45,7 @@ export class AnthropicProvider implements Provider {
   private readonly apiKey: string | undefined;
   private readonly authToken: string | undefined;
   private readonly url: string;
+  readonly baseUrl: string | undefined;
   private readonly model: string;
 
   /**
@@ -61,7 +62,7 @@ export class AnthropicProvider implements Provider {
    * marker covers remote URLs — mirrors OpenAIProvider and lets the C4 no-re-POST
    * protection trigger for remote self-hosted Anthropic front-ends too.
    */
-  private readonly selfHosted: boolean;
+  readonly selfHosted: boolean;
   private readonly capabilities?: ModelCapabilities;
 
   constructor(opts: {
@@ -78,6 +79,7 @@ export class AnthropicProvider implements Provider {
   }) {
     this.apiKey = opts.apiKey;
     this.authToken = opts.authToken;
+    this.baseUrl = opts.baseUrl;
     this.url = `${(opts.baseUrl ?? DEFAULT_ANTHROPIC_BASE).replace(/\/v1\/?$/, '').replace(/\/+$/, '')}/v1/messages`;
     this.model = opts.model;
     // P1A-04 — per-endpoint stream knobs (the public Anthropic API normally needs none).

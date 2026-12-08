@@ -60,9 +60,11 @@ export class ChoicePicker<T> implements Component {
       const i = Number(this.typed) - 1;
       if (items[i] !== undefined) this.cursor = i;
     } else if (matchesKey(data, 'up') || isKeyChar(data, 'k')) {
-      this.cursor = (this.cursor - 1 + items.length) % Math.max(1, items.length); this.typed = '';
+      if (items.length) this.cursor = (this.cursor - 1 + items.length) % items.length;
+      this.typed = '';
     } else if (matchesKey(data, 'down') || isKeyChar(data, 'j')) {
-      this.cursor = (this.cursor + 1) % Math.max(1, items.length); this.typed = '';
+      if (items.length) this.cursor = (this.cursor + 1) % items.length;
+      this.typed = '';
     } else if (matchesKey(data, 'backspace')) this.typed = this.typed.slice(0, -1);
     else return;
     this.options.repaint();
@@ -75,6 +77,19 @@ export class ChoicePicker<T> implements Component {
       this.typed = '';
       this.options.repaint();
       return { handled: true, render: true };
+    }
+    if (event.type === 'click' && items.length) {
+      const max = Math.max(1, Math.min(12, this.options.rows() - 6));
+      const start = Math.min(Math.max(0, this.cursor - max + 1), Math.max(0, items.length - max));
+      // panelRows layout: row 0 top border, row 1 title, row 2 blank, row 3+ body (+1 if "↑ N more" header).
+      const bodyStart = 3 + (start > 0 ? 1 : 0);
+      const localY = event.y;
+      const idx = start + (localY - bodyStart);
+      if (idx >= start && idx < Math.min(items.length, start + max) && items[idx] !== undefined) {
+        this.cursor = idx;
+        this.options.choose(items[idx]!);
+        return { handled: true, render: true };
+      }
     }
     return { handled: true };
   }

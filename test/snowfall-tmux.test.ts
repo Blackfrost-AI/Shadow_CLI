@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { TuiAltScreen } from '@earendil-works/pi-tui';
 import type { TmuxConnection, TmuxPane } from '../src/tmux/client.js';
 import type { ShadowAutocompleteProvider } from '../src/app/autocomplete.js';
-import type { SnowfallEditor } from '../src/app/snowfall.js';
+import type { ShadowEditor } from '../src/app/layout.js';
 import type { TmuxView } from '../src/app/tmuxView.js';
 import { isolateHome, assertStoreIsolated } from './helpers/isolateHome.js';
 import { HeadlessTerminal } from './helpers/snowfallTerminal.js';
@@ -52,7 +52,7 @@ test('fullscreen /tmux discovers, completes, selects and drives only the chosen 
     bus: new EventBus(), registry: new ToolRegistry(), sessionLog: log, context, system: 'fixture',
     workspaceRoot: root, autonomy: 'manual', bypass: false, offline: true, version: 'test' }, terminal);
   const inspect = app as unknown as { tmuxClient: TmuxConnection; tmuxView: TmuxView | null;
-    autocomplete: ShadowAutocompleteProvider; tui: TuiAltScreen; editor: SnowfallEditor; runSlash(raw: string): void };
+    autocomplete: ShadowAutocompleteProvider; tui: TuiAltScreen; editor: ShadowEditor; runSlash(raw: string): void };
   inspect.tmuxClient = client;
   const run = app.run();
   const screen = () => terminal.lines().join('\n');

@@ -170,7 +170,7 @@ test('gate queue: a second request while one is pending does not orphan the firs
   // InteractiveGate held ONE resolver field, so a second concurrent request overwrote it and the
   // first promise could never settle — the turn hung until Esc. Reachable whenever two gated calls
   // land in one turn. The class is private to tui.tsx, so this exercises the same contract shape.
-  const { TuiApp: _ } = await import('../src/tui.js'); // ensure the module graph loads
+  const { PiGate: _ } = await import('../src/app/appHelpers.js'); // ensure the gate module loads
   type Decision = 'approve' | 'deny';
   class Gate {
     private queue: Array<{ id: string; resolve: (d: Decision) => void }> = [];

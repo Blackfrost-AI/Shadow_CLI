@@ -22,6 +22,7 @@ import { inferCapacity } from './inferCapacity.js';
 import { secretsScan } from './secretsScan.js';
 import { osvQuery } from './osvQuery.js';
 import { sastScan } from './sastScan.js';
+import { httpProbe } from './httpProbe.js';
 import { makeWatcherTool } from './watcherTool.js';
 import type { WatcherRegistry } from '../agent/watcher.js';
 
@@ -43,7 +44,6 @@ export { makeToolSearch } from './toolSearch.js';
 
 export { readFile } from './readFile.js';
 export { viewImage } from './viewImage.js';
-export { makeDescribeMediaTool, type VisionConfig } from './vision.js';
 export { writeFile } from './writeFile.js';
 export { editFile } from './editFile.js';
 export { multiEdit } from './multiEdit.js';
@@ -76,11 +76,13 @@ export function registerBuiltinTools(
     bg?: BgRegistry;
     /** Detached watcher registry; pass one to enable the `watcher` tool (survives the session). */
     watchers?: WatcherRegistry;
+    /** Register native multimodal `view_image`. Default true; set false when active model explicitly declares `capabilities.vision: false`. */
+    vision?: boolean;
   } = {},
 ): void {
   const bg = opts.bg ?? new BgRegistry();
   registry.register(readFile);
-  registry.register(viewImage);
+  if (opts.vision !== false) registry.register(viewImage);
   registry.register(writeFile);
   registry.register(editFile);
   registry.register(multiEdit);
@@ -102,6 +104,7 @@ export function registerBuiltinTools(
   if (opts.network !== false) {
     registry.register(webFetch);
     registry.register(webSearch);
+    registry.register(osvQuery);
   }
   // Worktree tools for agent isolation parity (always available; used by agent and direct)
   registry.register(makeWorktreeCreateTool());
@@ -118,11 +121,12 @@ export function registerBuiltinTools(
   // nothing in the default schema and are found via tool_search. Neither loads or runs a model.
   registry.register(inferRecon);
   registry.register(inferCapacity);
-  // Security research toolbelt: masked secret sweep (read) + OSV advisory lookup
-  // (network, brokered). Deferred — found via tool_search, zero default-schema cost.
+  // Security research toolbelt: masked secret sweep (read), local-first SAST scan,
+  // and authorized HTTP/TLS probing (enforces operator /ops scope + offline wall; loopback works offline).
+  // osv_query is registered under opts.network above so --offline never exposes it.
   registry.register(secretsScan);
-  registry.register(osvQuery);
   registry.register(sastScan);
+  registry.register(httpProbe);
   // Detached watchers: registered only when the caller supplies a registry, because the registry is
   // workspace-scoped and this function has no workspace root of its own.
   if (opts.watchers) registry.register(makeWatcherTool(opts.watchers));

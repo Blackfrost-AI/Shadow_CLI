@@ -153,6 +153,8 @@ export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
     sandboxMode: cfg.sandbox === 'off' ? 'danger-full-access' : 'workspace-write',
     models: cfg.models,
     fallbackModel: cfg.fallbackModel,
+    baseUrl: activePreset?.baseUrl ?? cfg.baseUrl,
+    selfHosted: activePreset?.selfHosted ?? cfg.selfHosted,
     // explicit config > family profile > global default, resolved on the live model
     parallelTools: resolveParallelTools(cfg, input.model),
   };

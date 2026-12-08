@@ -46,8 +46,8 @@ test('attachBgAgentDelivery → drain: a bus task_notification reaches the next 
   assert.equal(pending.size(), 0);
 });
 
-test('tui.tsx drains at exactly ONE seam, before the user message is built', () => {
-  const src = readFileSync(new URL('../src/tui.tsx', import.meta.url), 'utf8');
+test('src/app/app.ts drains at exactly ONE seam, before the user message is built', () => {
+  const src = readFileSync(new URL('../src/app/app.ts', import.meta.url), 'utf8');
   const drains = src.match(/drainTurnInput\(|pendingNotifications\?\.drain\(\)/g) ?? [];
   assert.equal(drains.length, 1, `one drain call site in the TUI (found ${drains.length})`);
   const seam = src.indexOf('drainTurnInput(');
@@ -69,7 +69,7 @@ test('turn build: the text block gates on taskText, not task — an image-only s
   // results whenever the composer was empty and only an image was attached — the drain had
   // already emptied the queue, so the notification was lost silently. The seam must key on
   // the MERGED text (task + drained notes).
-  const src = readFileSync(new URL('../src/tui.tsx', import.meta.url), 'utf8');
-  assert.match(src, /taskText \? \[\{ type: 'text', text: taskText \}\] : \[\]/, 'content gates on the merged taskText');
+  const src = readFileSync(new URL('../src/app/app.ts', import.meta.url), 'utf8');
+  assert.match(src, /taskText \? \[\{ type: 'text' as const, text: taskText \}\] : \[\]/, 'content gates on the merged taskText');
   assert.doesNotMatch(src, /task \? \[\{ type: 'text', text: taskText \}\]/, 'the old task-gated form must not return');
 });

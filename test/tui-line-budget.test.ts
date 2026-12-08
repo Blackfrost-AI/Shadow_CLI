@@ -15,22 +15,6 @@ const read = (p: string): string => readFileSync(new URL(p, root), 'utf8');
 /** `wc -l` semantics: count newlines, so a trailing newline doesn't add a phantom line. */
 const lineCount = (p: string): number => (read(p).match(/\n/g) ?? []).length;
 
-const TUI_MAX_LINES = 4_000;
-
-test('src/tui.tsx stays under its structural line budget', () => {
-  const count = lineCount('src/tui.tsx');
-  assert.ok(
-    count <= TUI_MAX_LINES,
-    `src/tui.tsx is ${count} lines; the budget is ${TUI_MAX_LINES}. ` +
-      'Extract the next slice under src/tui/ instead of growing the component file (plan 2.4).',
-  );
-});
-
-/**
- * The Snowfall shell had NO gate and accreted to exactly 5,000 lines — the same failure mode
- * tui.tsx had before plan 2.4. Ratchet only: new logic belongs in a src/app/* module
- * (dialogs, cells, overlay, autocomplete already model this).
- */
 const APP_MAX_LINES = 5_010;
 
 test('src/app/app.ts stays under its structural line budget', () => {
@@ -42,17 +26,15 @@ test('src/app/app.ts stays under its structural line budget', () => {
   );
 });
 
-test('the plan-2.4 extracted slices exist as their own modules', () => {
-  // The line budget is only honest if the slices it was cut into live OUTSIDE tui.tsx. If one of
-  // these is missing, someone reverted an extraction to dodge the gate by inlining elsewhere.
+test('extracted TUI modules exist as standalone files', () => {
   for (const p of [
-    'src/tui/slashMenu.ts', // slash-command menu + argument pickers (sessions, turns, models)
-    'src/tui/markdown.tsx', // transcript markdown renderer
-    'src/tui/chrome.tsx', // status strip, chrome markers, composer paint, flat items
-    'src/tui/headless.ts', // headless renderer for one-shot / piped runs
-    'src/tui/gate.ts', // InteractiveGate (the loop's ApprovalGate in TUI mode)
-    'src/tui/sanitize.ts', // assistant-text display sanitization
+    'src/app/appHelpers.ts',
+    'src/app/dialogs.ts',
+    'src/app/cells.ts',
+    'src/tui/headless.ts',
+    'src/tui/sanitize.ts',
+    'src/tui/types.ts',
   ]) {
-    assert.ok(existsSync(new URL(p, root)), `${p} missing — was an extraction reverted?`);
+    assert.ok(existsSync(new URL(p, root)), `${p} missing`);
   }
 });

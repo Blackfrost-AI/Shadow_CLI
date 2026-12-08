@@ -240,7 +240,27 @@ export const secretsScan: Tool<SecretsScanInput, SecretsScanData> = {
             continue;
           }
           filesScanned++;
-          const lines = buf.toString('utf8').split('\n');
+          const fullText = buf.toString('utf8');
+          const multilineRules = rules.filter((r) => r.pattern.source.includes('[\\s\\S]') || r.pattern.source.includes('\\n'));
+          const singleLineRules = rules.filter((r) => !multilineRules.includes(r));
+
+          // Multi-line shape rules (e.g. PEM private key blocks) run over the full file buffer.
+          for (const { id, pattern, secretGroup } of multilineRules) {
+            pattern.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            let guard = 0;
+            while ((m = pattern.exec(fullText)) !== null && guard++ < 20) {
+              const secret = m[secretGroup] ?? m[0];
+              let lineNum = 1;
+              for (let k = 0; k < m.index; k++) {
+                if (fullText.charCodeAt(k) === 10) lineNum++;
+              }
+              addFinding({ file: rel, line: lineNum, rule: id, preview: maskSecret(secret), kind: 'shape' });
+              if (m.index === pattern.lastIndex) pattern.lastIndex++;
+            }
+          }
+
+          const lines = fullText.split('\n');
           for (let i = 0; i < lines.length; i++) {
             if ((i & 255) === 0 && (ctx.signal?.aborted || Date.now() - start > TIME_LIMIT_MS)) {
               truncated = true;
@@ -248,8 +268,8 @@ export const secretsScan: Tool<SecretsScanInput, SecretsScanData> = {
             }
             const line = lines[i]!;
             if (line.length > 4000) continue; // skip minified mega-lines
-            // Shape rules (high confidence). Mask only the secret capture group.
-            for (const { id, pattern, secretGroup } of rules) {
+            // Single-line shape rules (high confidence). Mask only the secret capture group.
+            for (const { id, pattern, secretGroup } of singleLineRules) {
               pattern.lastIndex = 0;
               let m: RegExpExecArray | null;
               let guard = 0;
@@ -295,7 +315,7 @@ export const secretsScan: Tool<SecretsScanInput, SecretsScanData> = {
         }),
         MAX_OUTPUT_CHARS,
       );
-      return ok('secrets_scan', 'read', Date.now() - start, summary, data);
+      return { ...ok('secrets_scan', 'read', Date.now() - start, summary, data), summaryOnly: true };
     } catch (e) {
       return failNow('scan_error', (e as Error).message);
     }

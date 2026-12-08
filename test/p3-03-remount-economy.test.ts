@@ -22,7 +22,7 @@ const T: ViewportTheme = {
 const longText = 'The quick brown fox jumps over the lazy dog. '.repeat(12);
 const item: FlattenItem = { id: 1, kind: 'assistant', text: longText };
 
-const tui = readFileSync(new URL('../src/tui.tsx', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../src/app/app.ts', import.meta.url), 'utf8');
 
 test('P3-03: a remount at unchanged layout reuses wrap work — same inputs hit, same array back', () => {
   const before = flattenCacheStats.hits;
@@ -103,24 +103,21 @@ test('P3-03: the memo is a WeakMap keyed on the item — entries die with the it
   const flat = readFileSync(new URL('../src/tui/flatten.ts', import.meta.url), 'utf8');
   assert.match(flat, /new WeakMap<FlattenItem/, 'items leaving committed are GC’d with their cached rows');
   assert.doesNotMatch(flat, /flattenCacheReset/, 'no reset wiring exists to forget or mis-order');
-  assert.doesNotMatch(tui, /flattenCacheReset/, 'the TUI carries no cache-reset calls either');
+  assert.doesNotMatch(app, /flattenCacheReset/, 'the TUI carries no cache-reset calls either');
 });
 
-test('P3-03: FlatItem consults the epoch-independent cache — no bare flattenItem call survives in the TUI', () => {
-  // Plan 2.4 moved FlatItem from tui.tsx to tui/chrome.tsx; the invariant travels with it and
-  // now covers the WHOLE extracted surface (tui.tsx + src/tui/**), so a future extraction
-  // cannot smuggle a bare call back in.
-  const chrome = readFileSync(new URL('../src/tui/chrome.tsx', import.meta.url), 'utf8');
-  const i = chrome.indexOf('function FlatItem(');
-  assert.ok(i > 0, 'FlatItem still exists (in tui/chrome.tsx)');
-  const body = chrome.slice(i, i + 2000);
-  assert.match(body, /flattenItemCached\(/, 'FlatItem wraps via the memoized flatten');
+test('P3-03: FlatCell consults the epoch-independent cache — no bare flattenItem call survives in src/tui/', () => {
+  const cells = readFileSync(new URL('../src/app/cells.ts', import.meta.url), 'utf8');
+  const i = cells.indexOf('export class FlatCell');
+  assert.ok(i > 0, 'FlatCell exists in src/app/cells.ts');
+  const body = cells.slice(i, i + 4000);
+  assert.match(body, /flattenItemCached\(/, 'FlatCell wraps via the memoized flatten');
   // `flattenItemCached(` does not contain `flattenItem(`, so this is a true bare-call check.
   // flatten.ts is exempted: it holds the definition itself, not a call site.
   const surfaces = [
-    ['src/tui.tsx', tui],
+    ['src/app/app.ts', app],
     ...readdirSync(new URL('../src/tui/', import.meta.url))
-      .filter((f) => /\.(ts|tsx)$/.test(f) && f !== 'flatten.ts')
+      .filter((f) => /\.ts$/.test(f) && f !== 'flatten.ts')
       .map((f) => [`src/tui/${f}`, readFileSync(new URL(`../src/tui/${f}`, import.meta.url), 'utf8')]),
   ] as const;
   const bareCall = (src: string): boolean =>

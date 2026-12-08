@@ -12,6 +12,10 @@
  * never touches a shell.
  */
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { accessSync, constants, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 type CopySpec = { bin: string; args: string[] };
 
@@ -33,8 +37,6 @@ const LINUX_FALLBACKS: CopySpec[] = [
   { bin: 'xclip', args: ['-selection', 'clipboard'] },
   { bin: 'xsel', args: ['--clipboard', '--input'] },
 ];
-
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
 
 function pathSeparator(): ':' | ';' {
   // Windows PATH is ';'-delimited; splitting on ':' there corrupts drive letters
@@ -189,6 +191,123 @@ export function readClipboard(): Promise<string | null> {
       finish(Buffer.concat(chunks).toString('utf8'));
     });
   });
+}
+
+const READ_IMAGE_CAP_BYTES = 10 * 1024 * 1024;
+
+function runBinaryRead(bin: string, args: string[], capBytes: number, timeoutMs = 2500): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      resolve(null);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let done = false;
+    const finish = (val: Buffer | null): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      finish(null);
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', () => finish(null));
+    child.stdout?.on('data', (b: Buffer) => {
+      size += b.length;
+      if (size > capBytes) {
+        try { child.kill('SIGKILL'); } catch { /* gone */ }
+        finish(null);
+        return;
+      }
+      chunks.push(b);
+    });
+    child.on('close', (code) => {
+      if (code !== 0 || size === 0) {
+        finish(null);
+        return;
+      }
+      finish(Buffer.concat(chunks));
+    });
+  });
+}
+
+function sniffImageMediaType(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+/**
+ * Read an image (screenshot / copied picture) from the system clipboard, returning base64 + mediaType,
+ * or null if the clipboard holds no image (or no helper is available). Never throws.
+ */
+export async function readClipboardImage(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ mediaType: string; data: string } | null> {
+  if (platform === 'darwin') {
+    if (onPath('pngpaste')) {
+      const buf = await runBinaryRead('pngpaste', ['-'], READ_IMAGE_CAP_BYTES);
+      const mt = buf ? sniffImageMediaType(buf) : null;
+      if (buf && mt) return { mediaType: mt, data: buf.toString('base64') };
+    }
+    if (!onPath('osascript')) return null;
+    const outPath = join(tmpdir(), `shadow-clip-${randomUUID()}.png`);
+    const script = [
+      `set outFile to POSIX file ${JSON.stringify(outPath)}`,
+      'try',
+      '  set imgData to the clipboard as «class PNGf»',
+      'on error',
+      '  return "no-image"',
+      'end try',
+      'set fp to open for access outFile with write permission',
+      'set eof fp to 0',
+      'write imgData to fp',
+      'close access fp',
+      'return "ok"',
+    ].join('\n');
+    try {
+      const res = await runBinaryRead('osascript', ['-e', script], 1024, 3000);
+      if (res && res.toString('utf8').trim() === 'ok' && existsSync(outPath)) {
+        const st = statSync(outPath);
+        if (st.size > 0 && st.size <= READ_IMAGE_CAP_BYTES) {
+          const buf = readFileSync(outPath);
+          const mt = sniffImageMediaType(buf);
+          if (mt) return { mediaType: mt, data: buf.toString('base64') };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      try { rmSync(outPath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+  if (platform === 'linux' || platform === 'freebsd') {
+    const candidates: Array<{ bin: string; args: string[] }> = env.WAYLAND_DISPLAY
+      ? [
+          { bin: 'wl-paste', args: ['--type', 'image/png'] },
+          { bin: 'xclip', args: ['-selection', 'clipboard', '-t', 'image/png', '-o'] },
+        ]
+      : [{ bin: 'xclip', args: ['-selection', 'clipboard', '-t', 'image/png', '-o'] }];
+    for (const c of candidates) {
+      if (!onPath(c.bin)) continue;
+      const buf = await runBinaryRead(c.bin, c.args, READ_IMAGE_CAP_BYTES);
+      const mt = buf ? sniffImageMediaType(buf) : null;
+      if (buf && mt) return { mediaType: mt, data: buf.toString('base64') };
+    }
+  }
+  return null;
 }
 
 /**

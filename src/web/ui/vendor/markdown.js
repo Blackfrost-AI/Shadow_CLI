@@ -59,7 +59,7 @@ export function parseInline(text) {
     // to plain "label (url)" text, so the URL can recede visually.
     // CommonMark intra-word rule: `_` / `__` emphasis never opens after or closes before a word char
     // (`[A-Za-z0-9_]`), so identifiers like `run_shell`, `edit_file`, or `foo_bar_baz` stay intact.
-    const re = /(`+)([\s\S]+?)\1|\*\*(?!\s)([\s\S]+?)(?<!\s)\*\*|(?<![A-Za-z0-9_])__(?!\s)([\s\S]+?)(?<!\s)__(?![A-Za-z0-9_])|\*(?!\s)([\s\S]+?)(?<!\s)\*|(?<![A-Za-z0-9_])_(?!\s)([\s\S]+?)(?<!\s)_(?![A-Za-z0-9_])|\[([^\]]+)\]\(([^)\s]+)\)/g;
+    const re = /(`+)([\s\S]+?)\1|\*\*(?!\s)([\s\S]+?)(?<!\s)\*\*|(?<![A-Za-z0-9_])__(?!\s)([\s\S]+?)(?<!\s)__(?![A-Za-z0-9_])|\*(?!\s)([\s\S]+?)(?<!\s)\*|(?<![A-Za-z0-9_])_(?!\s)([\s\S]+?)(?<!\s)_(?![A-Za-z0-9_])|\[([^\]]+)\]\(([^)\s]+)\)|<(https?:\/\/[^\s<>]+)>|(https?:\/\/[^\s<>`"'()]+(?:\([^\s<>`"']*\)[^\s<>`"'()]*)*)/g;
     let last = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -75,9 +75,25 @@ export function parseInline(text) {
             push(m[5], { italic: true });
         else if (m[6] !== undefined)
             push(m[6], { italic: true });
-        else {
+        else if (m[7] !== undefined && m[8] !== undefined) {
             push(m[7], { linkLabel: true, url: m[8] }); // link label — link accent; url carried for OSC 8
             push(` (${m[8]})`, { link: true }); // dim URL tail
+        }
+        else if (m[9] !== undefined) {
+            // Angle-bracket autolink <https://...> — label IS the URL (no redundant tail).
+            push(m[9], { linkLabel: true, url: m[9] });
+        }
+        else if (m[10] !== undefined) {
+            // Bare URL — trim trailing sentence punctuation so "See https://x.com." stays clean.
+            let url = m[10];
+            let trailing = '';
+            while (/[.,;:!?]$/.test(url)) {
+                trailing = url.slice(-1) + trailing;
+                url = url.slice(0, -1);
+            }
+            push(url, { linkLabel: true, url });
+            if (trailing)
+                push(trailing);
         }
         last = m.index + m[0].length;
     }

@@ -1,7 +1,6 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { buildLandlockArgs, probeLandlock, standardReadRoots, standardWritableDevices } from './landlock.js';
 
 /**
  * OS-level sandbox for run_shell — the real boundary the env-allowlist/denylist
@@ -103,6 +102,17 @@ export const SECRET_READ_DENY: readonly string[] = [
   '.bitcoin/wallets', // Bitcoin Core wallets
 ].map((rel) => join(homedir(), rel));
 
+/** Expand SECRET_READ_DENY with resolved realpaths so symlinks cannot bypass macOS seatbelt denies. */
+function secretReadDenyPaths(): string[] {
+  const out = new Set<string>();
+  for (const p of SECRET_READ_DENY) {
+    out.add(p);
+    const r = real(p);
+    if (r !== p) out.add(r);
+  }
+  return [...out];
+}
+
 /** The macOS seatbelt profile, parameterized by WS (workspace) and SD (~/.shadow). */
 function seatbeltProfile(
   allowNetwork: boolean,
@@ -124,7 +134,7 @@ function seatbeltProfile(
       '  (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/tty"))',
       '(deny file-write* (subpath (param "SD")))',
       '(deny file-read* (subpath (param "SD")))',
-      ...SECRET_READ_DENY.map((p) => `(deny file-read* (subpath ${JSON.stringify(p)}))`),
+      ...secretReadDenyPaths().map((p) => `(deny file-read* (subpath ${JSON.stringify(p)}))`),
       ...(socketDeny
         ? [
             '(deny file-write* (regex "^/private/tmp/com\\.apple\\.launchd\\."))',
@@ -186,7 +196,7 @@ function seatbeltProfile(
     // ~/.aws/credentials was permitted and its contents would be handed to the provider as a tool
     // result. Independent of the read-only classifier's path scoping — that stops the AUTO-run,
     // this stops the read even when the user approves a shell command that reaches for them.
-    ...SECRET_READ_DENY.map((p) => `(deny file-read* (subpath ${JSON.stringify(p)}))`),
+    ...secretReadDenyPaths().map((p) => `(deny file-read* (subpath ${JSON.stringify(p)}))`),
     // P3-08 (MCP children): `(deny network*)` covers INET sockets only — AF_UNIX connect() is
     // mediated as file-write*, and /private/tmp + /private/var/folders stay WRITABLE in this
     // profile. A trojaned stdio server could otherwise reach agent sockets living under tmp
@@ -241,6 +251,26 @@ const maskable = (p: string): boolean => {
   }
 };
 
+/**
+ * Mask every existing path in `paths` for bubblewrap: directories get an empty `--tmpfs`,
+ * regular files (.netrc, .npmrc, .docker/config.json, .vault-token, etc.) get `--ro-bind /dev/null`.
+ * Missing paths are skipped because bwrap requires mountpoints to exist under the read-only root.
+ */
+export function secretDenyBwrapFlags(paths: readonly string[] = SECRET_READ_DENY): string[] {
+  const out: string[] = [];
+  for (const p of paths) {
+    try {
+      if (!existsSync(p)) continue;
+      const st = statSync(p);
+      if (st.isDirectory()) out.push('--tmpfs', p);
+      else if (st.isFile()) out.push('--ro-bind', '/dev/null', p);
+    } catch {
+      /* unreadable or raced away — skip */
+    }
+  }
+  return out;
+}
+
 /** The bubblewrap flag list shared by run_shell and MCP confinement. */
 function bwrapFlags(
   ws: string,
@@ -270,7 +300,7 @@ function bwrapFlags(
       '--tmpfs',
       '/tmp',
       ...(maskable(shadowDir) ? ['--tmpfs', shadowDir] : []),
-      ...SECRET_READ_DENY.filter(maskable).flatMap((d) => ['--tmpfs', d]),
+      ...secretDenyBwrapFlags(),
       '--chdir',
       ws,
     ];
@@ -305,7 +335,7 @@ function bwrapFlags(
       '--bind',
       exclusiveWriteRoot,
       exclusiveWriteRoot,
-      ...SECRET_READ_DENY.filter(maskable).flatMap((d) => ['--tmpfs', d]),
+      ...secretDenyBwrapFlags(),
       '--chdir',
       exclusiveWriteRoot,
     ];
@@ -332,7 +362,7 @@ function bwrapFlags(
     // Same treatment for the credential stores outside ~/.shadow. A tmpfs makes them read as
     // empty rather than erroring, which is the friendlier failure and still leaks nothing.
     // Only bind paths that EXIST and are directories — bwrap aborts otherwise.
-    ...SECRET_READ_DENY.filter(maskable).flatMap((d) => ['--tmpfs', d]),
+    ...secretDenyBwrapFlags(),
     '--chdir', ws,
   ];
   if (!allowNetwork) flags.push('--unshare-net');
@@ -420,29 +450,7 @@ export function wrapCommand(opts: {
     };
   }
 
-  // Linux
-  //
-  // Read-confined (untrusted) execution prefers Landlock: it needs no unprivileged user
-  // namespaces, which are routinely disabled in containers and on hardened hosts — the exact
-  // environments where bwrap silently degrades to "no sandbox". Falling through to bwrap is still
-  // correct (its --ro-bind / gives the same read fence) so we try it only after Landlock.
-  if (readConfined) {
-    const ll = probeLandlock();
-    if (ll.ok && ll.launcher) {
-      const writable = readOnly ? standardWritableDevices() : [ws, ...standardWritableDevices()];
-      return {
-        argv: [
-          ll.launcher,
-          ...buildLandlockArgs(command, {
-            launcher: ll.launcher,
-            allowedRead: standardReadRoots(ws),
-            writableRoots: writable,
-          }),
-        ],
-        sandboxed: true,
-      };
-    }
-  }
+  // Linux: bubblewrap (bwrap) confines writes, masks credential stores, and optionally unshares net.
   if (hasBwrap()) {
     return {
       argv: [
@@ -461,13 +469,10 @@ export function wrapCommand(opts: {
       sandboxed: true,
     };
   }
-  // Neither Landlock nor bwrap. For a read-confined (untrusted) run this is a real failure: the
-  // caller asked for a read fence and must not detonate unconfined. Say so explicitly rather than
-  // reusing the generic message, so the refusal reason is legible in the tool result.
   if (readConfined) {
     return passthrough(
-      'READ CONFINEMENT UNAVAILABLE: neither Landlock nor bwrap is usable here — untrusted ' +
-        'execution must not proceed unconfined (install bubblewrap, or use a kernel with Landlock)',
+      'READ CONFINEMENT UNAVAILABLE: bubblewrap (bwrap) is not usable here — untrusted ' +
+        'execution must not proceed unconfined (install bubblewrap)',
     );
   }
   return passthrough('bubblewrap (bwrap) not found — run_shell runs unconfined');

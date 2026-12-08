@@ -56,13 +56,8 @@ test('the production build starts from a clean dist directory', () => {
   );
 });
 
-test('the test command includes quoted TS and TSX globs', () => {
+test('the test command includes the quoted TS test glob', () => {
   assert.match(pkg.scripts.test ?? '', /"test\/\*\*\/\*\.test\.ts"/);
-  assert.match(
-    pkg.scripts.test ?? '',
-    /"test\/\*\*\/\*\.test\.tsx"/,
-    'component regression tests were silently excluded from the nominal whole-suite command',
-  );
 });
 
 test('the dist checker invokes npm-cli.js through Node, never a platform shell shim', () => {
@@ -158,10 +153,13 @@ test('the pre-push hook installs itself', () => {
     'missing version bump "structurally impossible"');
 });
 
-test('@types/react matches the React actually installed', () => {
-  const major = (v: string): string => v.replace(/^[^0-9]*/, '').split('.')[0]!;
-  assert.equal(major(pkg.devDependencies['@types/react']!), major(pkg.dependencies.react!),
-    'React 19 types over React 18 let `<Ctx value={x}>` typecheck and break at runtime');
+test('legacy Ink and React dependencies stay removed', () => {
+  for (const retired of ['ink', 'react']) {
+    assert.equal(pkg.dependencies?.[retired], undefined, `${retired} must not be re-added to dependencies`);
+  }
+  for (const retired of ['@types/react', 'ink-testing-library']) {
+    assert.equal(pkg.devDependencies?.[retired], undefined, `${retired} must not be re-added to devDependencies`);
+  }
 });
 
 test('mirror scrub tools are committed privately and excluded from the public mirror', () => {

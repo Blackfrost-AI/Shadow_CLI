@@ -146,6 +146,7 @@ export function evaluateOffline(active: {
   label?: string;
   gguf?: string;
   mlx?: string;
+  vllm?: string;
   baseUrl?: string;
 }): OfflineDecision {
   if (isLocalModelTarget(active)) return { ok: true };

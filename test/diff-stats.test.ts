@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatDiffStats } from '../src/tui.js';
+import { formatDiffStats } from '../src/tui/format.js';
 
 test('formatDiffStats: counts + and − lines, ignores elision and file headers', () => {
   assert.equal(formatDiffStats([]), '');

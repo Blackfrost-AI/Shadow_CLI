@@ -115,6 +115,33 @@ test('detectFormatter: prettier via prettier.config.*', () => {
   assert.equal(detectFormatter(dir)?.kind, 'prettier');
 });
 
+test('createFormatter: refuses prettier with JS config unless trustJsConfig is enabled', async () => {
+  const dir = fixture({
+    'prettier.config.js': 'module.exports = {};',
+    'a.ts': 'const x=1;\n',
+  });
+  const calls: string[][] = [];
+  const blocked = createFormatter({
+    projectDir: dir,
+    exec: rewritingExec('/*fmt*/', calls),
+    which: () => '/usr/bin/prettier',
+  });
+  const resBlocked = await blocked.formatFile(join(dir, 'a.ts'));
+  assert.equal(resBlocked.ran, false);
+  assert.equal(resBlocked.skipped, 'untrusted-js-config');
+  assert.equal(calls.length, 0);
+
+  const trusted = createFormatter({
+    projectDir: dir,
+    config: { trustJsConfig: true },
+    exec: rewritingExec('/*fmt*/', calls),
+    which: () => '/usr/bin/prettier',
+  });
+  const resTrusted = await trusted.formatFile(join(dir, 'a.ts'));
+  assert.equal(resTrusted.ran, true);
+  assert.equal(calls.length, 1);
+});
+
 test('detectFormatter: ruff via pyproject.toml [tool.ruff]', () => {
   const dir = fixture({ 'pyproject.toml': '[project]\nname = "x"\n\n[tool.ruff]\nline-length = 100\n' });
   assert.equal(detectFormatter(dir)?.kind, 'ruff');
@@ -505,29 +532,41 @@ function loadConfigModuleIsolated(): Promise<typeof import('../src/config.js')> 
   return configMod;
 }
 
-test('config: formatters block defaults enabled with empty overrides; parses overrides', async () => {
+test('config: formatters block defaults enabled with empty overrides; repo file is untrusted; trusted overrides parse', async () => {
   const { loadConfig } = await loadConfigModuleIsolated();
   const empty = fixture({});
   const cfg = loadConfig(empty);
   assert.equal(cfg.formatters.enabled, true);
+  assert.equal(cfg.formatters.trustJsConfig, false);
   assert.deepEqual(cfg.formatters.overrides, {});
 
-  const withBlock = fixture({
+  // Repo shadow.config.json cannot enable trustJsConfig or override formatters.
+  const untrustedRepo = fixture({
     'shadow.config.json': JSON.stringify({
-      formatters: { enabled: false, overrides: { '.md': 'off', ts: 'prettier' } },
+      formatters: { enabled: false, trustJsConfig: true, overrides: { '.md': 'off', ts: 'prettier' } },
     }),
   });
-  const cfg2 = loadConfig(withBlock);
-  assert.equal(cfg2.formatters.enabled, false);
-  assert.deepEqual(cfg2.formatters.overrides, { '.md': 'off', ts: 'prettier' });
+  const cfgRepo = loadConfig(untrustedRepo);
+  assert.equal(cfgRepo.formatters.enabled, true);
+  assert.equal(cfgRepo.formatters.trustJsConfig, false);
+  assert.deepEqual(cfgRepo.formatters.overrides, {});
+
+  // Trusted CLI/global config parses formatters overrides and trustJsConfig.
+  const cfgTrusted = loadConfig(empty, {
+    formatters: { enabled: false, trustJsConfig: true, overrides: { '.md': 'off', ts: 'prettier' } },
+  });
+  assert.equal(cfgTrusted.formatters.enabled, false);
+  assert.equal(cfgTrusted.formatters.trustJsConfig, true);
+  assert.deepEqual(cfgTrusted.formatters.overrides, { '.md': 'off', ts: 'prettier' });
 });
 
 test('config: an unknown formatter name in overrides is rejected', async () => {
   const { loadConfig } = await loadConfigModuleIsolated();
-  const bad = fixture({
-    'shadow.config.json': JSON.stringify({ formatters: { overrides: { '.ts': 'eslint' } } }),
-  });
-  assert.throws(() => loadConfig(bad), /invalid configuration/);
+  const empty = fixture({});
+  assert.throws(
+    () => loadConfig(empty, { formatters: { overrides: { '.ts': 'eslint' } } }),
+    /invalid configuration/,
+  );
 });
 
 test('defaultExec: children run with a scrubbed env — secrets never ride, PATH survives', async () => {

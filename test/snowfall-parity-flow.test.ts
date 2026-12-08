@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { TuiAltScreen } from '@earendil-works/pi-tui';
-import type { SnowfallEditor } from '../src/app/snowfall.js';
+import type { ShadowEditor } from '../src/app/layout.js';
 import type { ConsultationRequest, ConsultationResult, ConsultationRuntime, ConsultationService } from '../src/agent/consultation.js';
-import type { TuiOpts } from '../src/tui.js';
+import type { TuiOpts } from '../src/tui/types.js';
 import { isolateHome, assertStoreIsolated } from './helpers/isolateHome.js';
 import { HeadlessTerminal } from './helpers/snowfallTerminal.js';
 
@@ -81,7 +81,7 @@ test('Snowfall review, consultation follow-up and native team flows preserve foc
     system: 'Controlled terminal fixture.', workspaceRoot: root, autonomy: 'manual', bypass: false, offline: true, version: 'test',
     consultations, runNativeTool,
   }, terminal);
-  const inspect = app as unknown as { tui: TuiAltScreen; editor: SnowfallEditor; running: boolean; runSlash(command: string): void };
+  const inspect = app as unknown as { tui: TuiAltScreen; editor: ShadowEditor; running: boolean; runSlash(command: string): void };
   const run = app.run();
   const screen = () => terminal.lines().join('\n');
   try {

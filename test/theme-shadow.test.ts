@@ -7,7 +7,7 @@ import {
   backgroundSequence,
   themeBackground,
   type Palette,
-} from '../src/tui.js';
+} from '../src/tui/theme.js';
 
 /** WCAG relative luminance + contrast ratio, so the ADA claims are measured, not asserted. */
 function luminance(hex: string): number {

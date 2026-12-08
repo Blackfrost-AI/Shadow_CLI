@@ -7,6 +7,33 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [13.1.0] — 2026-12-07
+
+### Added
+
+- **Long-horizon coding & 6-hour clock fix (`src/config.ts`, `src/cli/flags.ts`, `src/index.ts`, `src/agent/budget.ts`, `src/agent/loop.ts`, `src/agent/consultation.ts`, `src/tools/runShell.ts`, `src/provider/responses.ts`, `src/agent/bootstrap.ts`).**
+  - Raised default `maxIterations: 0` wall-clock backstop (`DEFAULT_BACKSTOP_WALL_CLOCK_SEC`) from 6h to **72h**.
+  - Added `--long-horizon` (`SHADOW_LONG_HORIZON=1`) and `--max-wall-sec 0` (`SHADOW_MAX_WALL_SEC=0`) to run without wall-clock stops with 6h sub-agent headroom (max 72h).
+  - Raised consultation automatic backstop and `run_shell` foreground timeout ceiling from 30m to 2h.
+  - Added mid-session OAuth token refresh (`refreshApiKey`) on `ResponsesProvider` for multi-hour imported Codex sessions and explicit stop-axis findings when a budget/wall-clock ceiling is hit.
+- **Operator-tunable engagement authorization & `http_probe` (`src/security/engagementAuth.ts`, `src/security/ops/operator.ts`, `src/tools/httpProbe.ts`, `src/safety/egress.ts`).**
+  - Added `/ops scope` presets (`local-app`, `lab`, `web-engagement`, `offline-audit`), structured targets/exclusions, and `/ops auth` masked 0600 target credentials (protected from model edits via `touchesConfigFile`).
+  - Added `http_probe` for authorized raw HTTP/header/cookie/security-header/redirect probing routed through `shadowFetch` with mechanical scope enforcement, automatic in-scope auth attachment (never leaked cross-origin), cloud-metadata hard blocks, and zero-friction loopback probing for locally built apps even under `--offline`.
+- **Cyber toolbelt upgrades (`src/tools/osvQuery.ts`, `src/tools/binRecon.ts`, `src/tools/patchBytes.ts`, `src/tools/opsDispatch.ts`).**
+  - Added lockfile batch scanning (`package-lock.json`, `requirements.txt`, `go.mod`, `Cargo.lock`) via OSV `querybatch`.
+  - Added `hashes`, `entropy`, and `strings` (ASCII + UTF-16LE + RE2 filter) actions to `bin_recon`.
+  - Extended `patch_bytes` from Mach-O-only to Mach-O, ELF (32/64), and PE (PE32/PE32+) with identical `expected_hex`, single-segment bounds, atomic swap, SQL receipt, and verified revert guarantees.
+  - Fixed offline `auditor` dispatch so offline engagements strip `osv_query` instead of denying the whole worker.
+- **Ghostty OSC 8 links, inline image transcoding & `Ctrl+V` screenshots (`src/util/hyperlinks.ts`, `src/util/markdown.ts`, `src/util/termImage.ts`, `src/util/clipboard.ts`, `src/app/cells.ts`, `src/app/appHelpers.ts`).**
+  - Fixed OSC 8 clickable links across Ghostty/Kitty/WezTerm/Alacritty/Warp/Zed, auto-linked bare URLs in markdown, underlined links, and preserved URLs across hard-wrapped lines; added `SHADOW_MOUSE=0` option.
+  - Wired JPEG/WebP/TIFF→PNG transcoding for inline images, fixed iTerm2 OSC 1337 base64 filename encoding, unified inline-vs-OS-viewer fallback, and added `/image <path|paste|open|clear>` + `Ctrl+V` clipboard screenshot paste.
+
+### Changed & Removed
+
+- **Retired legacy Ink/React renderer and legacy vision plugin.** Deleted `src/tui.tsx`, `src/tui/keybindings/*`, `src/tui/keys/*`, `src/tools/vision.ts` (`describe_media`), dead Landlock/endpoint/waterfall modules, 60 legacy test files, and `ink`/`react`/`@types/react`/`ink-testing-library` dependencies (−26k net lines). Renamed internal layout module (`src/app/layout.ts`) and symbols to Shadow.
+- **Security, sandbox & offline hardening (`src/config.ts`, `src/agent/formatter.ts`, `src/safety/sandbox.ts`, `src/safety/offline.ts`, `src/tools/sastScan.ts`, `src/tools/secretsScan.ts`).**
+  - Made `formatters` global-only and blocked untrusted JS/TS Prettier configs; masked secret files in all `bwrap` modes and expanded macOS Seatbelt realpaths; armed offline/egress policy before `resolveAutoModel`; preserved `baseUrl`/`selfHosted` isolation in fallback; sandboxed `semgrep`; fixed multi-line private key detection in `secrets_scan`; and added `summaryOnly` to prevent untrusted payload leaks outside `envelopUntrusted`.
+
 ## [13.0.1] — 2026-12-05
 
 ### Fixed

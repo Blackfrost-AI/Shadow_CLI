@@ -371,7 +371,14 @@ export class PendingDialog implements Component {
       if (n < q.options.length) {
         const opt = q.options[n]!;
         this.host.cursors[this.questionIndex] = n;
-        this.host.selections[this.questionIndex] = [opt.label];
+        if (q.multiSelect) {
+          const cur = this.host.selections[this.questionIndex] ?? [];
+          this.host.selections[this.questionIndex] = cur.includes(opt.label)
+            ? cur.filter((x) => x !== opt.label)
+            : [...cur, opt.label];
+        } else {
+          this.host.selections[this.questionIndex] = [opt.label];
+        }
         this.host.repaint();
       }
     }
@@ -803,13 +810,17 @@ export class PendingDialog implements Component {
         ? `  ${style.green('y')}/${style.red('n')}/${style.purple('a')}`
         : `  ${style.green('(y)')}es  ${style.red('(n)')}o  ${style.purple('(a)')}lways`;
     }
+    const hasPrefix = prefixGrant(this.req) !== null;
     if (compact) {
-      return `  ${style.green('y')}/${style.red('n')}/${style.cyan('s')}/${style.cyan('f')}/${style.purple('a')}`;
+      return hasPrefix
+        ? `  ${style.green('y')}/${style.red('n')}/${style.cyan('s')}/${style.cyan('f')}/${style.purple('a')}`
+        : `  ${style.green('y')}/${style.red('n')}/${style.cyan('s')}/${style.purple('a')}`;
     }
     return (
       '  ' +
       `${style.green('(y)')}es  ${style.red('(n)')}o  ${style.cyan('(s)')}ession  ` +
-      `${style.cyan('(f)')}prefix  ${style.purple('(a)')}lways`
+      (hasPrefix ? `${style.cyan('(f)')}prefix  ` : '') +
+      `${style.purple('(a)')}lways`
     );
   }
 }

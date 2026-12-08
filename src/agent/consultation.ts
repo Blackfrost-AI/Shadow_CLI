@@ -152,7 +152,7 @@ export class ConsultationService {
         }, raw.model ?? cfg.model, cfg.priceTable, Date.now(),
         // Restored records must keep a wall bound too: the automatic backstop is no longer part
         // of the persisted remaining ceilings, so re-apply it here (same rule as new records).
-        cfg.budget.maxWallClockSec === undefined ? 1800 : undefined);
+        cfg.budget.maxWallClockSec === undefined ? 7200 : undefined);
         budget.accrueSubagent(spent);
         const interrupted = raw.summary.status === 'running';
         this.records.set(raw.summary.id, {
@@ -200,9 +200,9 @@ export class ConsultationService {
         cfg.model,
         cfg.priceTable,
         Date.now(),
-        // The 30-min default is an automatic BACKSTOP (non-inheritable), not an operator ceiling.
+        // The 2-hour default is an automatic BACKSTOP (non-inheritable), not an operator ceiling.
         // An operator-set maxWallClockSec stays in limits above and still inherits normally.
-        cfg.budget.maxWallClockSec === undefined ? 1800 : undefined,
+        cfg.budget.maxWallClockSec === undefined ? 7200 : undefined,
       ),
     };
     this.records.set(id, record);

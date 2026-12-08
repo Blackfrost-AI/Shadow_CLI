@@ -22,25 +22,25 @@ test('D1: Context.setBudget moves the compaction threshold for a live session', 
 });
 
 test('D1: the /model clamp actually tells the Context, not just the HUD', () => {
-  const src = readFileSync(new URL('../src/tui.tsx', import.meta.url), 'utf8');
-  const i = src.indexOf('opts.cfg.contextBudget = nextPolicy.contextBudget;');
+  const src = readFileSync(new URL('../src/app/modelSwitch.ts', import.meta.url), 'utf8');
+  const i = src.indexOf('host.cfg.contextBudget = nextPolicy.contextBudget;');
   assert.ok(i > 0, 'the clamp site exists');
   assert.match(
-    src.slice(i, i + 900),
-    /context\.setPolicy\(nextPolicy, true\)/,
+    src.slice(i, i + 400),
+    /host\.context\.setPolicy\(nextPolicy, true\)/,
     'without this the complete live policy stays frozen at construction (including stale provider usage)',
   );
 });
 
-test('D2: /clear exits plan mode for REAL, not just in React state', () => {
-  const src = readFileSync(new URL('../src/tui/slash.ts', import.meta.url), 'utf8'); // P3-02: the /clear handler lives in slash.ts
-  const i = src.indexOf("setPlanMode({ mode: 'implement' }); // drop any stale plan title");
-  assert.ok(i > 0, 'the /clear reset exists');
+test('D2: /clear exits plan mode for REAL, not just in UI state', () => {
+  const src = readFileSync(new URL('../src/app/app.ts', import.meta.url), 'utf8');
+  const i = src.indexOf("case '/clear':");
+  assert.ok(i > 0, 'the /clear handler exists');
   assert.match(
-    src.slice(Math.max(0, i - 600), i),
-    /opts\.planMode\?\.exit\(\)/,
-    'setPlanMode alone changed the BADGE while PlanModeState stayed active — plan.block() kept ' +
-      'entering the system prompt and every write was denied with no on-screen explanation',
+    src.slice(i, i + 1800),
+    /this\.opts\.planMode\?\.exit\(\)/,
+    'clearing UI state alone would leave PlanModeState active — plan.block() would keep ' +
+      'entering the system prompt and denying writes with no on-screen explanation',
   );
 });
 

@@ -461,11 +461,12 @@ export class ResponsesProvider implements Provider {
   readonly wire = 'responses' as const;
   readonly promptCaching = true;
   readonly allowAutomaticFallback: boolean | undefined;
-  private readonly apiKey: string | undefined;
+  private apiKey: string | undefined;
+  private readonly refreshApiKey: ((signal?: AbortSignal) => Promise<string | undefined>) | undefined;
   private readonly extraHeaders: Record<string, string> | undefined;
-  private readonly baseUrl: string;
+  readonly baseUrl: string;
   private readonly model: string;
-  private readonly selfHosted: boolean;
+  readonly selfHosted: boolean;
   private readonly idleTimeoutMs: number | undefined;
   private readonly firstByteTimeoutMs: number | undefined;
   private readonly streamRetries: number | undefined;
@@ -488,8 +489,10 @@ export class ResponsesProvider implements Provider {
     streamRetries?: number;
     reasoningRoundtrip?: 'turn' | 'last' | 'none';
     chatgptPlan?: boolean;
+    refreshApiKey?: (signal?: AbortSignal) => Promise<string | undefined>;
   }) {
     this.apiKey = opts.apiKey;
+    this.refreshApiKey = opts.refreshApiKey;
     this.extraHeaders = opts.extraHeaders;
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.model = opts.model;
@@ -511,6 +514,13 @@ export class ResponsesProvider implements Provider {
   }
 
   async *send(req: CompletionRequest): AsyncIterable<ProviderEvent> {
+    if (this.refreshApiKey) {
+      const fresh = await this.refreshApiKey(req.signal).catch(() => undefined);
+      if (fresh) {
+        this.apiKey = fresh;
+        registerSecret(fresh);
+      }
+    }
     const model = req.model || this.model;
     const headers: Record<string, string> = { 'content-type': 'application/json', ...this.extraHeaders };
     if (this.apiKey) headers.Authorization = 'Bearer ' + this.apiKey;

@@ -34,10 +34,9 @@ import { applyHunks, parsePatch } from '../src/tools/applyPatch.js';
 import { diffLines } from '../src/util/diff.js';
 import { parseInline, wrapSpans } from '../src/util/markdown.js';
 import { resolveClipboardBin } from '../src/util/clipboard.js';
-import { InteractiveGate } from '../src/tui/gate.js';
 import { printableText, isKeyChar, isSpaceKey } from '../src/app/overlayInput.js';
 import { LiveToolTracker, OpsHudCache } from '../src/app/liveTools.js';
-import { buildTurnImageBlocks, parseEditorCommand } from '../src/app/appHelpers.js';
+import { buildTurnImageBlocks, parseEditorCommand, PiGate } from '../src/app/appHelpers.js';
 import { PendingDialog } from '../src/app/dialogs.js';
 import { ActivityPanel } from '../src/app/activity.js';
 import { stripInvisible } from '../src/util/width.js';
@@ -313,8 +312,8 @@ test('Wave 5: LiveToolTracker tracks parallel tools + shell tail; OpsHudCache ra
   assert.equal(cache.read(3500), 'ops #2', 'refreshed past TTL');
 });
 
-test('Wave 5: InteractiveGate settles pre-aborted signals immediately without deadlocking', async () => {
-  const gate = new InteractiveGate();
+test('Wave 5: PiGate settles pre-aborted signals immediately without deadlocking', async () => {
+  const gate = new PiGate();
   const ac = new AbortController();
   ac.abort();
   const decision = await gate.request({
@@ -374,6 +373,6 @@ test('Wave 5: neutral ImageBlock, argv-safe parseEditorCommand, PendingDialog di
     () => {},
     () => 30,
   );
-  const out = stripInvisible(panel.render(45).join('\n')).replace(/\s+/g, '');
+  const out = stripInvisible(panel.render(45).join('\n')).replace(/[│\s]+/g, '');
   assert.ok(out.includes('0123456789'.repeat(8)), 'no 4-char wrap deletion in ActivityPanel');
 });

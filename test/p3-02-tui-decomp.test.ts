@@ -123,28 +123,10 @@ test('P3-02: Ctrl-O and fresh-identity resets invalidate the cache via full pass
   assert.deepEqual(entriesOf(r3.runs), entriesOf(computeToolRuns(copy as never, true)));
 });
 
-test('P3-02: the append-only invariant the cache relies on is pinned in tui.tsx + slash.ts', () => {
-  // computeToolRunsAppendable's O(1) boundary check is exact ONLY because committed is append-only
-  // (pushLine) or replaced wholesale (/clear, context repaint). If a new setCommitted site ever
-  // mutates or swaps MIDDLE entries, the cache can silently go stale — this pin names the contract.
-  // Since the P3-02 decomposition the /clear handler lives in src/tui/slash.ts, so the pin
-  // covers BOTH files: pushLine's append stayed in tui.tsx, the two wholesale resets split.
-  const tui = readFileSync(new URL('../src/tui.tsx', import.meta.url), 'utf8');
-  const slash = readFileSync(new URL('../src/tui/slash.ts', import.meta.url), 'utf8');
-  const sites = (tui.match(/setCommitted\(/g) ?? []).length + (slash.match(/setCommitted\(/g) ?? []).length;
-  assert.equal(sites, 3, 'exactly three setCommitted sites: pushLine append + two wholesale resets');
-  const updater = tui.match(/setCommitted\(\(c\) => \{[\s\S]{0,200}?\[\.\.\.c, /);
-  assert.ok(updater, 'the pushLine site appends via [...c, entry] — never edits in place');
-  const resets = (tui.match(/setCommitted\(\[\]\)/g) ?? []).length + (slash.match(/setCommitted\(\[\]\)/g) ?? []).length;
-  assert.equal(resets, 2, 'the other two sites replace the array wholesale with []');
-});
-
-test('P3-02 phase 3: spinner renders never rebuild tool groups from committed history', () => {
-  // Groups now accumulate at the event boundary and close before entering Ink Static. The old
-  // cached regrouping pass is gone: even a memoized update could not repaint already-printed rows.
-  // Keep the original performance contract: no historical tool scan on a spinner render.
-  const tui = readFileSync(new URL('../src/tui.tsx', import.meta.url), 'utf8');
-  assert.match(tui, /const activity = useActivity\(\)/, 'activity is maintained separately from Static');
-  assert.doesNotMatch(tui, /computeToolRuns(?:Appendable)?\(/, 'no historical regrouping in the component');
-  assert.doesNotMatch(tui, /toolRun=\{/, 'Static rows cannot absorb already-committed children');
+test('P3-02: ShadowApp never rebuilds tool groups from committed history on spinner ticks', () => {
+  const app = readFileSync(new URL('../src/app/app.ts', import.meta.url), 'utf8');
+  const i = app.indexOf('private startTicker(): void {');
+  assert.ok(i > 0, 'startTicker exists in ShadowApp');
+  const body = app.slice(i, i + 900);
+  assert.doesNotMatch(body, /computeToolRuns(?:Appendable)?\(|rebuildRuns\(/, 'no historical regrouping on spinner ticks');
 });

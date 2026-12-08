@@ -27,6 +27,8 @@ import {
   type FatSlice,
   type MachoSliceInfo,
 } from '../security/macho.js';
+import { isElf, parseElf, vaToOffset as elfVaToOffset, ElfError } from '../security/elf.js';
+import { isPe, parsePe, vaToOffset as peVaToOffset, PeError } from '../security/pe.js';
 import { EvidenceStore } from '../security/evidence.js';
 import { fail, ok, type Tool, type ToolResult } from './types.js';
 
@@ -193,16 +195,16 @@ export const patchBytes: Tool<PatchBytesInput> = {
   deferred: true,
   searchAliases: [
     'patch', 'patching', 'binary', 'malware', 'sample', 'modify', 'edit', 'hex',
-    'byte', 'bytes', 'write', 'revert', 'rollback', 'backup', 'offset', 'macho',
+    'byte', 'bytes', 'write', 'revert', 'rollback', 'backup', 'offset', 'macho', 'elf', 'pe',
     'instrument', 'tamper', 'disable', 'nop', 'hijack', 'implant', 'payload',
   ],
   inputSchema: schema,
   description:
-    'Byte-exact Mach-O patching with a mandatory pre/post proof. Requires expected_hex to ' +
-    'match the bytes actually on disk before writing (fails closed on mismatch), patches ' +
-    'inside the selected fat slice only, writes atomically, keeps a full pre-patch backup, ' +
-    'and records a unique receipt in the SQL evidence ledger. `revert` restores the original ' +
-    'only when the backup and current patched image still match that receipt.',
+    'Byte-exact Mach-O, ELF, and PE patching with a mandatory pre/post proof. Requires expected_hex to ' +
+    'match the bytes actually on disk before writing (fails closed on mismatch), patches inside a single ' +
+    'file-backed segment/section (and selected fat slice for Mach-O), writes atomically, keeps a full ' +
+    'pre-patch backup, and records a unique receipt in the SQL evidence ledger. `revert` restores the ' +
+    'original only when the backup and current patched image still match that receipt.',
   async run(input, ctx): Promise<ToolResult<unknown>> {
     const start = Date.now();
     let resolved: string;
@@ -416,59 +418,109 @@ export const patchBytes: Tool<PatchBytesInput> = {
         );
       }
 
-      const parsed: BinaryLayout = layout(buf);
-      const slice = selectSlice(parsed, input.arch);
-      const info: MachoSliceInfo = parseSlice(buf, slice);
       let fileOffset: number;
       let vaHex: string | undefined;
-      if (input.va) {
-        if (!/^0x[0-9a-fA-F]{1,16}$/.test(input.va)) {
-          return fail(
-            'patch_bytes',
-            'write',
-            Date.now() - start,
-            'bad_va',
-            'va must be 0x-prefixed hex.',
-          );
+      let archLabel: string;
+      let rangeStart = 0;
+      let rangeEnd = buf.length;
+
+      if (isElf(buf)) {
+        const elf = parseElf(buf);
+        archLabel = elf.archName;
+        if (input.arch && input.arch !== elf.archName) {
+          return fail('patch_bytes', 'write', Date.now() - start, 'unknown_arch', `ELF image is ${elf.archName}; no slice for ${input.arch}.`);
         }
-        const va = BigInt(input.va);
-        const mapping = vaToOffset(info, va, slice);
-        if (!mapping) {
-          return fail(
-            'patch_bytes',
-            'write',
-            Date.now() - start,
-            'va_unmapped',
-            `VA ${input.va} does not map to file bytes in slice ${slice.archName}.`,
-          );
+        if (input.va) {
+          if (!/^0x[0-9a-fA-F]{1,16}$/.test(input.va)) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'bad_va', 'va must be 0x-prefixed hex.');
+          }
+          const va = BigInt(input.va);
+          const mapping = elfVaToOffset(elf, va);
+          if (!mapping) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'va_unmapped', `VA ${input.va} does not map to file bytes in ELF (${elf.archName}).`);
+          }
+          const endMapping = elfVaToOffset(elf, va + BigInt(expected.length - 1));
+          if (!endMapping || endMapping.segment !== mapping.segment || endMapping.offset !== mapping.offset + expected.length - 1) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'range_unmapped', 'Patch range leaves the mapped file-backed ELF segment.');
+          }
+          fileOffset = mapping.offset;
+          vaHex = input.va;
+        } else {
+          fileOffset = input.offset!;
         }
-        const endMapping = vaToOffset(info, va + BigInt(expected.length - 1), slice);
-        if (
-          !endMapping ||
-          endMapping.segment !== mapping.segment ||
-          endMapping.offset !== mapping.offset + expected.length - 1
-        ) {
-          return fail(
-            'patch_bytes',
-            'write',
-            Date.now() - start,
-            'range_unmapped',
-            'Patch range leaves the mapped file-backed segment.',
-          );
+      } else if (isPe(buf)) {
+        const pe = parsePe(buf);
+        archLabel = pe.archName;
+        if (input.arch && input.arch !== pe.archName) {
+          return fail('patch_bytes', 'write', Date.now() - start, 'unknown_arch', `PE image is ${pe.archName}; no slice for ${input.arch}.`);
         }
-        fileOffset = mapping.offset;
-        vaHex = input.va;
+        if (input.va) {
+          if (!/^0x[0-9a-fA-F]{1,16}$/.test(input.va)) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'bad_va', 'va must be 0x-prefixed hex.');
+          }
+          const va = BigInt(input.va);
+          const mapping = peVaToOffset(pe, va);
+          if (!mapping) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'va_unmapped', `VA ${input.va} does not map to file bytes in PE (${pe.archName}).`);
+          }
+          const endMapping = peVaToOffset(pe, va + BigInt(expected.length - 1));
+          if (!endMapping || endMapping.segment !== mapping.segment || endMapping.offset !== mapping.offset + expected.length - 1) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'range_unmapped', 'Patch range leaves the mapped file-backed PE section.');
+          }
+          fileOffset = mapping.offset;
+          vaHex = input.va;
+        } else {
+          fileOffset = input.offset!;
+        }
       } else {
-        fileOffset = input.offset!;
+        const parsed: BinaryLayout = layout(buf);
+        const slice = selectSlice(parsed, input.arch);
+        const info: MachoSliceInfo = parseSlice(buf, slice);
+        archLabel = slice.archName;
+        rangeStart = slice.offset;
+        rangeEnd = slice.offset + slice.size;
+        if (input.va) {
+          if (!/^0x[0-9a-fA-F]{1,16}$/.test(input.va)) {
+            return fail('patch_bytes', 'write', Date.now() - start, 'bad_va', 'va must be 0x-prefixed hex.');
+          }
+          const va = BigInt(input.va);
+          const mapping = vaToOffset(info, va, slice);
+          if (!mapping) {
+            return fail(
+              'patch_bytes',
+              'write',
+              Date.now() - start,
+              'va_unmapped',
+              `VA ${input.va} does not map to file bytes in slice ${slice.archName}.`,
+            );
+          }
+          const endMapping = vaToOffset(info, va + BigInt(expected.length - 1), slice);
+          if (
+            !endMapping ||
+            endMapping.segment !== mapping.segment ||
+            endMapping.offset !== mapping.offset + expected.length - 1
+          ) {
+            return fail(
+              'patch_bytes',
+              'write',
+              Date.now() - start,
+              'range_unmapped',
+              'Patch range leaves the mapped file-backed segment.',
+            );
+          }
+          fileOffset = mapping.offset;
+          vaHex = input.va;
+        } else {
+          fileOffset = input.offset!;
+        }
       }
-      const sliceEnd = slice.offset + slice.size;
-      if (fileOffset < slice.offset || expected.length > sliceEnd - fileOffset) {
+      if (fileOffset < rangeStart || expected.length > rangeEnd - fileOffset) {
         return fail(
           'patch_bytes',
           'write',
           Date.now() - start,
           'offset_out_of_slice',
-          `Patch range is outside the ${slice.archName} slice.`,
+          `Patch range is outside the ${archLabel} slice.`,
         );
       }
       const actual = buf.subarray(fileOffset, fileOffset + expected.length);
@@ -486,7 +538,7 @@ export const patchBytes: Tool<PatchBytesInput> = {
           'patch_bytes',
           'write',
           Date.now() - start,
-          `Dry run: would patch ${expected.length} byte(s) at ${vaHex ?? 'offset ' + fileOffset} in slice ${slice.archName}.`,
+          `Dry run: would patch ${expected.length} byte(s) at ${vaHex ?? 'offset ' + fileOffset} in slice ${archLabel}.`,
           { dryRun: true },
         );
       }
@@ -512,7 +564,7 @@ export const patchBytes: Tool<PatchBytesInput> = {
         receipt = writeReceipt(ctx, resolved, {
           kind: 'patch_bytes',
           target: input.path,
-          arch: slice.archName,
+          arch: archLabel,
           va: vaHex,
           offset: fileOffset,
           bytes: { expected: expected.toString('hex'), new: next.toString('hex') },
@@ -538,11 +590,14 @@ export const patchBytes: Tool<PatchBytesInput> = {
         'patch_bytes',
         'write',
         Date.now() - start,
-        `Patched ${next.length} byte(s) at ${vaHex ?? 'offset ' + fileOffset} in slice ${slice.archName} of ${input.path}. Backup retained; receipt ${receipt}.`,
+        `Patched ${next.length} byte(s) at ${vaHex ?? 'offset ' + fileOffset} in slice ${archLabel} of ${input.path}. Backup retained; receipt ${receipt}.`,
         { receipt, backupPath },
       );
     } catch (error) {
-      const code = error instanceof MachoError ? error.code : 'patch_error';
+      const code =
+        error instanceof MachoError || error instanceof ElfError || error instanceof PeError
+          ? error.code
+          : 'patch_error';
       return fail('patch_bytes', 'write', Date.now() - start, code, (error as Error).message);
     }
   },

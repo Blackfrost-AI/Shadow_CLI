@@ -7,13 +7,13 @@
 import type { AutocompleteItem, OverlayHandle, Terminal, TuiAltScreen } from '@earendil-works/pi-tui';
 import { EFFORT_LEVELS, EFFORT_SUMMARIES } from '../agent/effort.js';
 import type { MissionSnapshot } from '../agent/mission.js';
-import type { TuiOpts } from '../tui.js';
+import type { TuiOpts } from '../tui/types.js';
 import type { Effort } from '../provider/provider.js';
 import { sandboxConfinement } from '../safety/sandbox.js';
 import { saveGlobalConfig } from '../state/globalStore.js';
 import { listResumableSessions } from '../state/resume.js';
 import type { RewindableTurn } from '../state/rewind.js';
-import type { OutputStyle } from '../styles.js';
+import type { OutputStyle } from '../agent/styles.js';
 import { terminalCommandsFor } from '../tui/commandCatalog.js';
 import type { CustomCommand } from '../tui/customCommands.js';
 import type { FlattenItem } from '../tui/flatten.js';
@@ -38,7 +38,7 @@ import { approvalText } from '../util/approvalText.js';
 import type { SlashCommandSpec } from './autocomplete.js';
 import { PI_KEYS } from './keymap.js';
 import { ChoicePicker } from './picker.js';
-import type { SnowfallEditor } from './snowfall.js';
+import type { ShadowEditor } from './layout.js';
 import type { TmuxConnection } from '../tmux/client.js';
 
 type PushLine = (partial: Partial<FlattenItem> & { text: string }) => void;
@@ -308,7 +308,7 @@ function buildArgCompleter(
 export interface HistorySearchHost {
   terminal: Terminal;
   tui: TuiAltScreen;
-  editor: SnowfallEditor;
+  editor: ShadowEditor;
   closePicker: () => void;
   setPickerHandle: (h: OverlayHandle | null) => void;
   pushLine: PushLine;
@@ -411,7 +411,10 @@ export function runShadowConfig(host: ConfigCommandHost, arg: string): void {
       { text: `autonomy ${host.autonomy} · autoClassifier ${cfg.autoClassifier ? 'on' : 'off'} · fastMode ${cfg.fastMode ? 'on' : 'off'}`, dimColor: true },
       { text: `effort ${cfg.effort} · cacheTtl ${cfg.cacheTtl} · parallelTools ${cfg.parallelTools ? 'on' : 'off'}${cfg.costWarnUSD != null ? ` · costWarn $${cfg.costWarnUSD}` : ''}`, dimColor: true },
       { text: `temperature ${formatTemperature(cfg.temperature)} · self-hosted models only`, dimColor: true },
-      { text: `maxIterations ${cfg.maxIterations || 'unlimited'} · contextBudget ${cfg.contextBudget.toLocaleString()}`, dimColor: true },
+      {
+        text: `maxIterations ${cfg.maxIterations || 'unlimited'} · wallClock ${cfg.budget?.maxWallClockSec ? `${Math.round((cfg.budget.maxWallClockSec / 3600) * 10) / 10}h` : 'unlimited'} · contextBudget ${cfg.contextBudget.toLocaleString()}`,
+        dimColor: true,
+      },
       { text: `${cfg.models?.length ?? 0} models configured · API keys hidden`, dimColor: true },
       { text: `Editable here: ${SAFE_CONFIG_KEYS.join(', ')}`, dimColor: true },
     ],

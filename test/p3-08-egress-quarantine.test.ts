@@ -373,9 +373,9 @@ test('mcpServerLines: the confinement row reports the EFFECTIVE jail state, neve
 });
 
 test('structural: /mcp get passes the effective jail state into the display row', () => {
-  const slash = readFileSync(join(repoRoot, 'src/tui/slash.ts'), 'utf8');
-  assert.match(slash, /mcpServerLines\(name, server, \{/);
-  assert.match(slash, /toolAvailable: sandboxToolAvailable\(\)/);
+  const app = readFileSync(join(repoRoot, 'src/app/app.ts'), 'utf8');
+  assert.match(app, /mcpServerLines\(name, server, \{/);
+  assert.match(app, /toolAvailable: sandboxToolAvailable\(\)/);
 });
 
 test('structural: egress is a project-untrusted config key (global-only quarantine)', () => {

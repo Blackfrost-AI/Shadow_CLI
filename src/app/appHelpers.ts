@@ -4,6 +4,8 @@
  * search highlights, argv-safe external editor, neutral ImageBlock, error hints, PiGate).
  */
 import { spawnSync } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { basename, isAbsolute, resolve } from 'node:path';
 import type { EditorTheme, SelectListTheme, TuiAltScreenOptions } from '@earendil-works/pi-tui';
 import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import type { ApprovalDecision, ApprovalGate, ApprovalRequest } from '../agent/approval.js';
@@ -11,7 +13,9 @@ import type { ContentBlock } from '../provider/provider.js';
 import type { FlattenItem } from '../tui/flatten.js';
 import { C } from '../tui/theme.js';
 import { openEditorFile } from '../tui/externalEditor.js';
-import { copyToClipboard, readClipboard } from '../util/clipboard.js';
+import { copyToClipboard, readClipboard, readClipboardImage } from '../util/clipboard.js';
+import { imageMediaType, MAX_IMAGE_BYTES } from '../util/image.js';
+import { saveAndOpen } from '../util/termImage.js';
 import { providerErrorHint } from '../util/errorHints.js';
 import { openExternalUrl } from '../util/openLink.js';
 import { redactString } from '../util/redact.js';
@@ -67,16 +71,18 @@ export class PiGate implements ApprovalGate {
 /** Build native pi-tui@1.8.0 TuiAltScreenOptions: non-resetting search styles, redacted clipboard
  *  selection copy (with trailing whitespace stripped), right-click paste, and clickable links. */
 export function buildAltScreenOptions(opts: {
+  mouse?: boolean;
   linkClickOpen?: boolean;
   onRightClickPaste?: (text: string) => void;
 }): TuiAltScreenOptions {
   return {
+    ...(opts.mouse !== undefined ? { mouse: opts.mouse } : {}),
     // Non-resetting ANSI toggles so search highlights don't blow away surrounding row styling.
     searchMatchStyle: (text) => `\x1b[4m${fgAnsi(C.cyan)}${text}\x1b[24;39m`,
     searchCurrentMatchStyle: (text) => `\x1b[1;7m${text}\x1b[22;27m`,
     searchNavigationButtonStyle: (text, hovered) =>
       hovered ? `\x1b[1;7m${fgAnsi(C.accent)}${text}\x1b[22;27;39m` : style.fg(C.accent, text),
-    scrollToEndIndicator: () => style.fg(C.accent, ' ↓ Latest · End '),
+    scrollToEndIndicator: () => style.fg(C.accent, ' ↓ Latest · Ctrl+End '),
     openUrl: opts.linkClickOpen ? (url: string) => void openExternalUrl(url) : undefined,
     copySelection: async (raw: string) => {
       // Strip trailing padding spaces from full-bleed rows and redact any credentials before
@@ -291,4 +297,113 @@ export function buildToolCommitPayload(
       meta,
     },
   };
+}
+
+/** Handle `/image [path | paste | open | clear]` cleanly in one place. */
+export async function runImageSlashCommand(
+  arg: string,
+  host: {
+    workspaceRoot: string;
+    attachments: Array<{ mediaType: string; data: string; alt?: string }>;
+    visionExplicitlyOff: boolean;
+    pushLine: (p: Partial<FlattenItem> & { text: string }) => void;
+    pushImageCell: (bytes: string, mediaType: string, alt: string, source: string) => void;
+    requestRender: () => void;
+  },
+): Promise<void> {
+  if (!arg) {
+    const n = host.attachments.length;
+    host.pushLine({
+      text: n
+        ? `  ${n} image(s) queued for the next message. /image open to view · /image clear to drop.`
+        : '  Usage: /image <path> | /image paste | /image open | /image clear (or press Ctrl+V to paste a screenshot).',
+      dimColor: true,
+    });
+    return;
+  }
+  if (/^(clear|none|off)$/i.test(arg)) {
+    host.attachments.length = 0;
+    host.pushLine({ text: '  Image attachments cleared.', dimColor: true });
+    return;
+  }
+  if (/^open$/i.test(arg)) {
+    const last = host.attachments[host.attachments.length - 1];
+    if (!last) {
+      host.pushLine({ text: '  No queued image to open. Use /image <path> or /image paste first.', dimColor: true });
+      return;
+    }
+    const saved = saveAndOpen(Buffer.from(last.data, 'base64'), last.mediaType, last.alt ?? 'image');
+    host.pushLine({ text: `  Opened image in viewer · ${saved}`, color: C.cyan });
+    return;
+  }
+  if (/^paste$/i.test(arg)) {
+    const clip = await readClipboardImage();
+    if (!clip) {
+      host.pushLine({ text: '  No image found on the clipboard.', dimColor: true });
+      host.requestRender();
+      return;
+    }
+    if (host.visionExplicitlyOff) {
+      host.pushLine({ text: '  Note: active model is marked non-vision (capabilities.vision=false); switch to a vision model to send.', color: C.yellow });
+    }
+    host.attachments.push({ mediaType: clip.mediaType, data: clip.data, alt: 'clipboard' });
+    host.pushImageCell(clip.data, clip.mediaType, 'clipboard', 'clipboard');
+    host.pushLine({ text: `  Attached clipboard image (${clip.mediaType}) — sends with your next message.`, color: C.cyan });
+    host.requestRender();
+    return;
+  }
+  const absImg = isAbsolute(arg) ? arg : resolve(host.workspaceRoot, arg);
+  const mediaType = imageMediaType(absImg);
+  if (!mediaType) {
+    host.pushLine({ kind: 'error', text: `  Unsupported image type: ${arg} (use png/jpg/gif/webp).`, color: C.red });
+    return;
+  }
+  try {
+    const info = statSync(absImg);
+    if (!info.isFile()) {
+      host.pushLine({ kind: 'error', text: `  Not a file: ${absImg}`, color: C.red });
+      return;
+    }
+    if (info.size > MAX_IMAGE_BYTES) {
+      host.pushLine({ kind: 'error', text: `  Image is too large: ${arg} (${(info.size / 1024 / 1024).toFixed(1)} MiB; max 20 MiB).`, color: C.red });
+      return;
+    }
+    if (host.visionExplicitlyOff) {
+      host.pushLine({ text: '  Note: active model is marked non-vision (capabilities.vision=false); switch to a vision model to send.', color: C.yellow });
+    }
+    const data = readFileSync(absImg).toString('base64');
+    host.attachments.push({ mediaType, data, alt: basename(absImg) });
+    host.pushImageCell(data, mediaType, basename(absImg), absImg);
+    host.pushLine({ text: `  Attached ${basename(absImg)} (${mediaType}) — sends with your next message.`, color: C.cyan });
+  } catch (e) {
+    host.pushLine({ kind: 'error', text: `  Could not read ${arg}: ${(e as Error).message}`, color: C.red });
+  }
+}
+
+/** Handle Ctrl+V: prefer pasting a clipboard image (screenshot), falling back to clipboard text. */
+export async function pasteClipboardSmart(host: {
+  attachments: Array<{ mediaType: string; data: string; alt?: string }>;
+  visionExplicitlyOff: boolean;
+  insertText: (text: string) => void;
+  pushLine: (p: Partial<FlattenItem> & { text: string }) => void;
+  pushImageCell: (bytes: string, mediaType: string, alt: string, source: string) => void;
+  flash: (msg: string, ms?: number) => void;
+  requestRender: () => void;
+}): Promise<void> {
+  const clipImg = await readClipboardImage();
+  if (clipImg) {
+    if (host.visionExplicitlyOff) {
+      host.pushLine({ text: '  Note: active model is marked non-vision (capabilities.vision=false).', color: C.yellow });
+    }
+    host.attachments.push({ mediaType: clipImg.mediaType, data: clipImg.data, alt: 'clipboard' });
+    host.pushImageCell(clipImg.data, clipImg.mediaType, 'clipboard', 'clipboard');
+    host.flash(`Attached screenshot (${clipImg.mediaType})`, 2000);
+    host.requestRender();
+    return;
+  }
+  const text = await readClipboard();
+  if (text) {
+    host.insertText(text);
+    host.requestRender();
+  }
 }

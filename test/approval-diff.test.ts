@@ -1,45 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import React from 'react';
-import { render } from 'ink-testing-library';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { buildApprovalDiff, PendingOverlay } from '../src/tui/overlays.js';
+import { buildApprovalDiff } from '../src/tui/approvalDiff.js';
 import type { ToolCall } from '../src/provider/provider.js';
 
-/**
- * F10-04 — edit/write/patch approval dialogs must show the pending CHANGE, not a one-line gist.
- * Users were approving file mutations blind: the committed transcript renders `meta.diff` only
- * AFTER the tool ran. These tests drive the pure builder directly, plus two overlay renders to
- * prove the dialog actually paints the diff (and that non-file tools are untouched).
- */
 const call = (name: string, input: unknown): ToolCall => ({ id: 't1', name, input }) as unknown as ToolCall;
-
-const COLORS = { fg: '#fff', dim: '#999', green: '#0f0', cyan: '#0ff', yellow: '#ff0', red: '#f00', purple: '#f0f' };
-const ANSI = /\x1b\[[0-9;]*m/g;
-
-function renderPending(c: ToolCall, rows = 40): string {
-  const pending = { id: 'ap_t', kind: 'permission' as const, call: c, risk: 'write' as const, preview: `${c.name} preview`, reason: 'test' };
-  const { lastFrame, unmount } = render(
-    React.createElement(PendingOverlay, {
-      pending: pending as never,
-      cols: 120,
-      rows,
-      pageMargin: 4,
-      colors: COLORS,
-      activeQuestion: undefined,
-      activeQuestionIndex: 0,
-      pendingQuestionsLength: 0,
-      activeQuestionSelection: [],
-      questionCursor: {},
-      autoAnswerSecs: null,
-    } as never),
-  );
-  const frame = (lastFrame() ?? '').replace(ANSI, '');
-  unmount();
-  return frame;
-}
 
 test('edit_file: removed and added lines carry correct +/- tags', () => {
   const d = buildApprovalDiff(
@@ -162,37 +129,4 @@ test('non-file tools and malformed inputs fall back to null (one-line preview ke
   assert.equal(buildApprovalDiff(call('multi_edit', { path: 'a.ts', edits: 'nope' }), 20), null);
   assert.equal(buildApprovalDiff(call('apply_patch', { patch: '' }), 20), null);
   assert.equal(buildApprovalDiff(call('apply_patch', 'not an object'), 20), null);
-});
-
-test('the rendered dialog paints the diff for a pending edit_file', () => {
-  const frame = renderPending(
-    call('edit_file', { path: 'src/x.ts', old_string: 'const a = 1;\nreturn a;', new_string: 'const a = 2;\nreturn a;' }),
-  );
-  assert.match(frame, /action: edit_file src\/x\.ts/, 'the action row names tool + path');
-  assert.match(frame, /\+1 −1/, 'the +N −M stat line matches the committed-diff convention');
-  assert.match(frame, /- const a = 1;/, 'the removed line is visible before approval');
-  assert.match(frame, /\+ const a = 2;/, 'the added line is visible before approval');
-});
-
-test('the rendered dialog caps a huge diff with the elision marker', () => {
-  const oldText = Array.from({ length: 120 }, (_, i) => `old line ${i}`).join('\n');
-  const newText = Array.from({ length: 120 }, (_, i) => `new line ${i}`).join('\n');
-  const frame = renderPending(call('edit_file', { path: 'big.ts', old_string: oldText, new_string: newText }));
-  assert.match(frame, /more diff lines not shown — deny and inspect if unsure/);
-});
-
-test('a short terminal keeps the plain preview (no diff rows in the frame budget)', () => {
-  const frame = renderPending(
-    call('edit_file', { path: 'src/x.ts', old_string: 'const a = 1;', new_string: 'const a = 2;' }),
-    18,
-  );
-  assert.match(frame, /action: edit_file preview/, 'the one-line preview is untouched');
-  assert.doesNotMatch(frame, /- const a = 1;/);
-});
-
-test('regression: run_shell dialog is unchanged — command preview, no diff chrome', () => {
-  const frame = renderPending(call('run_shell', { command: 'rm -rf /', description: 'List files' }));
-  assert.match(frame, /action: run_shell preview/, 'the one-line preview still carries the action');
-  assert.match(frame, /Why: test/);
-  assert.doesNotMatch(frame, /−|diff lines not shown/, 'no diff stat or marker appears for a shell call');
 });

@@ -218,8 +218,15 @@ export function makeOpsDispatchTool(deps: OpsToolDeps, launcher?: OpsAgentLaunch
                 return denyHint(g, intent, `archetype '${archetype}' does not resolve to its canonical definition (shadowed or altered def) — refusing to spawn.`, t0);
               }
               // CANONICAL constants only — a workspace shadow def can never widen this plan.
-              const toolPlan = canonicalOpsTools(archetype);
+              // Offline auditor fix: when scope omits allow-network, drop network-only advisory
+              // tools (osv_query) from the dispatch plan so offline code/secrets/SAST audits run
+              // cleanly while workerGate continues to deny osv_query at call time.
+              const canonicalPlan = canonicalOpsTools(archetype);
               const checkProfiles = Array.isArray(intent.payload.checkProfiles) ? (intent.payload.checkProfiles as string[]) : [];
+              const rawPolicy = policyFromScope(run.engagementId, eng!.scope, canonicalPlan, checkProfiles, maxWorkers);
+              const toolPlan = rawPolicy.allowNetwork
+                ? canonicalPlan
+                : canonicalPlan.filter((t) => t !== 'osv_query');
               const policy = policyFromScope(run.engagementId, eng!.scope, toolPlan, checkProfiles, maxWorkers);
               const binding = checkRunBinding(policy, run);
               if (!binding.allow) return denyHint(g, intent, binding.reason, t0);

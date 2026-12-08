@@ -17,7 +17,6 @@ const store = await import('../src/state/globalStore.js');
 assertStoreIsolated(store.GLOBAL_DIR, isolated.home);
 const { ShadowApp } = await import('../src/app/app.js');
 const { recordEgress } = await import('../src/safety/egress.js');
-const { findSlashCommand, runSlashCommand } = await import('../src/tui/slash.js');
 after(() => rmSync(isolated.home, { recursive: true, force: true }));
 
 function workspace(t: { after(fn: () => void): void }, gitRepo = true) {
@@ -328,22 +327,21 @@ test('pi doctor runs local diagnostics without contacting a provider', (t) => {
   assert.match(h.text(), /sandbox-policy:/);
 });
 
-test('pi keybindings are renderer-specific and unsupported commands explain the boundary', (t) => {
+test('shadow keybindings are listed and retired Ink commands are unknown', (t) => {
   const teams: string[] = [];
   const h = harness(workspace(t, false).cwd, [], { state: { doTeam: (arg: string) => teams.push(arg) } });
   h.app.runSlash('/keybindings show');
   for (const command of ['/vim', '/table', '/statusline echo unsafe']) h.app.runSlash(command);
 
   const text = h.text();
-  assert.match(text, /pi keybindings/i);
+  assert.match(text, /shadow keybindings/i);
   assert.match(text, /Shift\+Tab\s+toggle plan mode/);
-  assert.match(text, /~\/\.shadow\/keybindings\.json is Ink-only/);
-  for (const name of ['/vim', '/statusline']) {
-    assert.match(text, new RegExp(`${name} is unavailable in Shadow`));
-  }
+  assert.match(text, /Ctrl\+V\s+paste clipboard image/);
+  assert.doesNotMatch(text, /Ink-only/);
+  assert.match(text, /Unknown command: \/vim/);
+  assert.match(text, /Unknown command: \/statusline/);
   assert.match(text, /Shadow collaboration uses \/team and \/consult/);
   assert.deepEqual(teams, [''], '/table routes to the collaboration preset picker');
-  assert.doesNotMatch(text, /Unknown command/);
 
   const unknown = harness(workspace(t, false).cwd);
   unknown.app.runSlash('/not-a-shadow-command');
@@ -516,63 +514,4 @@ test('pi model list and catalog mutations persist without provider calls', (t) =
   assert.equal(saved.selfHosted, undefined);
   assert.equal(saved.lastModel, 'Second Model');
   assert.equal(saved.models?.find((model) => model.label === 'Second Model')?.disabled, undefined);
-});
-
-test('Ink /model default persists the next launch without relabeling the live transport', () => {
-  const models: ModelEntry[] = [
-    {
-      label: 'Live Local',
-      provider: 'openai',
-      model: 'local-model',
-      baseUrl: 'http://127.0.0.1:8000/v1',
-      selfHosted: true,
-    },
-    { label: 'Cloud Next', provider: 'anthropic', model: 'cloud-model' },
-  ];
-  const cfg = {
-    provider: 'openai',
-    model: 'local-model',
-    baseUrl: 'http://127.0.0.1:8000/v1',
-    selfHosted: true,
-    lastModel: 'Live Local',
-    models,
-  };
-  resetGlobalConfig(cfg);
-  const currentRef = { current: { provider: 'openai', model: 'local-model' } };
-  const activeTargetRef = {
-    current: { baseUrl: 'http://127.0.0.1:8000/v1', selfHosted: true },
-  };
-  const output: Array<{ text?: string }> = [];
-  const ctx = {
-    setLine() {},
-    setMenuIndex() {},
-    pushLine: (line: { text?: string }) => output.push(line),
-    opts: { cfg },
-    currentRef,
-    activeTargetRef,
-  };
-
-  runSlashCommand(ctx as never, findSlashCommand('/model')!, '/model default "Cloud Next"');
-
-  assert.deepEqual(cfg, {
-    provider: 'openai',
-    model: 'local-model',
-    baseUrl: 'http://127.0.0.1:8000/v1',
-    selfHosted: true,
-    lastModel: 'Live Local',
-    models,
-  });
-  assert.deepEqual(currentRef.current, { provider: 'openai', model: 'local-model' });
-  assert.deepEqual(activeTargetRef.current, {
-    baseUrl: 'http://127.0.0.1:8000/v1',
-    selfHosted: true,
-  });
-  assert.match(output.map((line) => line.text).join('\n'), /Default model saved for next launch: Cloud Next/);
-
-  const saved = JSON.parse(readFileSync(join(isolated.shadowDir, 'config.json'), 'utf8')) as Record<string, unknown>;
-  assert.equal(saved.provider, 'anthropic');
-  assert.equal(saved.model, 'cloud-model');
-  assert.equal(saved.baseUrl, undefined);
-  assert.equal(saved.selfHosted, undefined);
-  assert.equal(saved.lastModel, 'Cloud Next');
 });

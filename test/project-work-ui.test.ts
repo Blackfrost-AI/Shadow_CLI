@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolResult } from '../src/tools/types.js';
 import type { Budget } from '../src/agent/budget.js';
-import type { TuiOpts } from '../src/tui.js';
+import type { TuiOpts } from '../src/tui/types.js';
 import { isolateHome, assertStoreIsolated } from './helpers/isolateHome.js';
 
 const isolated = isolateHome('project-work-ui');
