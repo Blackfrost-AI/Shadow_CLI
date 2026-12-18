@@ -87,6 +87,8 @@ function commandHarness(root: string, state: Record<string, unknown> = {}) {
     switcher: { isSwitching: false },
     autonomy: 'manual',
     current: { provider: 'mock', model: 'mock-model' },
+    provider: { name: 'mock' },
+    effort: 'high',
     activeTarget: { selfHosted: false },
     contextPct: 0,
     costUSD: 0,
@@ -364,6 +366,32 @@ test('pi /status includes the active profile and every contributed key', (t) => 
   assert.match(h.text(), /model=mock-model/);
   assert.match(h.text(), /effort=max/);
   assert.match(h.text(), /contextBudget=128000/);
+});
+
+test('pi /status reports the effective effort of the live endpoint', (t) => {
+  const h = commandHarness(workspace(t), {
+    effort: 'max',
+    provider: { name: 'mock', selection: { wireModel: 'mock-model', effortScale: ['low', 'high'] } },
+  });
+  h.app.runSlash('/status');
+  assert.match(h.text(), /effort\s+high/);
+});
+
+test('pi /model list and /provider show the selected preset when two labels share a wire ID', (t) => {
+  const root = workspace(t);
+  const models = ['First', 'Second'].map((label, i) => ({
+    label, provider: 'mock', model: 'mock-model', temperature: i,
+  }));
+  const h = commandHarness(root, {
+    opts: { workspaceRoot: root, cfg: { provider: 'mock', model: 'mock-model', models, temperature: 0.25 } },
+    activeTarget: { selfHosted: true },
+    provider: { name: 'mock', selection: { label: 'Second', wireModel: 'mock-model', temperature: 1 } },
+  });
+  h.app.runSlash('/model list');
+  h.app.runSlash('/provider');
+  assert.match(h.text(), /● Second/);
+  assert.doesNotMatch(h.text(), /● First/);
+  assert.match(h.text(), /temperature: 1\.0/);
 });
 
 test('pi /export html uses the common workspace jail and bare /export writes markdown', (t) => {

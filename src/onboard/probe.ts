@@ -131,7 +131,7 @@ export function parseModelCatalog(body: unknown): string[] | null {
   return unique(ids);
 }
 
-async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
+export async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
   const declared = Number(response.headers.get('content-length') ?? '0');
   if (Number.isFinite(declared) && declared > MAX_CATALOG_BYTES) {
     throw new Error('model catalog is larger than 2 MiB');

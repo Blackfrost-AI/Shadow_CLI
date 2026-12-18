@@ -3,14 +3,48 @@ import type { Tool } from './types.js';
 import type { ToolSchema } from '../provider/provider.js';
 import { canonicalToolName } from './aliases.js';
 
+export type ToolRegistryChangeReason =
+  | 'register'
+  | 'unregister'
+  | 'set-denied'
+  | 'reveal'
+  | 'mcp-register'
+  | 'mcp-unregister'
+  | 'mcp-reconnect'
+  | 'mcp-disable';
+export interface ToolRegistryChange {
+  revision: number;
+  reason: ToolRegistryChangeReason;
+  tool?: string;
+  server?: string;
+}
+export interface RegistryMutationMetadata {
+  reason?: ToolRegistryChangeReason;
+  server?: string;
+}
+interface SearchToken {
+  text: string;
+  field: 'name' | 'description' | 'parameters';
+}
+
 /**
  * Search tokens for a tool: its name plus every `searchAliases` entry, split on non-word chars.
  * Shared by both matchers so alias handling cannot drift between them.
  */
-function tokensFor(t: Tool): string[] {
-  return [t.name.toLowerCase(), ...(t.searchAliases ?? []).map((a) => a.toLowerCase())]
-    .flatMap((s) => s.split(/[^a-z0-9]+/))
+function tokenize(text: string): string[] {
+  const words = text
+    .normalize('NFC')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
+  return words.flatMap((word) =>
+    /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u.test(word)
+      ? [
+          word,
+          ...Array.from({ length: Math.max(0, word.length - 1) }, (_, i) => word.slice(i, i + 2)),
+        ]
+      : [word],
+  );
 }
 
 /**
@@ -19,10 +53,7 @@ function tokensFor(t: Tool): string[] {
  * underscore split, "sample_run" was one opaque token that matched nothing.
  */
 function queryTokens(query: string): string[] {
-  return query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
+  return tokenize(query);
 }
 
 /**
@@ -31,10 +62,32 @@ function queryTokens(query: string): string[] {
  *  - 3 chars must be a prefix, so "rat" stops matching "restore"/"integrate"
  *  - 4+ chars match as a substring, so "recon" still finds "reconnaissance"
  */
-function tokenMatches(tokens: string[], w: string): boolean {
-  if (w.length <= 2) return tokens.includes(w);
-  if (w.length < 4) return tokens.some((tok) => tok === w || tok.startsWith(w));
-  return tokens.some((tok) => tok.includes(w));
+function tokenMatches(tokens: SearchToken[], w: string, fields?: SearchToken['field'][]): boolean {
+  const candidates = tokens
+    .filter((token) => !fields || fields.includes(token.field))
+    .map((token) => token.text);
+  if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u.test(w))
+    return candidates.some((tok) => tok.includes(w));
+  if (w.length <= 2) return candidates.includes(w);
+  if (w.length < 4) return candidates.some((tok) => tok === w || tok.startsWith(w));
+  return candidates.some((tok) => tok.includes(w));
+}
+
+function schemaText(schema: Record<string, unknown>): string[] {
+  const text: string[] = [];
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    for (const [key, child] of Object.entries(value)) {
+      if (typeof child === 'string' && ['description', 'title'].includes(key)) text.push(child);
+      else if (!['default', 'examples'].includes(key)) visit(child);
+    }
+  };
+  visit(schema);
+  return text;
 }
 
 /**
@@ -42,9 +95,43 @@ function tokenMatches(tokens: string[], w: string): boolean {
  * conservative: words like "run", "tool" and "sample" DO appear in tool names and stay searchable.
  */
 const SEARCH_STOPWORDS = new Set([
-  'a', 'an', 'the', 'to', 'in', 'on', 'of', 'for', 'and', 'or', 'is', 'it', 'this', 'that',
-  'with', 'from', 'by', 'at', 'as', 'be', 'me', 'my', 'i', 'we', 'you', 'can', 'should',
-  'how', 'do', 'does', 'want', 'need', 'please', 'some', 'into', 'then', 'than',
+  'a',
+  'an',
+  'the',
+  'to',
+  'in',
+  'on',
+  'of',
+  'for',
+  'and',
+  'or',
+  'is',
+  'it',
+  'this',
+  'that',
+  'with',
+  'from',
+  'by',
+  'at',
+  'as',
+  'be',
+  'me',
+  'my',
+  'i',
+  'we',
+  'you',
+  'can',
+  'should',
+  'how',
+  'do',
+  'does',
+  'want',
+  'need',
+  'please',
+  'some',
+  'into',
+  'then',
+  'than',
 ]);
 
 /**
@@ -70,22 +157,53 @@ export class ToolRegistry {
   /** Cached JSON-Schema exports, invalidated only when the tool set/denials/reveals change. */
   private schemaByName = new Map<string, ToolSchema>();
   private cachedSchemas: ToolSchema[] | null = null;
+  private searchByName = new Map<string, SearchToken[]>();
+  private currentRevision = 0;
+  private lastChange: ToolRegistryChange | undefined;
+  private listeners = new Set<(change: ToolRegistryChange) => void>();
+  revision(): number {
+    return this.currentRevision;
+  }
+  change(): ToolRegistryChange | undefined {
+    return this.lastChange ? { ...this.lastChange } : undefined;
+  }
+  onChange(listener: (change: ToolRegistryChange) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  private mutate(reason: ToolRegistryChangeReason, tool?: string, server?: string): void {
+    this.cachedSchemas = null;
+    this.lastChange = {
+      revision: ++this.currentRevision,
+      reason,
+      ...(tool ? { tool } : {}),
+      ...(server ? { server } : {}),
+    };
+    for (const listener of this.listeners) listener(this.change()!);
+  }
+  schemasWithRevision(): { revision: number; schemas: ToolSchema[] } {
+    return { revision: this.currentRevision, schemas: this.toSchemas() };
+  }
 
-  register(tool: Tool): void {
+  register(tool: Tool, metadata: RegistryMutationMetadata = {}): void {
     if (this.tools.has(tool.name)) {
       throw new Error(`duplicate tool registered: ${tool.name}`);
     }
     this.tools.set(tool.name, tool);
     this.schemaByName.delete(tool.name);
-    this.cachedSchemas = null;
+    this.searchByName.delete(tool.name);
+    this.mutate(metadata.reason ?? 'register', tool.name, metadata.server);
   }
 
   /** Remove an exact registered entry when its connector is disabled or replaced. */
-  unregister(name: string): boolean {
+  unregister(name: string, metadata: RegistryMutationMetadata = {}): boolean {
     const deleted = this.tools.delete(name);
     if (deleted) {
       this.schemaByName.delete(name);
-      this.cachedSchemas = null;
+      this.searchByName.delete(name);
+      this.mutate(metadata.reason ?? 'unregister', name, metadata.server);
     }
     return deleted;
   }
@@ -96,8 +214,10 @@ export class ToolRegistry {
    * Provider/model/auth configuration is deliberately outside this boundary.
    */
   setDenied(names: Iterable<string>): void {
-    this.denied = new Set([...names].map((name) => canonicalToolName(name)));
-    this.cachedSchemas = null;
+    const next = new Set([...names].map((name) => canonicalToolName(name)));
+    if (next.size === this.denied.size && [...next].every((name) => this.denied.has(name))) return;
+    this.denied = next;
+    this.mutate('set-denied');
   }
 
   isDenied(name: string): boolean {
@@ -132,7 +252,9 @@ export class ToolRegistry {
 
   /** Deferred tools not yet revealed (i.e. currently hidden from the schema). */
   listDeferred(): Tool[] {
-    return this.list({ includeDeferred: true }).filter((t) => t.deferred && !this.revealed.has(t.name));
+    return this.list({ includeDeferred: true }).filter(
+      (t) => t.deferred && !this.revealed.has(t.name),
+    );
   }
 
   /**
@@ -144,6 +266,29 @@ export class ToolRegistry {
     return this.list({ includeDeferred: true }).filter((t) => t.deferred);
   }
 
+  private searchTokens(tool: Tool): SearchToken[] {
+    let cached = this.searchByName.get(tool.name);
+    if (cached) return cached;
+    const name = [tool.name, ...(tool.searchAliases ?? [])]
+      .flatMap((text) => tokenize(text))
+      .map((text) => ({ text, field: 'name' as const }));
+    const description = tokenize(tool.description).map((text) => ({
+      text,
+      field: 'description' as const,
+    }));
+    const parameters = schemaText(
+      zodToJsonSchema(tool.inputSchema, { target: 'jsonSchema7', $refStrategy: 'none' }) as Record<
+        string,
+        unknown
+      >,
+    )
+      .flatMap((text) => tokenize(text))
+      .map((text) => ({ text, field: 'parameters' as const }));
+    cached = [...name, ...description, ...parameters];
+    this.searchByName.set(tool.name, cached);
+    return cached;
+  }
+
   /**
    * Promote discovered tools into the active schema for the rest of the session.
    *
@@ -152,16 +297,16 @@ export class ToolRegistry {
    * resurrect a capability the session subtracted.
    */
   reveal(names: Iterable<string>): void {
-    let added = false;
+    const added: string[] = [];
     for (const name of names) {
       const tool = this.getUnscoped(name);
       if (tool?.deferred && !this.isDenied(tool.name) && !this.revealed.has(tool.name)) {
         this.revealed.add(tool.name);
         this.revealedOrder.push(tool.name);
-        added = true;
+        added.push(tool.name);
       }
     }
-    if (added) this.cachedSchemas = null;
+    for (const name of added) this.mutate('reveal', name);
   }
 
   /** Tools revealed so far this session (for diagnostics and tests). */
@@ -193,7 +338,9 @@ export class ToolRegistry {
   searchDeferred(query: string): Tool[] {
     const words = queryTokens(query);
     if (words.length === 0) return [];
-    return this.deferredPool().filter((t) => words.every((w) => tokenMatches(tokensFor(t), w)));
+    return this.deferredPool().filter((t) =>
+      words.every((w) => tokenMatches(this.searchTokens(t), w, ['name'])),
+    );
   }
 
   /**
@@ -212,8 +359,19 @@ export class ToolRegistry {
     if (words.length === 0) return [];
     const scored = this.deferredPool()
       .map((t) => {
-        const tokens = tokensFor(t);
-        const score = words.reduce((n, w) => n + (tokenMatches(tokens, w) ? 1 : 0), 0);
+        const tokens = this.searchTokens(t);
+        const score = words.reduce(
+          (n, w) =>
+            n +
+            (tokenMatches(tokens, w, ['name'])
+              ? 100
+              : tokenMatches(tokens, w, ['description'])
+                ? 10
+                : tokenMatches(tokens, w, ['parameters'])
+                  ? 1
+                  : 0),
+          0,
+        );
         return { t, score };
       })
       .filter((s) => s.score > 0);

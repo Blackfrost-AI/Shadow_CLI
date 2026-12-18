@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { readFile } from '../src/tools/readFile.js';
 import { displayWidth, takeByWidth, chunksByWidth } from '../src/util/width.js';
-import { toOpenAIMessages } from '../src/provider/openai.js';
+import { isHealthyReasoningForReplay, MAX_REPLAY_REASONING_CHARS, toOpenAIMessages } from '../src/provider/openai.js';
 import type { CompletionRequest, Message } from '../src/provider/provider.js';
 import { Semaphore } from '../src/util/semaphore.js';
 import { runHookPhaseDetached } from '../src/hooks/runner.js';
@@ -228,6 +228,32 @@ test('F06-08: the field routes to the exact wire name (reasoning vs reasoning_co
   const m = assistantsOf(out)[0]!;
   assert.equal(m.reasoning, 'T');
   assert.equal(m.reasoning_content, undefined);
+});
+
+test('reasoning replay guard rejects bloated (>12K) and hesitation-spiraling CoT while keeping healthy turns KV-stable', () => {
+  const healthy = 'Checked console-core.ts and route.ts. Adding unit tests next.';
+  const bloated = 'x'.repeat(MAX_REPLAY_REASONING_CHARS + 1);
+  const spiraling = Array.from(
+    { length: 10 },
+    () => 'Wait, let me reconsider this one more time. Actually, let me just check if I should call it for real this time.',
+  ).join('\n');
+  assert.equal(isHealthyReasoningForReplay(healthy), true);
+  assert.equal(isHealthyReasoningForReplay(bloated), false);
+  assert.equal(isHealthyReasoningForReplay(spiraling), false);
+
+  const req = reqOf([
+    user('q1'),
+    asst('a1', { text: healthy, field: 'reasoning_content', model: MODEL }),
+    asst('a2', { text: bloated, field: 'reasoning_content', model: MODEL }),
+    asst('a3', { text: spiraling, field: 'reasoning_content', model: MODEL }),
+    asst('a4', { text: healthy, field: 'reasoning_content', model: MODEL }),
+  ]);
+  const out = toOpenAIMessages(req, MODEL, { preserveProviderReasoning: true, reasoningRoundtrip: 'turn' }) as Array<Record<string, unknown>>;
+  const assistants = assistantsOf(out);
+  assert.equal(assistants[0]!.reasoning_content, healthy);
+  assert.equal(assistants[1]!.reasoning_content, undefined, 'bloated >12K reasoning must never replay');
+  assert.equal(assistants[2]!.reasoning_content, undefined, 'hesitation-spiraling reasoning must never replay');
+  assert.equal(assistants[3]!.reasoning_content, healthy);
 });
 
 // ---------------------------------------------------------------------------

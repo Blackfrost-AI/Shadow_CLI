@@ -113,7 +113,7 @@ export function makeCollaborationTool(deps: CollaborationDeps): Tool<Collaborati
         let scope = ctx.workspaceRoot;
         const artifactId = result.data?.artifactIds?.[0];
         if (artifactId) scope = inspectWorkArtifact(ctx.workspaceRoot, artifactId).artifact.worktreePath;
-        let acceptance = evaluateAcceptance(scope, result.job.acceptanceSpec, { answer: result.answer, checks: [], notBefore: result.job.attempts.at(-1)?.finishedAt });
+        let acceptance = evaluateAcceptance(scope, result.job.acceptanceSpec, { answer: result.answer, checks: [], notBefore: result.job.attempts.at(-1)?.finishedAt, executionStatus: result.job.status });
         store.recordAcceptance(result.job.id, acceptance);
         for (const command of result.job.acceptanceSpec.checks ?? []) {
           if (signal.aborted || budget.checkSpending(Date.now())) break;

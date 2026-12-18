@@ -1,16 +1,20 @@
 /** Responses API wire adapter; ChatGPT plan usage is an explicit, separate request contract. */
 import {
-  estimateTokensFromMessages,
+  estimateTokensWithReplay,
+  selectReasoningReplay,
   type CompletionRequest,
+  type Message,
+  type OutputCapWireDiagnostic,
   type Provider,
   type ProviderEvent,
+  type ReasoningRoundtrip,
   type ResponsesReasoningItem,
   type StopReason,
 } from './provider.js';
-import { streamWithRetry, streamLines, resolveIdleBudget, tighterOutputCap } from './stream.js';
+import { outputCapFromBody, streamWithRetry, streamLines, resolveIdleBudget, tighterOutputCap, withOutputCapDiagnostic } from './stream.js';
 import { StreamLoopBreaker } from './streamLoopBreaker.js';
 import { sseEvents, parseSseData, nonEmptyParts } from './sse.js';
-import { buildOpenAIBody, escapeMultimodalControlTokens } from './openai.js';
+import { buildOpenAIBody, escapeMultimodalControlTokens, openAIOutputCapDiagnostic, registerOpenAIOutputCapDiagnostic } from './openai.js';
 import { parseToolArgs } from './toolJson.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
 import { shadowFetch } from '../safety/egress.js';
@@ -32,19 +36,30 @@ interface ResponsesOptions {
   learnedOutputCap?: number;
 }
 
+function responsesReplay(messages: Message[], model: string, mode: ReasoningRoundtrip = 'turn') {
+  return selectReasoningReplay(messages, mode, (message) => {
+    if (message.responsesReasoning?.model !== model) return undefined;
+    const completed = message.responsesReasoning.items.filter(
+      (item) => item.type === 'reasoning' && item.status !== 'incomplete' && item.status !== 'in_progress',
+    );
+    return completed.length ? completed : undefined;
+  });
+}
+
+/** Shared by the API and account-backed transports, including their offline token estimates. */
+export function estimateResponsesTokens(messages: Message[], model: string, mode?: ReasoningRoundtrip): number {
+  let chars = 0;
+  for (const items of responsesReplay(messages, model, mode).values()) chars += JSON.stringify(items).length;
+  return estimateTokensWithReplay(messages, chars);
+}
+
 /** Preserve message/block order; Responses tool history is not Chat Completions history. */
 function responseInput(req: CompletionRequest, model: string, opts: ResponsesOptions): unknown[] {
   const input: unknown[] = [];
   const clean = escapeMultimodalControlTokens;
-  for (const message of req.messages) {
-    if (message.role === 'assistant' && message.responsesReasoning?.model === model &&
-        opts.reasoningRoundtrip !== 'none' && !message.interrupted) {
-      for (const item of message.responsesReasoning.items) {
-        if (item.type === 'reasoning' && item.status !== 'incomplete' && item.status !== 'in_progress') {
-          input.push(structuredClone(item));
-        }
-      }
-    }
+  const replay = responsesReplay(req.messages, model, opts.reasoningRoundtrip);
+  for (const [index, message] of req.messages.entries()) {
+    for (const item of replay.get(index) ?? []) input.push(structuredClone(item));
     const role = message.role === 'system' ? 'developer' : message.role === 'tool' ? 'user' : message.role;
     let content: Array<Record<string, unknown>> = [];
     const flush = () => {
@@ -108,7 +123,7 @@ export function buildResponsesBody(
   const choice = req.toolChoice;
   if (opts.chatgptPlan) {
     body.store = false;
-    body.include = ['reasoning.encrypted_content'];
+    if (opts.reasoningRoundtrip !== 'none') body.include = ['reasoning.encrypted_content'];
     body.reasoning = { ...(req.effort ? { effort: req.effort } : {}), summary: 'auto' };
     // ToolChoiceFunction does not document a namespace selector. Restricting the namespace to
     // the requested tool and requiring a call gives the same contract without invented syntax.
@@ -120,7 +135,14 @@ export function buildResponsesBody(
     // Preserve the existing endpoint/model output-floor and sampling policy, but never its
     // Chat Completions messages or nested function/tool-choice shapes.
     const chat = buildOpenAIBody(req, fallbackModel, false, opts);
-    body.max_output_tokens = chat.max_completion_tokens ?? chat.max_tokens;
+    const outputCap = chat.max_completion_tokens ?? chat.max_tokens;
+    body.max_output_tokens = outputCap;
+    const capDiagnostic = openAIOutputCapDiagnostic(req, fallbackModel, chat, opts);
+    registerOpenAIOutputCapDiagnostic(body, {
+      ...capDiagnostic,
+      wireField: 'max_output_tokens',
+      wireOutputCap: typeof outputCap === 'number' ? outputCap : undefined,
+    });
     if (chat.reasoning_effort) body.reasoning = { effort: chat.reasoning_effort };
     if (chat.temperature !== undefined) body.temperature = chat.temperature;
     if (chat.top_p !== undefined) body.top_p = chat.top_p;
@@ -169,6 +191,7 @@ interface ResponsesPayload {
     input_tokens?: number;
     output_tokens?: number;
     input_tokens_details?: { cached_tokens?: number };
+    output_tokens_details?: { reasoning_tokens?: number };
   };
   error?: ResponsesError;
 }
@@ -212,12 +235,18 @@ function responsesError(error: ResponsesError | undefined, fallback: string, pla
 }
 
 function readResponsesUsage(usage: ResponsesPayload['usage']): {
-  inputTokens: number; outputTokens: number; cacheReadTokens: number;
+  inputTokens: number; outputTokens: number; cacheReadTokens: number; reasoningTokens?: number;
 } {
   const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
   const total = count(usage?.input_tokens);
   const cached = Math.min(total, count(usage?.input_tokens_details?.cached_tokens));
-  return { inputTokens: total - cached, outputTokens: count(usage?.output_tokens), cacheReadTokens: cached };
+  const reasoning = usage?.output_tokens_details?.reasoning_tokens;
+  return {
+    inputTokens: total - cached,
+    outputTokens: count(usage?.output_tokens),
+    cacheReadTokens: cached,
+    ...(typeof reasoning === 'number' && Number.isFinite(reasoning) ? { reasoningTokens: Math.max(0, reasoning) } : {}),
+  };
 }
 
 function* finishResponsesTurn(stopReason: StopReason, usage?: ResponsesPayload['usage']): Generator<ProviderEvent> {
@@ -393,7 +422,9 @@ class ResponsesAccumulator {
 export function* eventsFromResponsesCompletion(obj: unknown): Generator<ProviderEvent> {
   const root = obj && typeof obj === 'object' ? obj as ResponsesPayload & { response?: ResponsesPayload } : {};
   const body = root.response && typeof root.response === 'object' ? root.response : root;
-  yield* new ResponsesAccumulator().finish(body, body.error ? 'failed' : body.status ?? 'completed');
+  // A syntactically complete JSON document can still describe work in progress. In contrast
+  // to response.completed over SSE there is no separate terminal event in this transport.
+  yield* new ResponsesAccumulator().finish(body, body.error ? 'failed' : body.status ?? 'missing');
 }
 
 /** A tool is dispatched only after a terminal response, never from argument fragments alone. */
@@ -404,7 +435,12 @@ export async function* parseResponsesSSE(
   const accumulator = new ResponsesAccumulator(opts.chatgptPlan);
   for await (const frame of sseEvents(lines)) {
     if (frame.kind === 'other') continue;
-    const parts = nonEmptyParts(frame.parts).filter((part) => part.trim() !== '[DONE]');
+    const parts = nonEmptyParts(frame.parts);
+    const sentinel = parts.findIndex((part) => part.trim() === '[DONE]');
+    if (sentinel >= 0) {
+      parts.length = sentinel;
+      if (!parts.length) break;
+    }
     if (!parts.length) continue;
     for (const parsed of parseSseData(parts.join('\n'), parts)) {
       if (!parsed || typeof parsed !== 'object') continue;
@@ -450,6 +486,7 @@ export async function* parseResponsesSSE(
         }
       }
     }
+    if (sentinel >= 0) break;
   }
   yield responsesError({ message: 'Responses stream ended without a terminal response. Partial output was retained; no tool calls were executed.' },
     'responses_stream_incomplete', !!opts.chatgptPlan);
@@ -505,15 +542,23 @@ export class ResponsesProvider implements Provider {
     this.idleTimeoutMs = opts.idleTimeoutMs;
     this.firstByteTimeoutMs = opts.firstByteTimeoutMs;
     this.streamRetries = opts.streamRetries;
-    this.reasoningRoundtrip = opts.reasoningRoundtrip ?? 'last';
+    this.reasoningRoundtrip = opts.reasoningRoundtrip ?? 'turn';
     registerSecret(this.apiKey);
   }
 
-  estimateTokens(messages: import('./provider.js').Message[]): number {
-    return estimateTokensFromMessages(messages);
+  estimateTokens(messages: Message[], model = this.model): number {
+    return estimateResponsesTokens(messages, model, this.reasoningRoundtrip);
   }
 
   async *send(req: CompletionRequest): AsyncIterable<ProviderEvent> {
+    // A provider may send continuation items unprompted. Honor 'none' at capture as well
+    // as replay, without suppressing the separate display-only reasoning summaries.
+    for await (const event of this.request(req)) {
+      if (event.type !== 'response_reasoning_item' || this.reasoningRoundtrip !== 'none') yield event;
+    }
+  }
+
+  private async *request(req: CompletionRequest): AsyncIterable<ProviderEvent> {
     if (this.refreshApiKey) {
       const fresh = await this.refreshApiKey(req.signal).catch(() => undefined);
       if (fresh) {
@@ -529,21 +574,42 @@ export class ResponsesProvider implements Provider {
       reasoningRoundtrip: this.reasoningRoundtrip, chatgptPlan: this.chatgptPlan,
       learnedOutputCap: this.learnedOutputCap,
     };
+    const streamBody = buildResponsesBody(req, model, true, opts);
+    const nonStreamBody = buildResponsesBody(req, model, false, opts);
+    const initialCap = outputCapFromBody(streamBody);
+    let capDiagnostic: OutputCapWireDiagnostic = {
+      configuredOutputCap: req.maxOutputTokens,
+      wireOutputCap: initialCap.value,
+      wireField: initialCap.field,
+      capSource: initialCap.value === req.maxOutputTokens ? 'configured' : opts.learnedOutputCap === initialCap.value ? 'server-advertised' : 'family',
+      capProvenance: initialCap.value === req.maxOutputTokens ? ['configured'] : ['configured', opts.learnedOutputCap === initialCap.value ? 'server-advertised' : 'family'],
+    };
     if (this.chatgptPlan) {
-      yield* this.sendPlan(req, headers, buildResponsesBody(req, model, true, opts));
+      yield* withOutputCapDiagnostic(this.sendPlan(req, headers, streamBody), () => capDiagnostic);
       return;
     }
-    yield* streamWithRetry({
+    const stream = streamWithRetry({
       url: this.baseUrl + '/responses', headers,
-      body: buildResponsesBody(req, model, true, opts), parse: parseResponsesSSE, signal: req.signal,
-      nonStreamBody: buildResponsesBody(req, model, false, opts), parseNonStream: eventsFromResponsesCompletion,
+      body: streamBody, parse: parseResponsesSSE, signal: req.signal,
+      nonStreamBody, parseNonStream: eventsFromResponsesCompletion,
       selfHosted: this.selfHosted, idleTimeoutMs: this.idleTimeoutMs,
       firstByteTimeoutMs: this.firstByteTimeoutMs, streamRetries: this.streamRetries,
       onParamStripped: (param) => { this.strippedParams.add(param); },
       // Same remember-for-the-session shape as the Chat Completions wire: a serve with a 64k output
       // ceiling against a 128k config would otherwise eat a 400 + shrink retry on EVERY turn.
       onOutputCapDiscovered: (cap) => { this.learnedOutputCap = tighterOutputCap(this.learnedOutputCap, cap); },
+      onOutputCapChanged: (change) => {
+        capDiagnostic = {
+          ...capDiagnostic,
+          wireField: change.field ?? capDiagnostic.wireField,
+          wireOutputCap: change.value ?? capDiagnostic.wireOutputCap,
+          capSource: change.source,
+          capProvenance: [...(capDiagnostic.capProvenance ?? []), change.source],
+          retryReason: change.reason,
+        };
+      },
     });
+    yield* withOutputCapDiagnostic(stream, () => capDiagnostic);
   }
 
   /** One plan request, without paid fallback, body-rewriting ladders, or non-stream rescue. */

@@ -40,6 +40,12 @@ export function makeAgentBuilder(deps: { bootConfig: ShadowConfig; installDir: s
     const cfg: ShadowConfig = selectedEntry
       ? { ...deps.bootConfig, ...defaultModelPatch(selectedEntry) }
       : { ...deps.bootConfig, model: selector || deps.bootConfig.model };
+    // WP-06: ACP session/new may supply extra MCP servers (validated by the ACP adapter). They
+    // merge into the boot snapshot for THIS session only — a later POST /api/mcp still cannot
+    // reach an already-built session.
+    if (session.extraMcpServers && Object.keys(session.extraMcpServers).length > 0) {
+      cfg.mcpServers = { ...cfg.mcpServers, ...(session.extraMcpServers as ShadowConfig['mcpServers']) };
+    }
 
     // Route startup notices onto THIS session's bus (the stream redacts at the wire).
     const notice = (s: string): void => {
@@ -64,7 +70,7 @@ export function makeAgentBuilder(deps: { bootConfig: ShadowConfig; installDir: s
       installDir: deps.installDir,
       cwd: jail.workspaceRoot,
       workspaceRoot: jail.workspaceRoot,
-      additionalRoots: [...jail.additionalRoots],
+      additionalRoots: [...jail.additionalRoots, ...(session.additionalDirectories ?? [])],
       activeStyle: cfg.style,
       unrestricted: false,
       write: notice,

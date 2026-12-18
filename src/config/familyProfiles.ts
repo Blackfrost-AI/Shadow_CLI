@@ -134,6 +134,18 @@ const TABLE: { match: (m: string) => boolean; profile: FamilyProfile }[] = [
       note: 'Kimi thinking: assistant reasoning_content is replayed in tool loops; /effort maps onto the low/high/max scale.',
     },
   },
+  {
+    // Blackfrost Qwen4 35B-A3B MoE derivatives (Dark-Frost-35B, Cyber-Frost-35B): SGLang/vLLM
+    // accept native Qwen4 reasoning_effort (low/high/xhigh) and run best at T=1.0 without
+    // unbounded thinking replay snowballs on long multi-tool agent sessions.
+    match: (m) => /(?:^|\/)(?:dark-frost|cyber-frost)-35b(?:$|[-_.])/i.test(m.trim()),
+    profile: {
+      family: 'qwen4-35b-moe',
+      minOutputTokens: 64_000,
+      effortScale: ['low', 'high', 'xhigh'],
+      note: 'Qwen4 35B-A3B MoE: sends native reasoning_effort (low/high/xhigh); keep T=1.0 and avoid unbounded thinking replay on long sessions.',
+    },
+  },
 ];
 
 /** The profile for a model id, or undefined when no family matches (most models — by design). */

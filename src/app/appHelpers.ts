@@ -1,6 +1,6 @@
 /**
  * Extracted Pi-TUI helpers for ShadowApp — keeps `src/app/app.ts` lean and modular
- * while providing full pi-tui@1.8.0 native features (clipboard copy/paste, non-resetting
+ * while providing full pi-tui@1.10.0 native features (clipboard copy/paste, non-resetting
  * search highlights, argv-safe external editor, neutral ImageBlock, error hints, PiGate).
  */
 import { spawnSync } from 'node:child_process';
@@ -68,7 +68,7 @@ export class PiGate implements ApprovalGate {
   }
 }
 
-/** Build native pi-tui@1.8.0 TuiAltScreenOptions: non-resetting search styles, redacted clipboard
+/** Build native pi-tui@1.10.0 TuiAltScreenOptions: non-resetting search styles, redacted clipboard
  *  selection copy (with trailing whitespace stripped), right-click paste, and clickable links. */
 export function buildAltScreenOptions(opts: {
   mouse?: boolean;

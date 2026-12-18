@@ -805,6 +805,34 @@ test('loop guard: repeated identical unknown-tool calls stop the run and list th
   }
 });
 
+test('a complete answer or capped reasoning cannot dispatch an example from thinking', async () => {
+  for (const stopReason of ['end_turn', 'max_tokens'] as const) {
+    const visible = stopReason === 'end_turn' ? 'The answer is 42.' : '';
+    const provider = new MockProvider([
+      [
+        {
+          type: 'thinking',
+          delta: 'Considered <tool_call>{"name":"echo","arguments":{"msg":"example"}}</tool_call> but skipped it.',
+        },
+        { type: 'text', delta: visible },
+        { type: 'done', stopReason },
+      ],
+    ]);
+    const runs: string[] = [];
+    const { loop, events, budget } = buildLoop(
+      provider,
+      [echoTool((m) => runs.push(m))],
+      new AutoApproveGate(),
+    );
+    const result = await loop.run();
+    assert.equal(result.stopReason, stopReason);
+    assert.equal(result.finalAnswer, visible);
+    assert.equal(budget.snapshot(Date.now()).iterations, 1);
+    assert.deepEqual(runs, []);
+    assert.ok(!events.some((e) => e.type === 'tool_start'));
+  }
+});
+
 test('recovers a tool call emitted ONLY in the thinking/reasoning stream (qwen-class strand)', async () => {
   // The "stops mid-thinking" bug: a thinking model (a local reasoning model / RED-APEX-class) emits the
   // Hermes/Qwen <tool_call> XML inside its REASONING stream, with no content and no native
@@ -1498,4 +1526,183 @@ test('a second steer while one is pending is refused, so each message gets its o
   // second steer must not add a third.
   assert.equal(context.messages().filter((m) => m.role === 'user').length, 2, 'one injected user message');
   assert.equal(events.filter((e) => e.type === 'steer_applied').length, 1, 'one event, for host FIFO dedupe');
+});
+
+test('a capped batch pairs every slot with a failure and only runs the complete reissue', async () => {
+  const runs: string[] = [];
+  const provider = new MockProvider([
+    [
+      { type: 'tool_call', call: { id: 'first', name: 'echo', input: { msg: 'partial' } } },
+      { type: 'tool_call', call: { id: 'second', name: 'echo', input: {} } },
+      { type: 'done', stopReason: 'max_tokens' },
+    ],
+    (messages) => {
+      const pairs = messages.at(-1)!.content;
+      assert.deepEqual(pairs.map((b) => b.type === 'tool_result' && b.toolCallId), ['first', 'second']);
+      for (const b of pairs) {
+        assert.ok(b.type === 'tool_result' && !b.ok);
+        assert.match(b.content, /not executed.*output token limit/i);
+      }
+      return [
+        { type: 'tool_call', call: { id: 'new', name: 'echo', input: { msg: 'complete' } } },
+        { type: 'done', stopReason: 'tool_use' },
+      ];
+    },
+    [{ type: 'text', delta: 'done' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  const { loop, events } = buildLoop(provider, [echoTool((m) => runs.push(m))], new AutoApproveGate());
+  assert.equal((await loop.run()).stopReason, 'end_turn');
+  assert.deepEqual(runs, ['complete']);
+  assert.equal(events.filter((e) => e.type === 'tool_denied').length, 2);
+});
+
+test('repeated truncation exhausts the repair budget without dispatching or orphaning calls', async () => {
+  let requests = 0;
+  let runs = 0;
+  const provider = new MockProvider([() => [
+    { type: 'tool_call', call: { id: String(++requests), name: 'echo', input: { msg: 'partial' } } },
+    { type: 'done', stopReason: 'max_tokens' },
+  ]], true);
+  const { loop, context } = buildLoop(provider, [echoTool(() => runs++)], new AutoApproveGate());
+  assert.equal((await loop.run()).stopReason, 'max_tokens');
+  assert.equal(requests, 4);
+  assert.equal(runs, 0);
+  const last = context.messages().at(-1)!.content[0]!;
+  assert.ok(last.type === 'tool_result' && last.toolCallId === '4' && !last.ok);
+});
+
+test('a cap or refusal cannot promote a printed tool call or trigger JSON repair', async () => {
+  for (const stopReason of ['refusal', 'max_tokens'] as const) {
+    const provider = new MockProvider([[
+      { type: 'text', delta: 'call:echo{"msg":"example"}' },
+      { type: 'error', code: 'bad_tool_json', message: 'missing arguments', recoverable: true },
+      { type: 'done', stopReason },
+    ]]);
+    const { loop, events } = buildLoop(provider, [echoTool(() => assert.fail())], new AutoApproveGate());
+    assert.equal((await loop.run()).stopReason, stopReason);
+    assert.equal(events.some((e) => e.type === 'tool_start' || e.type === 'retry'), false);
+  }
+});
+
+test('mixed batches charge one repair per turn and keep the successful sibling results', async () => {
+  let requests = 0;
+  const runs: string[] = [];
+  const provider = new MockProvider([() => [
+    { type: 'tool_call', call: { id: String(++requests), name: 'echo', input: { msg: String(requests) } } },
+    { type: 'error', code: 'bad_tool_json', message: 'invalid arguments', recoverable: true },
+    { type: 'error', code: 'nameless_tool_call', message: 'no tool name', recoverable: true },
+    { type: 'done', stopReason: 'tool_use' },
+  ]], true);
+  const { loop, context, events } = buildLoop(provider, [echoTool((m) => runs.push(m))], new AutoApproveGate());
+  assert.equal((await loop.run()).stopReason, 'fatal_tool_error');
+  assert.deepEqual(runs, ['1', '2', '3', '4']);
+  assert.equal(events.filter((e) => e.type === 'retry').length, 3);
+  const blocks = context.messages().flatMap((m) => m.content);
+  assert.equal(blocks.filter((b) => b.type === 'tool_result' && b.ok).length, 4);
+  assert.equal(blocks.filter((b) => b.type === 'text' && b.text.includes('Re-send')).length, 3);
+});
+
+const thinkingTrip = {
+  type: 'error', code: 'repetition_loop', recoverable: true, loopChannel: 'thinking',
+  message: 'Stopped repeated reasoning.',
+} as const;
+
+test('a local reasoning loop gets one charged recovery request with a temporary note and no failed output', async () => {
+  const first: ProviderEvent[] = [
+    { type: 'thinking', delta: 'discarded trace' },
+    { type: 'reasoning_block', field: 'reasoning_content', text: 'discarded trace' },
+    { type: 'usage', inputTokens: 10, outputTokens: 25 },
+    thinkingTrip,
+  ];
+  let sends = 0;
+  const provider: Provider = {
+    name: 'mock', estimateTokens: () => 10,
+    async *send(req) {
+      sends++;
+      assert.equal(req.model, 'mock');
+      assert.equal(req.messages.some((m) => m.loopGuard), sends === 2);
+      assert.doesNotMatch(JSON.stringify(req.messages), /discarded trace/);
+      if (sends === 1) {
+        yield* first;
+      } else if (sends === 2) {
+        assert.match(JSON.stringify(req.messages.at(-1)), /Do not restate the plan/);
+        yield { type: 'tool_call', call: { name: 'echo', id: 'ok', input: { msg: 'hello' } } };
+        yield { type: 'done', stopReason: 'tool_use' };
+      } else {
+        yield { type: 'text', delta: 'Finished.' };
+        yield { type: 'done', stopReason: 'end_turn' };
+      }
+    },
+  };
+  const runs: string[] = [];
+  const { loop, budget, events, context } = buildLoop(provider, [echoTool((m) => runs.push(m))], new AutoApproveGate());
+  const result = await loop.run();
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.finalAnswer, 'Finished.');
+  assert.equal(sends, 3);
+  assert.deepEqual(runs, ['hello']);
+  assert.equal(budget.snapshot(Date.now()).iterations, 3);
+  assert.equal(budget.snapshot(Date.now()).totalTokens, 35);
+  assert.equal(events.filter((e) => e.type === 'finding' && e.title === 'Reasoning loop stopped').length, 1);
+  assert.ok(!events.some((e) => e.type === 'error' || e.type === 'reasoning_done'));
+  assert.deepEqual(events.filter((e) => e.type === 'resource_usage').map((e) => e.record.isRetry), [false, true, false]);
+  assert.doesNotMatch(JSON.stringify(context.messages()), /discarded trace|Do not restate the plan/);
+});
+
+test('a second reasoning loop or empty retry stops with one error, with no fallback or recovery chain', async () => {
+  for (const retry of [thinkingTrip, { type: 'done', stopReason: 'end_turn' } as const,
+    { type: 'error', code: 'http_503', message: 'Unavailable.', recoverable: true } as const]) {
+    const provider = new MockProvider([[thinkingTrip], [retry]]);
+    const { loop, events, budget, context } = buildLoop(provider, [], new AutoApproveGate(), {
+      models: [{ provider: 'openai', model: 'alternative', label: 'alternative' }],
+      fallbackModel: 'alternative',
+      resolveFallback: async () => { throw new Error('must not switch providers on the recovery request'); },
+    });
+    assert.equal((await loop.run()).stopReason, 'provider_error');
+    assert.equal(budget.snapshot(Date.now()).iterations, 2);
+    assert.equal(events.filter((e) => e.type === 'error').length, 1);
+    assert.ok(!events.some((e) => e.type === 'model_fallback'));
+    assert.equal(context.messages().filter((m) => m.role === 'assistant').length, 0);
+  }
+});
+
+test('repetition retry excludes partial answers and tools, remote errors, disallowed providers and exhausted budgets', async () => {
+  const cases: Array<{ before?: ProviderEvent; error?: ProviderEvent; limit?: number; disallowed?: boolean }> = [
+    { before: { type: 'text', delta: 'Partial text' } },
+    { before: { type: 'thinking', delta: 'partial', mixedOutput: true } },
+    { before: { type: 'tool_call_partial', id: '1', name: 'echo', jsonDelta: '' } },
+    { before: { type: 'tool_call', call: { name: 'echo', id: '1', input: { msg: 'never' } } } },
+    { before: { type: 'error', code: 'bad_tool_json', message: 'bad call', recoverable: true } },
+    { error: { ...thinkingTrip, loopChannel: undefined } },
+    { error: { ...thinkingTrip, loopChannel: 'tool_args' } },
+    { error: { ...thinkingTrip, loopChannel: 'text' } },
+    { error: { ...thinkingTrip, recoverable: false } },
+    { limit: 1 }, { disallowed: true },
+  ];
+  for (const { before, error, limit, disallowed } of cases) {
+    const provider = new MockProvider([[...(before ? [before] : []), error ?? thinkingTrip]]);
+    if (disallowed) Object.assign(provider, { allowAutomaticFallback: false });
+    const { loop, events, budget } = buildLoop(provider, [echoTool(() => assert.fail('unexpected dispatch'))], new AutoApproveGate(), { maxIterations: limit });
+    assert.equal((await loop.run()).stopReason, 'provider_error');
+    assert.equal(budget.snapshot(Date.now()).iterations, 1);
+    assert.ok(!events.some((e) => e.type === 'tool_start' || (e.type === 'finding' && e.title === 'Reasoning loop stopped')));
+    assert.ok(events.some((e) => e.type === 'error' && e.message.includes('repetition_loop')));
+  }
+});
+
+test('cancelling a thinking-only loop before retry prevents the second request', async () => {
+  let sends = 0;
+  const controller = new AbortController();
+  const provider: Provider = {
+    name: 'mock', estimateTokens: () => 1,
+    async *send() {
+      sends++;
+      yield thinkingTrip;
+      controller.abort();
+    },
+  };
+  const { loop, events } = buildLoop(provider, [], new AutoApproveGate(), { signal: controller.signal });
+  assert.equal((await loop.run()).stopReason, 'interrupted');
+  assert.equal(sends, 1);
+  assert.ok(!events.some((event) => event.type === 'error' || event.type === 'tool_start'));
 });

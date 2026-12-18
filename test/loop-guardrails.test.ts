@@ -19,7 +19,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -53,6 +53,7 @@ function buildGuardLoop(
   tools: Tool[],
   opts: {
     parallelTools?: boolean;
+    workspaceRoot?: string;
     sleep?: (ms: number) => Promise<void>;
     budgetLimits?: BudgetLimits;
     context?: Context;
@@ -89,7 +90,7 @@ function buildGuardLoop(
     model: 'mock',
     system: 'test',
     maxOutputTokens: 1024,
-    workspaceRoot: process.cwd(),
+    workspaceRoot: opts.workspaceRoot ?? process.cwd(),
     dryRun: false,
     maxToolResultChars: 16384,
     contextBudget: context.budget(),
@@ -138,6 +139,8 @@ function bigResultContext(): Context {
     role: 'user',
     content: [{ type: 'tool_result', toolCallId: 't1', ok: true, content: BIG }],
   });
+  ctx.append({ role: 'assistant', content: [{ type: 'tool_use', id: 't2', name: 'echo', input: { msg: 'y' } }] });
+  ctx.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 't2', ok: true, content: 'latest' }] });
   return ctx;
 }
 
@@ -363,6 +366,93 @@ test('B4: a stuck loop that retries in identical pairs cannot evade the loop gua
   assert.equal(res.finalAnswer, 'gave up', 'a bounded final recovery answer wins over loop escalation');
 });
 
+// Each turn gets fresh provider IDs, even when the model repeats the same action.
+function repeatedActions(name: string, inputs: unknown[][]): MockProvider {
+  const turns = inputs.map((batch, turn): ProviderEvent[] => [
+    ...batch.map((input, index): ProviderEvent => ({
+      type: 'tool_call',
+      call: { id: `call-${turn}-${index}`, name, input },
+    })),
+    { type: 'done', stopReason: 'tool_use' },
+  ]);
+  turns.push([{ type: 'text', delta: 'Done.' }, { type: 'done', stopReason: 'end_turn' }]);
+  return new MockProvider(turns);
+}
+
+for (const varyTimeout of [false, true]) {
+  test(`B5: run_shell guard ${varyTimeout ? 'distinguishes timeouts' : 'ignores changing descriptions'}`, async () => {
+    const shell: Tool = {
+      name: 'run_shell',
+      description: 'Simulate a command in memory',
+      risk: 'exec',
+      inputSchema: z.object({ command: z.string(), description: z.string(), timeout_ms: z.number() }),
+      run: async () => ok('run_shell', 'exec', 1, 'clean'),
+    };
+    const provider = repeatedActions(shell.name, Array.from({ length: 6 }, (_, i) => [{
+      command: 'git status',
+      description: varyTimeout ? 'Check status' : `Check status ${i}`,
+      timeout_ms: varyTimeout ? 1000 + i : 1000,
+    }]));
+    const { loop, events } = buildGuardLoop(provider, [shell]);
+    const result = await loop.run();
+    assert.equal(result.stopReason, varyTimeout ? 'end_turn' : 'fatal_tool_error');
+    assert.equal(events.filter((e) => e.type === 'tool_end').length, varyTimeout ? 6 : 2);
+    assert.equal(events.filter((e) => e.type === 'tool_denied').length, varyTimeout ? 0 : 4);
+  });
+}
+
+for (const sorted of [true, false]) {
+  test(`B6: identical parallel pairs stop with ${sorted ? 'sorted' : 'unsorted'} input keys`, async () => {
+    const tool: Tool = {
+      name: 'pair_echo',
+      description: 'Echo two values',
+      risk: 'read',
+      inputSchema: z.object({ a: z.number(), z: z.number() }),
+      run: async () => ok('pair_echo', 'read', 1, 'ok'),
+    };
+    const input = sorted ? { a: 1, z: 2 } : { z: 2, a: 1 };
+    const provider = repeatedActions(tool.name, Array.from({ length: 6 }, () => [{ ...input }, { ...input }]));
+    const { loop, events } = buildGuardLoop(provider, [tool], { parallelTools: true });
+    const result = await loop.run();
+    assert.equal(result.stopReason, 'fatal_tool_error');
+    assert.equal(events.filter((e) => e.type === 'tool_end').length, 4, 'only the first two pairs execute');
+    assert.equal(events.filter((e) => e.type === 'tool_denied').length, 8);
+  });
+}
+
+for (const changeTail of [false, true]) {
+  test(`B7: alternating spilled reads ${changeTail ? 'allow changes beyond the preview' : 'stop despite fresh spill IDs'}`, async (t) => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'shadow-lg-spill-'));
+    t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+    const prefix = 'x'.repeat(20_000);
+    let reads = 0;
+    const read: Tool = {
+      name: 'read_file',
+      description: 'Return a large synthetic file',
+      risk: 'read',
+      inputSchema: z.object({ path: z.string() }),
+      run: async () => {
+        const tail = changeTail ? String.fromCharCode(65 + reads) : 'A';
+        reads++;
+        return ok('read_file', 'read', 1, prefix + tail);
+      },
+    };
+    const provider = repeatedActions(read.name, Array.from({ length: 15 }, (_, i) => [{ path: i % 2 ? 'b' : 'a' }]));
+    const { loop, context, events } = buildGuardLoop(provider, [read], { workspaceRoot });
+    const result = await loop.run();
+    const outputs = context.messages().flatMap((m) => m.content).filter((b) => b.type === 'tool_result' && b.ok);
+    assert.equal(outputs.length, reads);
+    for (const block of outputs) {
+      assert.ok(block.type === 'tool_result' && block.content.includes(`read_file-${block.toolCallId}.txt`));
+    }
+    assert.equal(result.stopReason, changeTail ? 'end_turn' : 'fatal_tool_error');
+    assert.equal(reads, changeTail ? 15 : 6);
+    const denied = events.filter((e) => e.type === 'tool_denied');
+    assert.equal(denied.length, changeTail ? 0 : 9);
+    for (const event of denied) assert.match(event.reason, /unchanged read\/poll/);
+  });
+}
+
 // ─────────────────────────────────────────────────────────────────────────────────────
 // C. F04-09 — wakeup minimum floor + fire-time rate ceiling
 // ─────────────────────────────────────────────────────────────────────────────────────
@@ -586,7 +676,9 @@ test('E1: a throwing summarizer degrades to local truncation (oldest tool_result
   assert.equal(res, 'truncated');
 
   const msgs = ctx.messages();
-  assert.equal(msgs.length, 3, 'structure is preserved — no message is dropped');
+  assert.equal(msgs.length, 5, 'structure is preserved — no message is dropped');
+  const latest = msgs.at(-1)!.content[0]!;
+  assert.ok(latest.type === 'tool_result' && latest.content === 'latest');
   const block = msgs[2]!.content[0]!;
   assert.equal(block.type, 'tool_result');
   if (block.type === 'tool_result') {
@@ -659,8 +751,12 @@ test('E6: the loop surfaces degraded compaction — warn finding + session log +
     inputSchema: z.object({ msg: z.string() }),
     run: async (input) => ok('echo', 'read', 1, 'X'.repeat(2000), { echoed: input.msg }),
   };
-  const context = new Context({ contextBudget: 100, triggerRatio: 0.75, keepLastTurns: 1, microcompact: false });
-  const { loop, events } = buildGuardLoop(provider, [bigEcho], { context, sessionLog: log });
+  const context = new Context({ contextBudget: 500, triggerRatio: 0.75, keepLastTurns: 1, microcompact: false });
+  // Only stale observations are eligible for local truncation. The next request still needs t1.
+  context.pinTask({ role: 'user', content: [{ type: 'text', text: 'test' }] });
+  context.append({ role: 'assistant', content: [{ type: 'tool_use', id: 't0', name: 'echo', input: {} }] });
+  context.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 't0', ok: true, content: 'o'.repeat(160) }] });
+  const { loop, events } = buildGuardLoop(provider, [bigEcho], { context, sessionLog: log, workspaceRoot: ws });
 
   const res = await loop.run();
   assert.equal(res.stopReason, 'end_turn', 'degraded compaction does not kill the session');
@@ -677,7 +773,8 @@ test('E6: the loop surfaces degraded compaction — warn finding + session log +
 
   const allBlocks = context.messages().flatMap((m) => m.content);
   assert.ok(
-    allBlocks.some((b) => b.type === 'tool_result' && isReclaimedContent(b.content)),
+    allBlocks.some((b) => b.type === 'tool_result' && b.toolCallId === 't0' && isReclaimedContent(b.content)),
     'the context carries the tombstone',
   );
+  assert.ok(allBlocks.some((b) => b.type === 'tool_result' && b.toolCallId === 't1' && b.content.startsWith('X'.repeat(2000))));
 });

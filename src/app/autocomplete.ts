@@ -296,7 +296,10 @@ export class ShadowAutocompleteProvider implements AutocompleteProvider {
       const ranked = q
         ? fuzzyRank(this.commands, q, (c) => c.name.slice(1))
         : this.commands.filter((c) => !c.isAlias).map((c) => ({ item: c, score: 0 }));
-      const items = ranked.slice(0, 20).map<AutocompleteItem>((s) => ({
+      // A bare `/` is the browse list: show every non-alias command (the TUI scrolls). The old
+      // blanket 20-row cap hid most of the ~71-command catalog. Keep the cap only for a typed
+      // search, where the query already narrows the list.
+      const items = (q ? ranked.slice(0, 20) : ranked).map<AutocompleteItem>((s) => ({
         value: s.item.name,
         label: s.item.name,
         description: s.item.desc,

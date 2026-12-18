@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { scrubbedEnv } from '../util/safeEnv.js';
 
@@ -32,7 +32,91 @@ export type HookPhase =
   | 'post_compact'
   | 'stop'
   | 'subagent_stop'
-  | 'notification';
+  | 'notification'
+  | 'subagent_start'
+  | 'permission_request'
+  | 'post_tool_use_failure'
+  | 'pre_model_request'
+  | 'post_model_request';
+
+/**
+ * Run one hook process WITHOUT blocking the JS thread. The old spawnSync(shell:true) froze the only
+ * thread (and with it TUI key handling) for up to the 30 s cap. Output is bounded to ~1 MB per
+ * stream like spawnSync's default maxBuffer; the timeout SIGKILLs the shell (cannot be trapped).
+ */
+function runHookProcess(
+  cmd: string,
+  payload: string,
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ exitCode: number | null; timedOut: boolean; stdout: string; stderr: string; error?: NodeJS.ErrnoException }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const MAX_OUT = 1_048_576;
+    const finish = (r: { exitCode: number | null; timedOut: boolean; stdout: string; stderr: string; error?: NodeJS.ErrnoException }): void => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(cmd, [], {
+        cwd,
+        shell: true,
+        env: scrubbedEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // Own process group on POSIX so the timeout can kill the shell AND everything it spawned
+        // (a TERM/SIGKILL to the leader alone leaves grandchildren holding the stdout pipe open).
+        detached: process.platform !== 'win32',
+      });
+    } catch (e) {
+      finish({ exitCode: null, timedOut: false, stdout, stderr, error: e as NodeJS.ErrnoException });
+      return;
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid != null && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }
+      // Resolve at the cap rather than waiting for the pipe to close: a grandchild that inherited
+      // stdout (e.g. `sleep`) would otherwise hold the promise open past the timeout.
+      finish({ exitCode: null, timedOut: true, stdout, stderr });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on('data', (d: Buffer) => {
+      if (stdout.length < MAX_OUT) stdout += d.toString();
+    });
+    child.stderr?.on('data', (d: Buffer) => {
+      if (stderr.length < MAX_OUT) stderr += d.toString();
+    });
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      finish({ exitCode: null, timedOut, stdout, stderr, error: err });
+    });
+    child.on('close', (code: number | null) => {
+      clearTimeout(timer);
+      finish({ exitCode: code, timedOut, stdout, stderr });
+    });
+    child.stdin?.on('error', () => {
+      /* EPIPE: hook didn't read stdin */
+    });
+    try {
+      child.stdin?.end(payload);
+    } catch {
+      /* stdin closed early */
+    }
+  });
+}
 
 // ─── F08-09 hooks v2: structured entries, tool-name matchers, stdout verdicts ──────────────────
 //
@@ -192,11 +276,11 @@ const DENY_PHASES = new Set<HookPhase>(['pre_tool_use', 'user_prompt_submit', 's
  * contribute `{context}` folded into what the model sees (see the v2 block above). Hooks receive
  * JSON on stdin: { phase, workspaceRoot, ... }.
  */
-export function runHookPhase(
+export async function runHookPhase(
   phase: HookPhase,
   entries: HookEntrySpec[],
   ctx: Omit<HookContext, 'phase'>,
-): HookPhaseResult {
+): Promise<HookPhaseResult> {
   if (!entries.length) return { ok: true };
   const payload = JSON.stringify({ ...ctx, phase });
   const contexts: string[] = [];
@@ -229,32 +313,19 @@ export function runHookPhase(
       }
       continue;
     }
-    const r = spawnSync(resolved.cmd, [], {
-      input: payload,
-      encoding: 'utf8',
-      cwd: ctx.workspaceRoot,
-      timeout: hookTiming.timeoutMs,
-      // SIGTERM can be trapped/ignored by the hook; with the default killSignal spawnSync would
-      // then WAIT for the child, freezing the only JS thread (and with it the TUI's key handling)
-      // indefinitely. SIGKILL cannot be ignored, so the cap is actually enforceable.
-      killSignal: 'SIGKILL',
-      shell: true,
-      env: scrubbedEnv(),
-    });
+    const r = await runHookProcess(resolved.cmd, payload, ctx.workspaceRoot, hookTiming.timeoutMs);
     // A FAILED hook never contributes a verdict or context — its stdout is treated as the error
     // message only (fail-closed: a hook that crashes cannot inject context or approve anything).
-    // r.error must count as failure too: on timeout Node sets it while a late-exiting child can
-    // still report status 0 — its out-of-window verdict must NOT be honored.
-    if (r.error != null || r.status !== 0) {
-      const errCode = (r.error as NodeJS.ErrnoException | undefined)?.code;
+    if (r.error != null || r.timedOut || r.exitCode !== 0) {
+      const errCode = r.error?.code;
       const rawMsg = cleanHookText((r.stderr || r.stdout || '').trim());
       const msg =
         rawMsg ||
-        (errCode === 'ETIMEDOUT'
+        (r.timedOut || errCode === 'ETIMEDOUT'
           ? `hook timed out after ${Math.round(hookTiming.timeoutMs / 1000)}s (killed)`
           : r.error != null
             ? `hook failed to run (${r.error.message})`
-            : `hook exited ${r.status}`);
+            : `hook exited ${r.exitCode}`);
       // stderr can echo workspace data up to maxBuffer (~1 MB) — clamp before it rides into the
       // model context as the deny message (same discipline as the 8 000-char context cap).
       const clamped =
@@ -383,6 +454,6 @@ export function runHooks(
   phase: 'pre_tool_use' | 'post_tool_use',
   entries: HookEntrySpec[],
   ctx: Omit<HookContext, 'phase'>,
-): HookPhaseResult {
+): Promise<HookPhaseResult> {
   return runHookPhase(phase, entries, ctx);
 }

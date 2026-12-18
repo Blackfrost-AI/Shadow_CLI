@@ -91,10 +91,13 @@ test('multi-word argument completions survive spaces and aliases inherit canonic
   const skillsSuggestions = await provider.getSuggestions(['/skills act'], 0, 11, { signal });
   assert.ok(skillsSuggestions?.items.some((i) => i.value === 'activate'));
 
-  // Bare `/` filters out aliases.
+  // Bare `/` filters out aliases, and shows the whole non-alias catalog (no 20-row cap).
   const bare = await provider.getSuggestions(['/'], 0, 1, { signal });
   assert.ok(bare?.items.length);
   assert.ok(!bare!.items.some((i) => i.value === '/new' || i.value === '/color' || i.value === '/exit'));
+  assert.ok(bare!.items.length > 20, 'bare / must not cap the command list at 20');
+  assert.ok(bare!.items.some((i) => i.value === '/init'));
+  assert.ok(bare!.items.some((i) => i.value === '/quit'));
 
   // Shared resolver sanity for /ops and /work.
   assert.ok(resolveArgCompletions('/ops', 'rec', ctx).some((a) => a.value === 'recover'));
@@ -195,6 +198,8 @@ test('REPL slash commands execute locally, pass paths through, and reject typos 
   assert.equal(autonomy, 'full');
   assert.equal(runReplSlash('/status', host), 'handled');
   assert.match(out.join(''), /autonomy\s+full/);
+  assert.equal(runReplSlash('/efficiency json', host), 'handled');
+  assert.match(out.join(''), /"schemaVersion":1/);
   assert.equal(runReplSlash('/Users/craigmac/foo.ts', host), 'passthrough');
   assert.equal(runReplSlash('/statuz', host), 'handled');
   assert.match(out.join(''), /Did you mean \/status/);

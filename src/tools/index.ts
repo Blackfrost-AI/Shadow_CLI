@@ -41,6 +41,8 @@ export { makeScheduleWakeupTool } from './scheduleWakeup.js';
 export { makeWatcherTool } from './watcherTool.js';
 export { makeAgentTool, type AgentToolDeps } from './agentTool.js';
 export { makeToolSearch } from './toolSearch.js';
+export { makeDeferredInvokeTool, deferredInvokeInputSchema } from './deferredInvoke.js';
+export { makeRunCodeTool } from './runCode.js';
 
 export { readFile } from './readFile.js';
 export { viewImage } from './viewImage.js';

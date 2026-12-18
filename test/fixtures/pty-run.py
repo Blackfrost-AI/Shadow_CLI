@@ -55,6 +55,7 @@ def main() -> int:
             os._exit(127)
 
     start = time.time()
+    ready_at = None
     typed = False
     sent_eof = False
     buf = bytearray()
@@ -72,8 +73,9 @@ def main() -> int:
         if elapsed > total_timeout:
             break
 
-        # Type the prompt once the TUI has had a moment to paint, then EOF near the end.
-        if not typed and elapsed >= type_delay:
+        # Startup can take seconds under full-suite load. Wait for raw mode
+        # (bracketed paste enabled) and an initial title before typing.
+        if not typed and ready_at is not None and elapsed >= ready_at + type_delay:
             try:
                 os.write(fd, (prompt + '\r').encode())
             except OSError:
@@ -107,6 +109,8 @@ def main() -> int:
         # TUI goes quiet, so a check nested under `if ready:` would never fire and every run would
         # cost the full timeout.
         found = title_re.findall(bytes(buf))
+        if found and ready_at is None and b'\x1b[?2004h' in buf:
+            ready_at = time.time() - start
         if found:
             last = found[-1].decode('utf-8', 'replace')
             if last[:1] in BUSY_GLYPHS:

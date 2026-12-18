@@ -17,6 +17,7 @@ import type { SessionLog } from '../state/session.js';
 import type { HistoricalWorkItem } from '../state/workCenterPersistence.js';
 import type { BgRegistry } from '../tools/bgShell.js';
 import type { ToolRegistry } from '../tools/registry.js';
+import type { CapabilityWindow } from '../agent/capabilityWindow.js';
 
 export interface TuiStyleState {
   style: OutputStyle;
@@ -52,6 +53,8 @@ export interface TuiOpts {
   system: string;
   /** Live workspace-facts index threaded to the lead loop's deps. */
   factsProvider?: () => string;
+  /** Opt-in session-lifetime stable capability projection. */
+  capabilityWindow?: CapabilityWindow;
   /** One-line ops HUD summary; '' when no ops run. */
   opsHud?: () => string;
   /** Live ops feed injected into the lead loop. */

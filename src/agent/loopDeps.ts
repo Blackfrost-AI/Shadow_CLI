@@ -12,7 +12,7 @@ import type { PlanModeState } from './planMode.js';
 import type { MissionState } from './mission.js';
 import type { PendingNotifications } from './busListeners.js';
 import type { SessionLog as SessionLogType } from '../state/session.js';
-import { resolveParallelTools } from '../config/familyProfiles.js';
+import { matchingPreset, modelSettings } from './modelSettings.js';
 import { sandboxToolAvailable } from '../safety/sandbox.js';
 import { checksForRegistry } from '../checks/registry.js';
 
@@ -74,6 +74,8 @@ export interface LoopDepsInput {
   resolveFallback?: LoopDeps['resolveFallback'];
   /** The previous run's stop reason when the caller tracks it (honest empty-response diagnosis — P1A-08). */
   priorStopReason?: LoopDeps['priorStopReason'];
+  /** Session-lifetime stable capability projection; omit for legacy and for host-only actions. */
+  capabilityWindow?: LoopDeps['capabilityWindow'];
 }
 
 /**
@@ -83,8 +85,7 @@ export interface LoopDepsInput {
  */
 export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
   const { cfg } = input;
-  const activePreset = cfg.models?.find((m) => m.model === input.model && m.provider === input.provider.name)
-    ?? cfg.models?.find((m) => m.model === input.model);
+  const activePreset = matchingPreset(cfg, input.provider, input.model);
   return {
     provider: input.provider,
     registry: input.registry,
@@ -112,13 +113,12 @@ export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
     pendingNotifications: input.pendingNotifications,
     resolveFallback: input.resolveFallback,
     priorStopReason: input.priorStopReason,
+    capabilityWindow: input.capabilityWindow,
 
     // --- derived from cfg; identical at every call site ---
     maxOutputTokens: cfg.maxOutputTokens,
-    temperature: activePreset?.temperature ?? cfg.temperature,
-    topP: activePreset?.topP ?? cfg.topP,
-    presencePenalty: activePreset?.presencePenalty ?? cfg.presencePenalty,
-    repetitionPenalty: activePreset?.repetitionPenalty ?? cfg.repetitionPenalty,
+    ...modelSettings(cfg, input.provider, input.model, activePreset),
+    settingsFor: (provider, model, entry) => modelSettings(cfg, provider, model, entry),
     effort: cfg.effort,
     cacheTtl: cfg.cacheTtl,
     fastMode: cfg.fastMode,
@@ -153,9 +153,5 @@ export function buildLoopDeps(input: LoopDepsInput): LoopDeps {
     sandboxMode: cfg.sandbox === 'off' ? 'danger-full-access' : 'workspace-write',
     models: cfg.models,
     fallbackModel: cfg.fallbackModel,
-    baseUrl: activePreset?.baseUrl ?? cfg.baseUrl,
-    selfHosted: activePreset?.selfHosted ?? cfg.selfHosted,
-    // explicit config > family profile > global default, resolved on the live model
-    parallelTools: resolveParallelTools(cfg, input.model),
   };
 }

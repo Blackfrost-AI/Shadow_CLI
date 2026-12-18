@@ -7,6 +7,7 @@ import { makeAgentTool } from '../src/tools/agentTool.js';
 import { Budget } from '../src/agent/budget.js';
 import { Context } from '../src/agent/context.js';
 import { EventBus, type LoopEvent } from '../src/agent/events.js';
+import { attachBgAgentDelivery } from '../src/agent/busListeners.js';
 import { ToolRegistry } from '../src/tools/registry.js';
 import { ScriptedApprovalGate } from '../src/agent/approval.js';
 import type { Provider, ProviderEvent } from '../src/provider/provider.js';
@@ -141,7 +142,7 @@ test('a steer promotes a SYNC sub-agent to background instead of holding the tur
     });
     const tool = makeAgentTool({ makeLoopDeps, getAutonomy: () => 'full', contextBudget: 100000, triggerRatio: 0.75, keepLastTurns: 2, maxIterations: 2, priceTable: PRICE });
     const steer = new AbortController();
-    const ctx: ToolContext = { workspaceRoot: ws, signal: new AbortController().signal, steerSignal: steer.signal, log: () => {}, dryRun: false };
+    const ctx: ToolContext = { workspaceRoot: ws, sessionId: 'steering-session', signal: new AbortController().signal, steerSignal: steer.signal, log: () => {}, dryRun: false };
 
     // SYNC (no run_in_background): this would block for 30s before the fix.
     const running = tool.run({ prompt: 'review this code' } as any, ctx);
@@ -168,6 +169,10 @@ test('a steer promotes a SYNC sub-agent to background instead of holding the tur
       'the promoted agent completes its own lifecycle',
     );
     assert.ok(events.some((e) => e.type === 'task_notification' && e.taskId === taskId), 'result still delivered');
+    const restored = attachBgAgentDelivery(new EventBus(), makeLoopDeps().context, undefined,
+      { workspaceRoot: ws, sessionId: 'steering-session' });
+    assert.equal(restored.size(), 1, 'promoted workers persist results despite their sync task id');
+    assert.ok(restored.drain()[0]?.includes(taskId));
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }

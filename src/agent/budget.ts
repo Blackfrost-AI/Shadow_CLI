@@ -33,6 +33,16 @@ export interface BudgetSnapshot {
   elapsedSec: number;
 }
 
+export interface ResourceBudgetSnapshot extends BudgetSnapshot {
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  subagentInputTokens: number;
+  subagentOutputTokens: number;
+  subagentCostUSD: number;
+  subagentCacheReadTokens: number;
+  subagentCacheWriteTokens: number;
+}
+
 export class Budget {
   private iterations = 0;
   private inputTokens = 0;
@@ -48,6 +58,8 @@ export class Budget {
   // the entire delegation tree, not just this loop's own provider calls.
   private subInputTokens = 0;
   private subOutputTokens = 0;
+  private subCacheReadTokens = 0;
+  private subCacheWriteTokens = 0;
   private subCostUSD = 0;
   private startMs: number;
   /**
@@ -213,9 +225,11 @@ export class Budget {
    * without any level being counted twice. Called on EVERY sub-agent exit path: the tokens and
    * cost were spent regardless of whether the run ended done, cancelled, or in error.
    */
-  accrueSubagent(u: { inputTokens?: number; outputTokens?: number; costUSD?: number }): void {
+  accrueSubagent(u: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; costUSD?: number }): void {
     this.subInputTokens += u.inputTokens ?? 0;
     this.subOutputTokens += u.outputTokens ?? 0;
+    this.subCacheReadTokens += u.cacheReadTokens ?? 0;
+    this.subCacheWriteTokens += u.cacheWriteTokens ?? 0;
     this.subCostUSD += u.costUSD ?? 0;
   }
 
@@ -302,6 +316,20 @@ export class Budget {
 
   get currentCostUSD(): number {
     return this.costUSD;
+  }
+
+  /** Additive resource view; legacy snapshot() and ceiling semantics are unchanged. */
+  resourceSnapshot(now: number): ResourceBudgetSnapshot {
+    return {
+      ...this.snapshot(now),
+      cacheReadTokens: this.cacheReadTokens,
+      cacheWriteTokens: this.cacheWriteTokens,
+      subagentInputTokens: this.subInputTokens,
+      subagentOutputTokens: this.subOutputTokens,
+      subagentCostUSD: this.subCostUSD,
+      subagentCacheReadTokens: this.subCacheReadTokens,
+      subagentCacheWriteTokens: this.subCacheWriteTokens,
+    };
   }
 }
 

@@ -11,9 +11,11 @@
  * transform itself lives in each adapter's exported `parse*` generator so it can be
  * unit-tested with no network.
  */
-import type { ProviderEvent } from './provider.js';
+import type { CapSource, OutputCapField, OutputCapWireDiagnostic, ProviderEvent } from './provider.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
 import { shadowFetch, STREAM_AGENT_TIMEOUT_MS } from '../safety/egress.js';
+import { redactString } from '../util/redact.js';
+import { sanitizeTerminalEscapes } from '../util/scrub.js';
 import { StreamLoopBreaker } from './streamLoopBreaker.js';
 
 const MAX_ATTEMPTS = 5; // ~24s of ride-out across the ladder — see backoff()
@@ -114,6 +116,7 @@ class IdleWatchdog {
 /** Read with explicit cancellation: some transports close the socket without settling read(). */
 async function* responseChunks(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncIterable<Uint8Array> {
   const reader = body.getReader();
+  let atEof = false;
   let rejectRead: ((reason: unknown) => void) | undefined;
   const onAbort = () => {
     rejectRead?.(signal?.reason);
@@ -131,12 +134,17 @@ async function* responseChunks(body: ReadableStream<Uint8Array>, signal?: AbortS
       });
       rejectRead = undefined;
       signal?.throwIfAborted();
-      if (done) return;
+      if (done) {
+        atEof = true;
+        return;
+      }
       yield value;
     }
   } finally {
     rejectRead = undefined;
     signal?.removeEventListener('abort', onAbort);
+    // The parser may stop at a terminal event before the gateway closes its HTTP stream.
+    if (!atEof && !signal?.aborted) void reader.cancel().catch(() => {});
     // Abort can fire while a read() promise is still settling inside undici/WHATWG streams;
     // releaseLock() throws TypeError in that race, which would mask the real abort/error.
     try {
@@ -259,6 +267,8 @@ export interface StreamAttempt {
    * single turn. Same remember-for-the-session shape as {@link onToolChoiceUnsupported}.
    */
   onOutputCapDiscovered?: (cap: number) => void;
+  /** Request-body cap mutation observed during a retry, for cap-provenance diagnostics. */
+  onOutputCapChanged?: (change: { source: CapSource; reason: string; field?: OutputCapField; value?: number }) => void;
 }
 
 /** A 400 that specifically rejects `tool_choice: "auto"` (missing vLLM/SGLang tool-parser flags). */
@@ -471,6 +481,12 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
         if (changed) {
           shrinks++;
           recoveries++;
+          const cap = outputCapFromBody(a.body);
+          a.onOutputCapChanged?.({
+            source: advertised != null ? 'server-advertised' : 'shrink-ladder',
+            reason: advertised != null ? `server advertised output cap ${advertised}` : '400 token-overflow shrink retry',
+            ...cap,
+          });
           continue;
         }
       }
@@ -481,12 +497,20 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
         continue;
       }
       if (res.status === 400 && recoveries < MAX_400_RECOVERIES && !imagesStripped && looksLikeBadImagePayload(message)) {
-        const why = `the provider rejected it: ${message}`;
+        // Notices go directly to the renderer. Sanitize the provider detail before it reaches
+        // either the retry body or the transcript, as the normal provider-error path would.
+        const detail = redactString(sanitizeTerminalEscapes(message, false)).slice(0, 512);
+        const why = `the provider rejected it: ${detail}`;
         if (stripImagesFromBody(a.body, why)) {
           if (a.nonStreamBody) stripImagesFromBody(a.nonStreamBody, why);
           imagesStripped = true;
           recoveries++;
-          yield { type: 'error', recoverable: true, code: 'image_rejected', message };
+          yield {
+            type: 'notice',
+            severity: 'warn',
+            title: 'Image rejected',
+            body: `Retrying without images. ${detail}`,
+          };
           continue;
         }
       }
@@ -546,7 +570,10 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
           breaker.abort(trip.reason);
           yield {
             type: 'error',
-            recoverable: true,
+            // The triggering event itself is not yielded. Keep evidence of
+            // other output in that same frame even if it is the first delta.
+            recoverable: !(ev.type === 'thinking' && ev.mixedOutput),
+            loopChannel: trip.channel,
             code: 'repetition_loop',
             message: `Stream halted by repetition breaker (${trip.reason}). The model entered a generation loop; try narrowing the prompt, /compact, or adjusting sampling.`,
           };
@@ -803,6 +830,33 @@ export function shrinkMaxTokens(body: unknown): boolean {
 
 /** The output-token params a body may carry, across the Chat Completions and Responses wires. */
 const OUTPUT_TOKEN_FIELDS = ['max_tokens', 'max_completion_tokens', 'max_output_tokens'] as const;
+
+export async function* withOutputCapDiagnostic(
+  stream: AsyncIterable<ProviderEvent>,
+  diagnostic: () => OutputCapWireDiagnostic,
+  observe?: (event: ProviderEvent) => void,
+): AsyncIterable<ProviderEvent> {
+  let emitted = false;
+  for await (const event of stream) {
+    observe?.(event);
+    if (!emitted && (event.type === 'usage' || event.type === 'done')) {
+      emitted = true;
+      yield { type: 'output_cap_diagnostic', data: diagnostic() };
+    }
+    yield event;
+  }
+  if (!emitted) yield { type: 'output_cap_diagnostic', data: diagnostic() };
+}
+
+export function outputCapFromBody(body: unknown): { field?: OutputCapField; value?: number } {
+  if (!body || typeof body !== 'object') return {};
+  const record = body as Record<string, unknown>;
+  for (const field of OUTPUT_TOKEN_FIELDS) {
+    const value = record[field];
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return { field, value };
+  }
+  return {};
+}
 
 /**
  * Clamp every output-token cap on a request body DOWN to a ceiling the server itself advertised.

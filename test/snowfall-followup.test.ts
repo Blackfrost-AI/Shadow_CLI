@@ -54,16 +54,18 @@ function fixture(provider: Provider, registry = new ToolRegistry()) {
   const context = new Context({ contextBudget: 32768, triggerRatio: .8, keepLastTurns: 4 });
   const terminal = new HeadlessTerminal(120, 36);
   const wakeupHandler = { fire: (_task: string, _reason: string) => {} };
-  const app = new ShadowApp({ provider, cfg, bus: new EventBus(), registry, sessionLog: log, context,
+  const bus = new EventBus();
+  const app = new ShadowApp({ provider, cfg, bus, registry, sessionLog: log, context,
     system: 'Local follow-up fixture.', workspaceRoot: root, autonomy: 'auto-read', bypass: false,
     offline: true, version: 'test', wakeupHandler }, terminal);
   const inspect = app as unknown as {
     running: boolean; queued: string[]; controller: AbortController | null;
-    streamBuf: string; items: FlattenItem[];
+    streamBuf: string; items: FlattenItem[]; runStart: number; lastStopReason?: string;
+    hudState(): { toolLine: string | null };
   };
   const run = app.run();
   return {
-    cfg, context, terminal, wakeupHandler, inspect,
+    cfg, context, terminal, wakeupHandler, inspect, bus,
     send(text: string) { terminal.input(text); terminal.input('\r'); },
     async close() {
       app.stop(); await run;
@@ -72,6 +74,99 @@ function fixture(provider: Provider, registry = new ToolRegistry()) {
     },
   };
 }
+
+test('a thinking-only repetition stop clears live activity and never reports a completed turn', async () => {
+  const gate = deferred();
+  let requests = 0;
+  const f = fixture({ name: 'mock', allowAutomaticFallback: false, estimateTokens: () => 1,
+    async *send(): AsyncIterable<ProviderEvent> {
+      requests++;
+      yield { type: 'thinking', delta: 'Considering the same option again.' };
+      yield { type: 'error', code: 'repetition_loop', loopChannel: 'thinking', message: 'Generation halted.', recoverable: true };
+      await gate.promise;
+    },
+  });
+  try {
+    f.send('Try to answer.');
+    await until(() => f.inspect.items.some((item) => item.kind === 'error'), 'provider error reached the terminal');
+    f.inspect.runStart -= 9_000;
+    assert.equal(f.inspect.hudState().toolLine, null, 'no stale thinking label while the request unwinds');
+    gate.resolve();
+    await until(() => !f.inspect.running, 'turn stopped');
+    await f.terminal.flush();
+    const screen = f.terminal.lines().join('\n');
+    assert.equal(requests, 1);
+    assert.equal(f.inspect.lastStopReason, 'provider_error');
+    assert.match(screen, /Thinking stopped/);
+    assert.equal(screen.match(/repetition_loop/g)?.length, 1);
+    assert.doesNotMatch(screen, /done ·/);
+  } finally { gate.resolve(); await f.close(); }
+});
+
+test('a failed stream commits partial text once before the error and omits the success footer', async () => {
+  const gate = deferred();
+  const f = fixture({ name: 'mock', allowAutomaticFallback: false, estimateTokens: () => 1,
+    async *send(): AsyncIterable<ProviderEvent> {
+      yield { type: 'text', delta: 'Partial answer.' };
+      await gate.promise;
+      yield { type: 'error', code: 'stream_incomplete', message: 'No terminal frame.', recoverable: true };
+    },
+  });
+  try {
+    f.send('Start a response.');
+    await until(() => !!f.inspect.streamBuf, 'partial answer reached the live buffer');
+    f.inspect.runStart -= 9_000;
+    gate.resolve();
+    await until(() => !f.inspect.running, 'failed stream settled');
+    const items = f.inspect.items;
+    assert.equal(items.filter((item) => item.text === 'Partial answer.').length, 1);
+    assert.ok(items.findIndex((item) => item.text === 'Partial answer.') < items.findIndex((item) => item.kind === 'error'));
+    assert.ok(!items.some((item) => item.text.includes('done ·')));
+  } finally { gate.resolve(); await f.close(); }
+});
+
+test('a recovered request or model fallback can still complete the same terminal turn', async () => {
+  for (const recovery of ['retry', 'fallback']) {
+    const gate = deferred();
+    let requests = 0;
+    const f = fixture({ name: 'mock', estimateTokens: () => 1,
+      async *send(): AsyncIterable<ProviderEvent> {
+        requests++;
+        if (recovery === 'retry' && requests === 1) {
+          yield { type: 'thinking', delta: 'Abandoned trace.' };
+          yield { type: 'error', code: 'repetition_loop', loopChannel: 'thinking', message: 'Generation halted.', recoverable: true };
+          return;
+        }
+        if (recovery === 'fallback') {
+          // Simulate the previous provider's events without configuring a second endpoint.
+          f.bus.emit({ type: 'thinking', delta: 'Abandoned trace.' });
+          f.bus.emit({ type: 'error', message: 'First model stalled.' });
+          f.bus.emit({ type: 'model_fallback', from: 'fixture', to: 'second', reason: 'stall' });
+        }
+        await gate.promise;
+        yield { type: 'thinking', delta: 'Fresh trace.' };
+        yield { type: 'text', delta: 'Recovered answer.' };
+        yield { type: 'done', stopReason: 'end_turn' };
+      },
+    });
+    try {
+      f.send('Recover the answer.');
+      await until(() => requests === (recovery === 'retry' ? 2 : 1), 'recovery is waiting for new output');
+      f.inspect.runStart -= 9_000;
+      assert.equal(f.inspect.hudState().toolLine, null);
+      if (recovery === 'retry') {
+        assert.ok(f.inspect.items.some((item) => item.kind === 'finding' && item.severity === 'warn'));
+        assert.ok(!f.inspect.items.some((item) => item.kind === 'error'));
+      }
+      gate.resolve();
+      await until(() => !f.inspect.running, 'recovered turn settled');
+      assert.deepEqual(f.inspect.items.filter((item) => item.kind === 'reasoning').map((item) => item.reasoningState),
+        ['stopped', 'complete']);
+      assert.equal(f.inspect.items.filter((item) => item.text.includes('done ·')).length, 1);
+      assert.ok(f.inspect.items.some((item) => item.text === 'Recovered answer.'));
+    } finally { gate.resolve(); await f.close(); }
+  }
+});
 
 test('fullscreen follow-up steers a stalled response without Escape and preserves partial history', async () => {
   const prompts: string[] = [];
@@ -219,6 +314,37 @@ test('fullscreen preserves the first prompt when follow-up arrives before run-lo
     await until(() => prompts.length === 2 && !f.inspect.running, 'both prompts are preserved after admission');
     assert.deepEqual(prompts, ['First.', 'Second.']);
   } finally { release(); await f.close(); }
+});
+
+test('cancelling lock admission leaves the next queued turn visible and interruptible', async () => {
+  const release = runLock.tryAcquire('followup-test-browser');
+  assert.ok(release);
+  const prompts: string[] = [];
+  const gate = deferred();
+  const f = fixture({ name: 'mock', estimateTokens: () => 1,
+    async *send(request): AsyncIterable<ProviderEvent> {
+      prompts.push(latestPrompt(request.messages));
+      request.signal!.addEventListener('abort', gate.resolve, { once: true });
+      await gate.promise;
+      yield { type: 'done', stopReason: 'end_turn' };
+    },
+  });
+  try {
+    f.send('First.'); f.send('Second.');
+    f.terminal.input('\x1b');
+    await until(() => !f.inspect.queued.length, 'replacement waiting for admission');
+    release();
+    await until(() => prompts.length === 1, 'replacement turn started');
+    assert.deepEqual(prompts, ['Second.']);
+    assert.equal(f.inspect.running, true);
+    const controller = f.inspect.controller;
+    assert.ok(controller);
+    f.inspect.runStart -= 9_000;
+    f.terminal.input('\x1b');
+    await until(() => !f.inspect.running && !runLock.state().holder, 'Escape stopped replacement');
+    assert.equal(controller.signal.aborted, true);
+    assert.ok(!f.inspect.items.some((item) => item.text.includes('done ·')));
+  } finally { gate.resolve(); release(); await f.close(); }
 });
 
 test('fullscreen keeps queued messages in order across an asynchronous slash command', async () => {

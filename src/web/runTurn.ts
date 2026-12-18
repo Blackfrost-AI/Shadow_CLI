@@ -33,7 +33,7 @@ export function buildTurnDeps(session: WebSession, gate?: ApprovalGate): LoopDep
       maxCostUSD: agent.cfg.budget.maxCostUSD,
       maxWallClockSec: agent.cfg.budget.maxWallClockSec,
     },
-    agent.cfg.model,
+    agent.wireModel || agent.cfg.model,
     agent.cfg.priceTable,
     Date.now(),
   );
@@ -54,11 +54,12 @@ export function buildTurnDeps(session: WebSession, gate?: ApprovalGate): LoopDep
     context: agent.context,
     // The registry sets session.abort before calling us; interrupt aborts the turn through it.
     signal: session.abort?.signal ?? new AbortController().signal,
-    model: agent.cfg.model,
+    model: agent.wireModel || agent.cfg.model,
     system: agent.system,
     // Live facts index (11.6.0 B4): rendered per request by the loop — system on non-caching
     // providers, uncached message tail on caching ones. Never baked into agent.system.
     factsProvider: agent.factsProvider,
+    capabilityWindow: agent.capabilityWindow,
     // THE enforcement point — the pinned jail root, not the display path.
     workspaceRoot: jail.workspaceRoot,
     additionalRoots: [...jail.additionalRoots],
@@ -73,6 +74,9 @@ export function buildTurnDeps(session: WebSession, gate?: ApprovalGate): LoopDep
       const activated = await agent.activateModel(entry, fallbackSignal);
       fallbackSignal?.throwIfAborted();
       agent.provider = activated.provider;
+      agent.wireModel = activated.model;
+      agent.activeModelEntry = entry;
+      agent.capabilityTarget = activated.capabilityTarget;
       return activated;
     },
   });

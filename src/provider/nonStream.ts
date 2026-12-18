@@ -59,6 +59,7 @@ interface OAICompletion {
     prompt_tokens?: number;
     completion_tokens?: number;
     prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
   };
 }
 
@@ -72,7 +73,7 @@ export function* eventsFromAnthropicMessage(msg: unknown): Generator<ProviderEve
     return;
   }
 
-  let stopReason: StopReason = 'end_turn';
+  let stopReason: StopReason = m.stop_reason ? mapAnthropicStop(m.stop_reason) : 'end_turn';
   let sawToolUse = false;
 
   for (const block of m.content ?? []) {
@@ -96,6 +97,7 @@ export function* eventsFromAnthropicMessage(msg: unknown): Generator<ProviderEve
       }
       case 'tool_use': {
         sawToolUse = true;
+        if (!m.stop_reason) break;
         const name = block.name ?? '';
         const id = block.id ?? '';
         const raw = block.input;
@@ -130,8 +132,9 @@ export function* eventsFromAnthropicMessage(msg: unknown): Generator<ProviderEve
   const cacheWriteTokens =
     typeof u?.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : 0;
 
-  if (m.stop_reason) stopReason = mapAnthropicStop(m.stop_reason);
-  if (sawToolUse && stopReason === 'end_turn') stopReason = 'tool_use';
+  if (sawToolUse && !m.stop_reason) {
+    yield { type: 'error', recoverable: true, code: 'stream_incomplete', message: 'Anthropic tool response has no stop_reason.' };
+  } else if (sawToolUse && stopReason === 'end_turn') stopReason = 'tool_use';
 
   yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
   yield { type: 'done', stopReason };
@@ -156,7 +159,7 @@ export function* eventsFromOpenAICompletion(
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
-  let stopReason: StopReason = 'end_turn';
+  let reasoningTokens: number | undefined;
   // Match the SSE path, including explicit capability overrides.
   const splitInline = capabilities?.reasoning !== undefined
     ? capabilities.reasoning !== 'hidden'
@@ -168,12 +171,13 @@ export function* eventsFromOpenAICompletion(
     cacheReadTokens = cached;
     if (typeof o.usage.prompt_tokens === 'number') inputTokens = Math.max(0, o.usage.prompt_tokens - cached);
     if (typeof o.usage.completion_tokens === 'number') outputTokens = o.usage.completion_tokens;
+    const reasoning = o.usage.completion_tokens_details?.reasoning_tokens;
+    if (typeof reasoning === 'number' && Number.isFinite(reasoning)) reasoningTokens = Math.max(0, reasoning);
   }
 
   const choice = o.choices?.[0];
   const message = choice?.message;
-  // Declared out here: the finish_reason handling below must know whether this response actually
-  // carried tool calls (see the stopReason guard near the end).
+  let stopReason = choice?.finish_reason ? mapOpenAIFinish(choice.finish_reason) : 'end_turn';
   const toolCalls = message?.tool_calls ?? [];
   if (message) {
     const reasoningField =
@@ -208,7 +212,10 @@ export function* eventsFromOpenAICompletion(
 
     let idx = 0;
     const usedIds = new Set<string>();
-    for (const tc of toolCalls) {
+    if (toolCalls.length > 0 && !choice?.finish_reason) {
+      yield { type: 'error', recoverable: true, code: 'stream_incomplete', message: 'Chat tool response has no finish_reason.' };
+    }
+    for (const tc of choice?.finish_reason ? toolCalls : []) {
       const name = tc.function?.name ?? '';
       const rawArgs = tc.function?.arguments as unknown;
       // Several compatible endpoints (Ollama among them) send arguments as an already-decoded
@@ -219,7 +226,8 @@ export function* eventsFromOpenAICompletion(
         typeof rawArgs === 'string' ? rawArgs : rawArgs == null ? '' : JSON.stringify(rawArgs);
       if (!name && !args) continue;
       let id = tc.id || `call_${idx}`;
-      while (usedIds.has(id)) id = `call_${idx}_${usedIds.size}`;
+      let suffix = usedIds.size;
+      while (usedIds.has(id)) id = `call_${idx}_${suffix++}`;
       usedIds.add(id);
       const sig = tc.extra_content?.google?.thought_signature;
       // A call with args but NO name must not be emitted as `name: ''` — that becomes
@@ -252,14 +260,10 @@ export function* eventsFromOpenAICompletion(
       idx++;
     }
 
-    // Emitting tool calls IS a tool_use turn, whatever finish_reason says: many compatible servers
-    // pair `tool_calls` with `finish_reason: "stop"`, and reporting end_turn there ends the turn
-    // with the call never run. The SSE parser infers tool_use in exactly this case.
-    if (toolCalls.length > 0) stopReason = 'tool_use';
+    // Some compatible servers pair calls with "stop". Only infer tool use for normal completion.
+    // An explicit cap or refusal must survive even when a valid call precedes a truncated one.
+    if (choice?.finish_reason && toolCalls.length > 0 && stopReason === 'end_turn') stopReason = 'tool_use';
   }
-
-  // …so a finish_reason may only overwrite the inference when the endpoint did NOT return calls.
-  if (choice?.finish_reason && toolCalls.length === 0) stopReason = mapOpenAIFinishLocal(choice.finish_reason);
 
   if (splitInline) {
     for (const span of splitter.flush()) {
@@ -267,14 +271,15 @@ export function* eventsFromOpenAICompletion(
     }
   }
 
-  yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens };
+  yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) };
   yield { type: 'done', stopReason };
 }
 
-function mapAnthropicStop(reason: string): StopReason {
+export function mapAnthropicStop(reason: string): StopReason {
   switch (reason) {
     case 'tool_use':
       return 'tool_use';
+    case 'length':
     case 'max_tokens':
       return 'max_tokens';
     case 'pause_turn':
@@ -288,11 +293,13 @@ function mapAnthropicStop(reason: string): StopReason {
   }
 }
 
-function mapOpenAIFinishLocal(reason: string): StopReason {
+export function mapOpenAIFinish(reason: string): StopReason {
   switch (reason) {
     case 'tool_calls':
       return 'tool_use';
     case 'length':
+    case 'max_tokens':
+    case 'max_output_tokens':
       return 'max_tokens';
     case 'content_filter':
       return 'refusal';

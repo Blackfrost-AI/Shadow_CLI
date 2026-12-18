@@ -6,13 +6,19 @@ import { Budget } from '../agent/budget.js';
 import type { PriceTable } from '../agent/budget.js';
 import type { AutonomyLevel } from '../safety/permissions.js';
 import type { Tool } from './types.js';
+import { CapabilityWindow } from '../agent/capabilityWindow.js';
 import { ok, fail } from './types.js';
 import { resolveAgentDef } from '../agent/defs.js';
 import { ToolRegistry } from './registry.js';
 import { createWorktree, sameWorktreePath, type WorktreeInfo } from './worktree.js';
-import { createWorkArtifact, finishWorkArtifact } from '../state/workArtifacts.js';
-import { JobStore, type JobAttempt } from '../state/jobStore.js';
+import { createWorkArtifact, finishWorkArtifact, inspectWorkArtifact } from '../state/workArtifacts.js';
+import { JobStore, type CheckEvidence, type JobAttempt } from '../state/jobStore.js';
+import { SessionLog } from '../state/session.js';
+import { completionMessage } from '../agent/busListeners.js';
 import { evaluateAcceptance } from '../agent/acceptance.js';
+import { buildWorkerCompletion, stripWorkerCompletionReport, type WorkerCompletion } from '../agent/workerCompletion.js';
+import { projectDurableContinuity } from '../agent/continuity.js';
+import { sourceFingerprint } from '../checks/sourceFingerprint.js';
 import { runHookPhase } from '../hooks/runner.js';
 import { SubagentBus } from '../agent/events.js';
 import { Semaphore } from '../util/semaphore.js';
@@ -96,6 +102,11 @@ const inputSchema = z.object({
   isolation: z.enum(['none', 'worktree']).optional(),
   run_in_background: z.boolean().optional(),
   priority: z.enum(['low', 'normal', 'high']).optional().describe('Queue priority for background work.'),
+  acceptance: z.object({
+    artifacts: z.array(z.string()).max(20).optional(),
+    checks: z.array(z.string()).max(8).optional(),
+    resultSchema: z.record(z.unknown()).optional(),
+  }).optional().describe('Lead-verified acceptance criteria. Worker-reported completion never substitutes for current evidence.'),
   max_iterations: z.number().int().positive().optional().describe(
     `Iteration ceiling for this sub-agent (default ${SUBAGENT_DEFAULT_ITERATIONS}; requests below ${SUBAGENT_MIN_REQUESTED_ITERATIONS} are raised to it). Raise it for deep reviews or large sweeps; bounded by the parent's own ceiling (or ${SUBAGENT_ITERATION_HARD_CAP} when the parent is unlimited).`,
   ),
@@ -152,6 +163,7 @@ class CooperativePauseGate {
 
 interface RetrySpec {
   input: z.infer<typeof inputSchema>;
+  sessionId?: string;
   workspaceRoot: string;
   additionalRoots?: string[];
   dryRun: boolean;
@@ -390,6 +402,7 @@ export interface AgentToolData {
   adoptedJobInput?: string[];
   /** Caller asked for fewer iterations than the workable floor; what was applied instead (R3). */
   requestedIterations?: { requested: number; applied: number };
+  completion?: WorkerCompletion;
 }
 
 /** Claude Agent tool parity — isolated sub-loop with fresh context, returns final answer.
@@ -457,6 +470,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
           { ...spec.input, job_id: spec.jobId, run_in_background: true },
           {
             workspaceRoot: spec.workspaceRoot,
+            sessionId: spec.sessionId,
             additionalRoots: spec.additionalRoots,
             signal: controller.signal,
             log: () => {},
@@ -637,6 +651,9 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
       }
 
       const isBg = !!input.run_in_background;
+      // Capture the owner at launch. The active conversation may change before delivery.
+      const recipientSessionId = ctx.sessionId ?? (base.sessionLog?.path ? SessionLog.sessionIdFromPath(base.sessionLog.path) : undefined);
+      let notificationPersisted = false;
       // Every sub-agent (sync OR bg) gets a unique taskId. It keys the sub-agent registry the TUI
       // surfaces in the HUD (BUG 3) and tags the forwarded tool events (SubagentBus.meta) so the UI
       // can tell a delegated agent's activity from the parent's own instead of clobbering the
@@ -657,7 +674,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
         jobStore = new JobStore(base.workspaceRoot);
         const existing = input.job_id ? jobStore.get(input.job_id) : undefined;
         if (input.job_id && !existing) throw new Error(`Unknown prepared job: ${input.job_id}`);
-        const job = existing ?? jobStore.createJob(input, { id: taskId, parentId: ctx.currentWorkId ? jobStore.findByAttempt(ctx.currentWorkId)?.id : undefined, ...profileIdentity });
+        const job = existing ?? jobStore.createJob(input, { id: taskId, parentId: ctx.currentWorkId ? jobStore.findByAttempt(ctx.currentWorkId)?.id : undefined, acceptance: input.acceptance, ...profileIdentity });
         jobId = job.id;
         jobStore.setProfileIdentity(jobId, profileIdentity);
         jobAttempt = jobStore.claimAttempt(jobId, { attemptId: taskId });
@@ -670,21 +687,53 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
       const heartbeat = setInterval(() => { try { if (jobStore.heartbeat(jobId, jobAttempt.ownerToken)) jobAbort.abort('project job cancelled'); } catch { /* terminal path reports persistence failures */ } }, 1000);
       heartbeat.unref();
       let jobFinished = false;
-      const finishJob = (status: 'completed' | 'partial' | 'failed' | 'cancelled', stopReason: LoopResult['stopReason'], output: { answer: string; artifactIds?: string[] }, modelAnswer = output.answer): { answer: string; artifactIds?: string[] } => {
+      const finishJob = (status: 'completed' | 'partial' | 'failed' | 'cancelled', stopReason: LoopResult['stopReason'], output: { answer: string; artifactIds?: string[]; completion?: WorkerCompletion }, modelAnswer = output.answer): { answer: string; artifactIds?: string[]; completion?: WorkerCompletion } => {
         if (jobFinished) return output;
         jobFinished = true; clearInterval(heartbeat);
         try {
-          const job = jobStore.finishAttempt(jobId, jobAttempt.ownerToken, { status, stopReason, ...output, artifactIds: output.artifactIds ?? [],
-          usage: { inputTokens: budget.totalInputTokens, outputTokens: budget.totalOutputTokens,
+          const artifactId = output.artifactIds?.[0];
+          let checkRoot = subWorkspaceRoot;
+          let sourceHash: string | undefined;
+          if (artifactId) {
+            try {
+              const artifact = inspectWorkArtifact(ctx.workspaceRoot, artifactId).artifact;
+              checkRoot = artifact.worktreePath;
+              sourceHash = sourceFingerprint(checkRoot);
+            } catch { /* completion still persists; missing artifact evidence cannot pass acceptance */ }
+          }
+          const checks: CheckEvidence[] = [];
+          const checkIds: string[] = [];
+          try {
+            for (const selected of loopDeps.checks?.snapshot() ?? []) {
+              const record = selected.latest;
+              if (!record || (selected.status !== 'passed' && selected.status !== 'failed')) continue;
+              checkIds.push(record.id);
+              checks.push({ command: record.command, exitCode: record.exitCode, stdout: record.stdout, stderr: record.stderr,
+                timedOut: false, aborted: false, recordedAt: Date.parse(record.recordedAt), workspaceRoot: checkRoot,
+                ...(record.sourceHash ? { sourceHash: record.sourceHash } : {}) });
+            }
+          } catch { /* invalid check profiles remain unverified, not a completion-persistence failure */ }
+          const usage = { inputTokens: budget.totalInputTokens, outputTokens: budget.totalOutputTokens,
             costUSD: deps.priceTable[profileIdentity.model] ? budget.totalCostUSD : undefined,
-            costConfidence: deps.priceTable[profileIdentity.model] && budget.totalInputTokens + budget.totalOutputTokens > 0 ? 'known' : 'unknown' } });
-          jobStore.recordAcceptance(jobId, evaluateAcceptance(subWorkspaceRoot, job.acceptanceSpec, { answer: modelAnswer, checks: [] }));
+            costConfidence: deps.priceTable[profileIdentity.model] && budget.totalInputTokens + budget.totalOutputTokens > 0 ? 'known' as const : 'unknown' as const };
+          const runningJob = jobStore.get(jobId)!;
+          const completion = buildWorkerCompletion({ job: runningJob, attempt: { ...jobAttempt, usage, artifactIds: output.artifactIds ?? [] },
+            executionStatus: status, stopReason, answer: modelAnswer, artifactIds: output.artifactIds ?? [], checkIds, profile: profileIdentity });
+          const notification = recipientSessionId && (isBg || promotedToBackground)
+            ? completionMessage(recipientSessionId, { taskId, answer: isBg ? withLaunchNotes(output.answer) : output.answer,
+                completion, fromSubagent: agentType, status, stopReason })
+            : undefined;
+          const job = jobStore.finishAttempt(jobId, jobAttempt.ownerToken, { status, stopReason, ...output, completion, artifactIds: output.artifactIds ?? [], usage }, notification);
+          notificationPersisted = !!notification;
+          output.completion = completion;
+          jobStore.recordAcceptance(jobId, evaluateAcceptance(checkRoot, job.acceptanceSpec, { answer: stripWorkerCompletionReport(modelAnswer), checks,
+            artifactIds: output.artifactIds ?? [], notBefore: jobAttempt.startedAt, sourceHash, executionStatus: status }));
         }
         catch (error) { output.answer += `\n\nCould not persist job completion: ${(error as Error).message}. Inspect job ${jobId} before retrying.`; }
         finally { jobStore.close(); }
         return output;
       };
-      const finishArtifact = (status: 'completed' | 'partial' | 'failed' | 'cancelled', stopReason: LoopResult['stopReason'], answer: string): { answer: string; artifactIds?: string[] } => {
+      const finishArtifact = (status: 'completed' | 'partial' | 'failed' | 'cancelled', stopReason: LoopResult['stopReason'], answer: string): { answer: string; artifactIds?: string[]; completion?: WorkerCompletion } => {
         if (!artifactId) return finishJob(status, stopReason, { answer });
         try {
           const artifact = finishWorkArtifact(ctx.workspaceRoot, artifactId, { status, stopReason, answer,
@@ -706,6 +755,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
       }
       retrySpecs.set(taskId, {
         input: { ...input },
+        sessionId: recipientSessionId,
         workspaceRoot: ctx.workspaceRoot,
         additionalRoots: ctx.additionalRoots ? [...ctx.additionalRoots] : undefined,
         dryRun: ctx.dryRun,
@@ -761,8 +811,11 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
           )
         : undefined;
       if (pauseGate) pauseGates.set(taskId, pauseGate);
+      const workerContinuity = projectDurableContinuity(base.workspaceRoot, { jobId, autonomy: deps.getAutonomy() });
+      const completionInstruction = '\n\nCompletion reporting: before finishing, append exactly one <worker-completion> JSON envelope with {"criteria":[{"text":"artifact:<path> or check:<command> or result:declared-schema","workerReportedStatus":"met|unmet|unverified","evidenceRefs":[]}],"summary":"...","openQuestions":[]}. Report only your own assessment; the lead independently verifies acceptance from current evidence.';
       const loopDeps: LoopDeps = {
         ...base,
+        ...(profile ? base.settingsFor?.(profile.client, profile.model) : undefined),
         provider: profile?.client ?? base.provider,
         gate: consultation?.gate ?? base.gate,
         bus: subBus,
@@ -774,7 +827,14 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
         context: subContext,
         budget,
         signal: AbortSignal.any([ctx.signal, jobAbort.signal, cancelAbort.signal]),
-        system: systemPrefix + base.system + subagentDiscipline(registry),
+        system: [workerContinuity, systemPrefix + base.system + subagentDiscipline(registry), completionInstruction].filter((part) => part.trim()).join('\n\n'),
+        // Workers get their own stable projection: never reuse the lead's system/window generation.
+        capabilityWindow: base.capabilityWindow
+          ? new CapabilityWindow({
+              registry,
+              stableSystem: [workerContinuity, systemPrefix + base.system + subagentDiscipline(registry), completionInstruction].filter((part) => part.trim()).join('\n\n'),
+            })
+          : undefined,
         model: profile?.model ?? base.model,
         effort: profile?.effort ?? def?.effort ?? base.effort,
         maxOutputTokens: profile?.maxOutputTokens ?? base.maxOutputTokens,
@@ -935,16 +995,16 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
             const outcome = agentOutcome(res, salvage, lastStopError, loopDeps.signal.aborted, budget);
             const stopReason = outcome.status === 'cancelled' ? 'interrupted' : res.stopReason;
             if (base.hooks?.subagent_stop?.length) {
-              runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, taskId, result: outcome.status === 'completed' ? 'bg_done' : `bg_${outcome.status}` } });
+              await runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, taskId, result: outcome.status === 'completed' ? 'bg_done' : `bg_${outcome.status}` } });
             }
             const output = finishArtifact(outcome.status, stopReason, outcome.answer);
             { const snap = budget.snapshot(Date.now()); base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens }); }
             base.bus.emit({ type: 'subagent_end', taskId, jobId, ok: outcome.status === 'completed', subagentType: agentType, status: outcome.status, stopReason, ...output });
-            base.bus.emit({ type: 'task_notification', taskId: taskId!, answer: withLaunchNotes(output.answer), fromSubagent: agentType, status: outcome.status, stopReason });
+            base.bus.emit({ type: 'task_notification', taskId, recipientSessionId, notificationPersisted, answer: withLaunchNotes(output.answer), completion: output.completion, fromSubagent: agentType, status: outcome.status, stopReason });
           } catch (e) {
             accrue(bgAccrualTarget); // P3-09: a thrown run still spent tokens/cost — roll it up.
             if (base.hooks?.subagent_stop?.length) {
-              runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, taskId, error: (e as Error).message } });
+              await runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, taskId, error: (e as Error).message } });
             }
             const queuedAbort = (e as Error).message === 'aborted while queued';
             const cancelled = queuedAbort || loopDeps.signal.aborted;
@@ -956,7 +1016,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
               base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens });
             }
             base.bus.emit({ type: 'subagent_end', taskId, jobId, ok: false, subagentType: agentType, status, stopReason, ...output });
-            base.bus.emit({ type: 'task_notification', taskId: taskId!, answer: withLaunchNotes(output.answer), fromSubagent: agentType, status, stopReason });
+            base.bus.emit({ type: 'task_notification', taskId, recipientSessionId, notificationPersisted, answer: withLaunchNotes(output.answer), completion: output.completion, fromSubagent: agentType, status, stopReason });
           } finally {
             permit?.();
             offCancel();
@@ -1038,7 +1098,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
             void (async () => {
               let status: 'completed' | 'partial' | 'failed' | 'cancelled' = 'failed';
               let stopReasonFinal: StopReasonExt = 'provider_error';
-              let output: { answer: string; artifactIds?: string[] } = { answer: '' };
+              let output: { answer: string; artifactIds?: string[]; completion?: WorkerCompletion } = { answer: '' };
               try {
                 const result = await runPromise;
                 const salvage = result.stopReason === 'max_iterations' && !loopDeps.signal.aborted ? (await salvageFinalAnswer(loopDeps)) ?? null : null;
@@ -1047,7 +1107,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
                 status = outcome.status;
                 stopReasonFinal = outcome.status === 'cancelled' ? 'interrupted' : result.stopReason;
                 if (base.hooks?.subagent_stop?.length) {
-                  runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, result: outcome.status === 'completed' ? 'deferred_done' : `deferred_${outcome.status}` } });
+                  await runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, result: outcome.status === 'completed' ? 'deferred_done' : `deferred_${outcome.status}` } });
                 }
                 output = finishArtifact(outcome.status, stopReasonFinal, outcome.answer);
                 { const snap = budget.snapshot(Date.now()); base.bus.emit({ type: 'subagent_usage', costUSD: budget.currentCostUSD, subagent: agentType, taskId, inputTokens: snap.inputTokens, outputTokens: snap.outputTokens }); }
@@ -1070,7 +1130,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
                 permit?.();
                 // Normally emitted by the parent loop after a background agent; here the tool
                 // returned early, so the continuation delivers the result itself.
-                base.bus.emit({ type: 'task_notification', taskId: taskId!, answer: output.answer, fromSubagent: agentType, status, stopReason: stopReasonFinal });
+                base.bus.emit({ type: 'task_notification', taskId, recipientSessionId, notificationPersisted, answer: output.answer, completion: output.completion, fromSubagent: agentType, status, stopReason: stopReasonFinal });
               }
             })();
             return ok('agent', 'read', Date.now() - start,
@@ -1093,7 +1153,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
         const outcome = agentOutcome(result, salvage, lastStopError, loopDeps.signal.aborted, budget);
         const stopReason = outcome.status === 'cancelled' ? 'interrupted' : result.stopReason;
         if (base.hooks?.subagent_stop?.length) {
-          runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, result: outcome.status === 'completed' ? 'done' : outcome.status } });
+          await runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, result: outcome.status === 'completed' ? 'done' : outcome.status } });
         }
         const output = finishArtifact(outcome.status, stopReason, outcome.answer);
         // The sub-agent's per-turn `usage` events are (correctly) not forwarded, so report its
@@ -1114,7 +1174,7 @@ export function makeAgentTool(deps: AgentToolDeps): Tool<z.infer<typeof inputSch
       } catch (e) {
         accrue(parentBudget); // P3-09: a thrown run still spent tokens/cost — roll it up.
         if (base.hooks?.subagent_stop?.length) {
-          runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, error: (e as Error).message } });
+          await runHookPhase('subagent_stop', base.hooks.subagent_stop, { workspaceRoot: subWorkspaceRoot, extra: { agentType, error: (e as Error).message } });
         }
         const status = loopDeps.signal.aborted ? 'cancelled' : 'failed';
         const stopReason = loopDeps.signal.aborted ? 'interrupted' : 'provider_error';

@@ -25,7 +25,7 @@ import { resolveEditor } from '../tui/externalEditor.js';
 import { execFileSync } from 'node:child_process';
 import { cycleAutonomy, type AutonomyLevel } from '../safety/permissions.js';
 import { applyPermissionCommand } from '../safety/permissionCmd.js';
-import { persistPermissionRules, resolveBaseUrl, resolveEntryCredential, type ModelEntry } from '../config.js';
+import { persistPermissionRules, type ModelEntry } from '../config.js';
 import {
   addModelPreset,
   defaultModelPatch,
@@ -35,7 +35,6 @@ import {
   setModelPresetEnabled,
   splitPresetArgs,
 } from '../config/modelPresets.js';
-import { formatTemperature } from '../config/safeInteractiveConfig.js';
 import { approvalText } from '../util/approvalText.js';
 import { C, applyTheme, normalizeThemeName } from '../tui/theme.js';
 import type { CanonicalThemeName } from '../tui/theme.js';
@@ -70,7 +69,8 @@ import { resolveWithin } from '../safety/workspaceJail.js';
 import type { WorkItem } from './workCenter.js';
 import { listWorkArtifacts, inspectWorkArtifact, keepWorkArtifact, applyWorkArtifact, discardWorkArtifact, recoverWorkArtifact, type WorkArtifact } from '../state/workArtifacts.js';
 import { loadAgentDefs } from '../agent/defs.js';
-import { EFFORT_LEVELS, EFFORT_SUMMARIES, effortDescription, effortSymbol, normalizeEffort } from '../agent/effort.js';
+import { matchingPreset, modelEffortScale } from '../agent/modelSettings.js';
+import { clampEffortToScale, EFFORT_LEVELS, EFFORT_SUMMARIES, effortDescription, effortSymbol, normalizeEffort } from '../agent/effort.js';
 import type { Effort } from '../provider/provider.js';
 import { clearSubAuth, type SubProvider } from '../auth/index.js';
 import { subscriptionAuthLines } from '../auth/status.js';
@@ -89,7 +89,7 @@ import { tryViewerFallback } from '../util/termImage.js';
 import { redactString } from '../util/redact.js';
 import { expandFileMentions } from '../tui/fileMentions.js';
 import { splitStreamToolIntentCapped } from '../tui/streamIntent.js';
-import { GLOBAL_DIR, saveGlobalConfig, vaultUnlocked } from '../state/globalStore.js';
+import { GLOBAL_DIR, saveGlobalConfig } from '../state/globalStore.js';
 import { exportSession } from '../state/chatExport.js';
 import { listResumableSessions, resolveSessionMatches, resumeSession } from '../state/resume.js';
 import { captureSessionState, inProcessResumeHarnessMessage, restoreSessionState } from '../state/sessionState.js';
@@ -98,6 +98,8 @@ import { sessionReplay } from '../state/sessionReplay.js';
 import { listRewindableTurns, previewRewind, rewindToTurn } from '../state/rewind.js';
 import { forkSession } from '../state/fork.js';
 import { SessionLog } from '../state/session.js';
+import { readSessionEfficiencyReport } from '../state/efficiencyReport.js';
+import { formatEfficiencyReport } from '../agent/efficiency.js';
 import { SessionLibrary, type LibrarySession } from '../state/sessionLibrary.js';
 import { normalizeSessionTitle, sessionTerminalTitle } from '../state/sessionTitle.js';
 import { recordWorkCenterSnapshot } from '../state/workCenterPersistence.js';
@@ -155,10 +157,13 @@ import {
   runShadowHelp,
   runShadowMemory,
   runShadowPlugins,
+  displayedPreset,
+  runShadowProvider,
   runShadowStatus,
   runShadowTheme,
 } from './slashHelpers.js';
 import { executeWorkCommand } from '../tui/workCommand.js';
+import { refreshStatusLine, handleStatuslineCommand, handleVimCommand, type StatusVimHost } from './statusVim.js';
 import { createReadTracker } from '../tools/readTracker.js';
 import { formatDoctorReport, runDoctor } from '../doctor.js';
 import { runModelCheck } from '../doctor/modelCheck.js';
@@ -186,7 +191,6 @@ import {
   validateSkillCandidateLines,
 } from '../skills/manage.js';
 import { sandboxToolAvailable } from '../safety/sandbox.js';
-import { vaultExists } from '../auth/vault.js';
 
 /** Keys that mean "stop the running turn", in the encodings terminals actually send. */
 function isEscape(data: string): boolean {
@@ -341,7 +345,7 @@ export class ShadowApp {
   private mission: MissionSnapshot | null;
 
   private gate: ApprovalGate;
-  private piGate: PiGate | null = null;
+  private piGate: PiGate;
   private approvals = new SessionApprovals();
   private autonomy: AutonomyLevel;
   private first = true;
@@ -370,21 +374,22 @@ export class ShadowApp {
   private resolveExit!: () => void;
   private exiting = false;
   private rewindableTurns = 0;
+  /** Custom footer line from the user's `/statusline` shell command. */
+  private statusLineText = '';
 
   constructor(private opts: TuiOpts, terminal: Terminal = new ProcessTerminal()) {
     this.terminal = terminal;
     this.opsHudCache = new OpsHudCache(opts.opsHud, 2_000);
-    if (opts.bypass) {
-      this.gate = new AutoApproveGate();
-    } else {
-      this.piGate = new PiGate();
-      this.gate = this.piGate;
-    }
+    this.piGate = new PiGate();
+    // --yolo auto-approves permissions and plan gates, but a `user_question` still needs the
+    // human: a synthetic first-option answer is not a confirmation. Keep the interactive gate
+    // for questions while the wrap auto-approves everything else.
+    this.gate = opts.bypass ? new AutoApproveGate(this.piGate) : this.piGate;
     opts.onApprovalGate?.(this.gate, this.approvals);
     this.themeName = normalizeThemeName(opts.cfg.lastTheme) ?? 'shadow';
     applyTheme(this.themeName);
     this.autonomy = opts.autonomy;
-    this.current = { provider: String(opts.provider.name ?? ''), model: opts.cfg.model ?? '' };
+    this.current = { provider: String(opts.provider.name ?? ''), model: opts.provider.selection?.wireModel ?? opts.cfg.model ?? '' };
     this.provider = opts.provider;
     this.activeTarget = { baseUrl: opts.activeBaseUrl, selfHosted: opts.activeSelfHosted === true };
     this.activeCapabilityTarget = opts.activeCapabilityTarget;
@@ -559,6 +564,14 @@ export class ShadowApp {
     this.cachedLayoutState = null;
   }
 
+  private statusVimHost(): StatusVimHost {
+    return {
+      cfg: this.opts.cfg, workspaceRoot: this.opts.workspaceRoot, model: this.current.model,
+      provider: this.current.provider, autonomy: this.autonomy,
+      setStatusLineText: (text) => { this.statusLineText = text; },
+      bumpState: () => this.bumpState(), requestRender: () => this.tui.requestRender(), pushLine: (line) => this.pushLine(line) };
+  }
+
   private layoutState(): ShadowLayoutState {
     const now = Date.now();
     if (
@@ -574,8 +587,10 @@ export class ShadowApp {
       tick: this.tick, reducedMotion: !!this.opts.cfg.reducedMotion, bypass: !!this.opts.bypass,
       agents: [...this.subAgents.values()],
       attachCount: this.imageAttachments.length,
-      effort: this.effort,
+      effort: this.effectiveEffort(),
       fastMode: Boolean(this.opts.cfg.fastMode),
+      statusLine: this.statusLineText,
+      vimMode: this.opts.cfg.vimMode === true,
     };
     this.cachedLayoutState = { rev: this.stateRev, tick: this.tick, at: now, state };
     return state;
@@ -605,7 +620,7 @@ export class ShadowApp {
     // of paying the walk mid-keystroke.
     this.autocomplete.warm();
 
-    if (this.piGate) this.piGate.show = (req) => this.showDialog(req);
+    this.piGate.show = (req) => this.showDialog(req);
     // Live dark/light terminal color-scheme adaptation (DECRPM/CSI mode 2031).
     this.tui.setTerminalColorSchemeNotifications(true);
     const offScheme = this.tui.onTerminalColorSchemeChange((scheme) => {
@@ -989,6 +1004,7 @@ export class ShadowApp {
   private finishReasoning(state: NonNullable<FlattenItem['reasoningState']> = 'complete'): void {
     const trace = this.reasoning;
     if (trace) {
+      this.liveTools.setThinking(false);
       // F11 / control tokens: the block is now committed display text. The per-delta pass already
       // removed escapes; this single pass additionally sheds leaked chat-template tokens and
       // blank-line runs — once per block rather than once per token.
@@ -1036,7 +1052,8 @@ export class ShadowApp {
         break;
       }
       case 'mode':
-        if (!sub && e.mode === 'thinking') this.finishReasoning();
+        // A new request can follow a warning without an intervening assistant_done.
+        if (!sub && e.mode === 'thinking') this.finishReasoning('stopped');
         else needsRender = false;
         break;
       case 'tool_call_partial': {
@@ -1170,7 +1187,10 @@ export class ShadowApp {
         this.planMode = (e.plan as { mode?: string } | undefined)?.mode === 'planning';
         break;
       case 'error': {
-        if (!sub) this.finishReasoning('stopped');
+        if (!sub) {
+          this.finishReasoning('stopped');
+          this.flushStreamToTranscript();
+        }
         const { main, hint } = formatErrorWithHint(String(e.message ?? ''));
         this.pushLine({ kind: 'error', text: main, color: C.red });
         if (hint) this.pushLine({ text: hint, dimColor: true });
@@ -1458,7 +1478,7 @@ export class ShadowApp {
 
       // Ctrl+V pastes a clipboard screenshot (if present) or clipboard text into the composer.
       if (matchesKey(data, 'ctrl+v')) {
-        const visionOff = this.opts.cfg.models?.find((m) => m.model === this.current.model)?.capabilities?.vision === false;
+        const visionOff = this.visionDisabled();
         void pasteClipboardSmart({
           attachments: this.imageAttachments,
           visionExplicitlyOff: visionOff,
@@ -1673,7 +1693,7 @@ export class ShadowApp {
     let effectiveTask = task;
     const promptHooks = this.opts.cfg.hooks?.user_prompt_submit ?? [];
     if (promptHooks.length) {
-      const h = runHookPhase('user_prompt_submit', promptHooks, {
+      const h = await runHookPhase('user_prompt_submit', promptHooks, {
         prompt: task,
         workspaceRoot: this.opts.workspaceRoot,
       });
@@ -1714,12 +1734,14 @@ export class ShadowApp {
     // One turn at a time, process-wide: two agents in one repo corrupt each other. The acquire
     // sits inside the try so an abort while queued behind a browser session is a clean early
     // return rather than a stranded `running` flag.
+    let completed = false;
     let release: (() => void) | null = null;
     try {
       try {
         release = await runLock.acquire(CLI_HOLDER, { priority: true, signal: controller.signal });
       } catch {
-        this.endTurn();
+        // The outer finally ends this turn and may immediately start the next queued
+        // one. Ending twice would clear that next turn's controller and running flag.
         return;
       }
 
@@ -1766,6 +1788,7 @@ export class ShadowApp {
         model: this.current.model,
         system: this.opts.styleState?.systemForStyle?.(this.style) ?? this.opts.system,
         factsProvider: this.opts.factsProvider,
+        capabilityWindow: this.opts.capabilityWindow,
         opsFeed: this.opts.opsFeed,
         priorStopReason: this.lastStopReason,
         pendingNotifications: this.opts.pendingNotifications,
@@ -1794,6 +1817,8 @@ export class ShadowApp {
           this.activeTarget = { baseUrl: built.baseUrl, selfHosted: built.selfHosted };
           this.activeCapabilityTarget = built.capabilityTarget;
           this.opts.cfg.provider = built.provider;
+          this.opts.cfg.lastModel = entry.label;
+          this.opts.cfg.baseUrl = built.baseUrl;
           this.opts.cfg.model = built.entryModel;
           this.opts.cfg.connection = entry.connection;
           this.opts.onModelSwitch?.(built.client, built.model);
@@ -1804,9 +1829,11 @@ export class ShadowApp {
       const loop = new AgentLoop(deps, this.autonomy);
       this.loopRef = loop;
       try {
-        await loop.run();
+        // A failed attempt can recover on retry or fallback. Only the final outcome counts.
+        completed = (await loop.run()).stopReason === 'end_turn';
       } catch (err) {
         this.finishReasoning('stopped');
+        this.flushStreamToTranscript();
         const { main, hint } = formatErrorWithHint((err as Error).message);
         this.pushLine({ kind: 'error', text: main, color: C.red });
         if (hint) this.pushLine({ text: hint, dimColor: true });
@@ -1816,7 +1843,7 @@ export class ShadowApp {
     } finally {
       release?.();
       this.flushStreamToTranscript();
-      this.endTurn();
+      this.endTurn(completed);
     }
   }
 
@@ -1827,13 +1854,14 @@ export class ShadowApp {
     this.subAgents.set(taskId, fn(cur));
   }
 
-  private endTurn(): void {
+  private endTurn(completed: boolean): void {
     // The activity glyph must be cleared on EVERY exit path, including one where a display
     // helper throws. `running` and the title are therefore settled first and in a `finally`:
     // a tab that animates forever reports work that is not happening, which is worse than no
     // indicator at all. Everything below is presentation and may fail without stranding it.
+    const interrupted = this.controller?.signal.aborted;
     try {
-      this.finishReasoning(this.controller?.signal.aborted ? 'interrupted' : 'complete');
+      this.finishReasoning(interrupted ? 'interrupted' : completed ? 'complete' : 'stopped');
       // F10-02: clear FINISHED background-agent rows that lingered from the previous turn. Still-
       // running agents stay so a long bg job spans turns visibly.
       for (const [id, a] of this.subAgents) {
@@ -1855,9 +1883,12 @@ export class ShadowApp {
     this.toolLine = null;
     this.opsHudCache.invalidate();
     const secs = Math.max(0, Math.round((Date.now() - this.runStart) / 1000));
-    if (secs >= 1) this.pushLine({ text: `${GLYPHS.tool} done · ${formatDuration(secs)}`, dimColor: true });
+    if (completed && !interrupted && secs >= 1) {
+      this.pushLine({ text: `${GLYPHS.tool} done · ${formatDuration(secs)}`, dimColor: true });
+    }
     this.bumpState();
     this.hudRef = this.hudState();
+    refreshStatusLine(this.statusVimHost());
     this.tui.requestRender();
     this.flushQueue();
   }
@@ -2448,7 +2479,8 @@ export class ShadowApp {
     return buildShadowCommandSpecs({
       opts: this.opts,
       tmuxClient: this.tmuxClient,
-      getEffort: () => this.effort,
+      getEffort: () => this.effectiveEffort(),
+      getEffortLevels: () => this.effortLevels(),
       getRewindable: () => this.rewindable,
       getAdditionalRoots: () => this.additionalRoots,
       discoverCommands: () => this.discoverCommands(),
@@ -2570,6 +2602,16 @@ export class ShadowApp {
           lastUsage: this.lastUsage ?? undefined,
         }, C.cyan) });
         return;
+      case '/efficiency': {
+        const report = readSessionEfficiencyReport(this.opts.workspaceRoot, this.sessionLog.path);
+        this.pushLine({
+          kind: 'system',
+          text: 'efficiency (local only)',
+          lines: (arg.toLowerCase() === 'json' ? JSON.stringify(report, null, 2) : formatEfficiencyReport(report))
+            .split('\n').map((text) => ({ text, dimColor: true })),
+        });
+        return;
+      }
       case '/context':
         this.openContextInspector(arg);
         return;
@@ -2669,12 +2711,13 @@ export class ShadowApp {
       }
       case '/status':
         runShadowStatus({
+          provider: this.provider,
           opts: this.opts,
           current: this.current,
           activeTarget: this.activeTarget,
           autonomy: this.autonomy,
           style: this.style,
-          effort: this.effort,
+          effort: this.effectiveEffort(),
           contextPct: this.contextPct,
           sessionInputTokens: this.sessionInputTokens,
           sessionOutputTokens: this.sessionOutputTokens,
@@ -2819,7 +2862,7 @@ export class ShadowApp {
         return;
       }
       case '/provider':
-        this.doProvider();
+        runShadowProvider(this.opts.cfg, this.provider, this.current, this.activeTarget, (line) => this.pushLine(line));
         return;
       case '/color':
         this.doTheme(arg);
@@ -2888,6 +2931,12 @@ export class ShadowApp {
         void saveGlobalConfig({ showLogo: this.opts.cfg.showLogo });
         this.pushLine({ text: `  Welcome logo ${arg}; applies to the next launch.`, color: C.green });
         return;
+      case '/statusline':
+        handleStatuslineCommand(this.statusVimHost(), arg);
+        return;
+      case '/vim':
+        handleVimCommand(this.statusVimHost(), arg);
+        return;
       case '/add-dir': {
         if (!arg) {
           this.pushLine({
@@ -2920,7 +2969,7 @@ export class ShadowApp {
         return;
       }
       case '/image': {
-        const visionOff = this.opts.cfg.models?.find((m) => m.model === this.current.model)?.capabilities?.vision === false;
+        const visionOff = this.visionDisabled();
         void runImageSlashCommand(arg, {
           workspaceRoot: this.opts.workspaceRoot,
           attachments: this.imageAttachments,
@@ -3402,56 +3451,6 @@ export class ShadowApp {
     }
   }
 
-  private doProvider(): void {
-    const baseUrl = this.activeTarget.baseUrl;
-    const matches = (entry: ModelEntry): boolean =>
-      entry.provider === this.current.provider && entry.model === this.opts.cfg.model;
-    const entry = this.opts.cfg.models?.find((candidate) => matches(candidate) && candidate.label === this.opts.cfg.lastModel)
-      ?? this.opts.cfg.models?.find(
-        (candidate) => matches(candidate) && resolveBaseUrl(candidate.provider, candidate.baseUrl) === baseUrl,
-      );
-    const credential = resolveEntryCredential(entry ?? { provider: this.current.provider }, {
-      vaultIsLocked: vaultExists() && !vaultUnlocked(),
-    });
-    const hasApiKey = credential.ok && Boolean(credential.apiKey);
-    const hasAuthToken = credential.ok && Boolean(credential.authToken);
-    const envName = this.current.provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
-    const source = !credential.ok
-      ? `model credential ${credential.reason}`
-      : credential.source === 'credRef'
-        ? `model vault slot: ${entry?.credRef}`
-        : credential.source === 'inline'
-          ? 'model-specific key'
-          : process.env[envName]
-            ? envName
-            : `shared provider slot: ${this.current.provider}`;
-    const authLines = this.current.provider === 'mock'
-      ? [
-        { text: 'auth: not required (mock provider)', dimColor: true },
-        { text: 'configured credential source: built-in mock provider', dimColor: true },
-      ]
-      : [
-        { text: `auth: api key ${hasApiKey ? 'present' : 'missing'} · bearer ${hasAuthToken ? 'present' : 'missing'}`, dimColor: true },
-        { text: approvalText(`configured credential source: ${source}`), dimColor: true },
-      ];
-    const total = this.opts.cfg.models?.length ?? 0;
-    const disabled = this.opts.cfg.models?.filter((candidate) => candidate.disabled).length ?? 0;
-    this.pushLine({
-      kind: 'system',
-      text: 'provider',
-      lines: [
-        { text: approvalText(`${this.current.provider}/${this.current.model}`), color: C.cyan },
-        { text: approvalText(`endpoint: ${baseUrl || '(provider default)'}`), dimColor: true },
-        ...(this.activeTarget.selfHosted
-          ? [{ text: `temperature: ${formatTemperature(this.opts.cfg.temperature)} · self-hosted sampling`, dimColor: true }]
-          : []),
-        ...authLines,
-        { text: `presets: ${total} configured${disabled ? ` · ${disabled} disabled` : ''}`, dimColor: true },
-        { text: 'Commands: /model list · /model add · /model use <label> · /model default <label>', dimColor: true },
-      ],
-    });
-  }
-
   private doConfig(arg: string): void {
     runShadowConfig(
       {
@@ -3814,6 +3813,7 @@ export class ShadowApp {
       return;
     }
     if (action === 'list' || action === 'show') {
+      const activeEntry = displayedPreset(this.opts.cfg, this.provider, this.current);
       this.pushLine({
         kind: 'system',
         text: 'model',
@@ -3821,10 +3821,10 @@ export class ShadowApp {
           { text: 'Configured models', bold: true },
           ...models.map((model) => ({
             text: approvalText(
-              `${model.provider === this.current.provider && model.model === this.opts.cfg.model ? '  ●' : '   '} ${model.label}${model.disabled ? ' [disabled]' : ''}  (${model.provider}/${model.model})${model.baseUrl ? ` · ${model.baseUrl}` : ''}`,
+              `${model === activeEntry ? '  ●' : '   '} ${model.label}${model.disabled ? ' [disabled]' : ''}  (${model.provider}/${model.model})${model.baseUrl ? ` · ${model.baseUrl}` : ''}`,
             ),
             dimColor:
-              model.provider !== this.current.provider || model.model !== this.opts.cfg.model || model.disabled === true,
+              model !== activeEntry || model.disabled === true,
           })),
           ...(models.length ? [] : [{ text: '  No model presets configured.', dimColor: true }]),
           { text: '  /model use <label> to switch · /model opens the picker', dimColor: true },
@@ -4179,6 +4179,7 @@ export class ShadowApp {
     const controller = new AbortController(); this.controller = controller;
     this.startTicker(); this.hudRef = this.hudState();
     this.pushLine({ kind: 'user', text: `${GLYPHS.promptPrefix}${input.preset}: ${input.prompt}`, color: C.green, meta: 'you' });
+    let completed = false;
     let release: (() => void) | null = null;
     try {
       release = await runLock.acquire(CLI_HOLDER, { priority: true, signal: controller.signal });
@@ -4190,9 +4191,10 @@ export class ShadowApp {
           sourceDigest: workflow.entry.digest, runDigest: workflow.digest, values: workflow.values, limits: { seconds: input.deadlineSeconds, tokens: input.maxTokens } })) }));
       this.pushLine({ kind: 'assistant', text: data?.answer ?? result.summary, meta: 'team' });
       if (data) this.pushLine({ text: `${data.jobId} · ${data.status} · acceptance ${data.acceptance.status} · ${data.costConfidence === 'unknown' ? 'cost unknown' : '$' + budget.totalCostUSD.toFixed(4)} · /jobs · /room ${data.room} · /work artifacts`, dimColor: true });
+      completed = result.ok;
     } catch (error) {
       if (!controller.signal.aborted) this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red });
-    } finally { release?.(); this.endTurn(); }
+    } finally { release?.(); this.endTurn(completed); }
   }
 
   private withJobs<T>(read: (store: JobStore) => T): T {
@@ -4453,14 +4455,16 @@ export class ShadowApp {
     }
     this.closePicker(); this.commitBrandLine(); this.running = true; this.runStart = Date.now();
     const controller = new AbortController(); this.controller = controller; this.startTicker(); this.hudRef = this.hudState();
+    let completed = false;
     let release: (() => void) | undefined;
     try {
       release = await runLock.acquire(CLI_HOLDER, { priority: true, signal: controller.signal });
       const budget = new Budget({ maxIterations: 0, ...this.opts.cfg.budget }, this.current.model, this.opts.cfg.priceTable, Date.now());
       const result = await this.opts.runNativeTool(name, input, controller.signal, budget);
       this.pushLine({ text: `${title}: ${approvalText(result.summary)}`, color: result.ok ? C.green : C.yellow });
+      completed = result.ok;
     } catch (error) { if (!controller.signal.aborted) this.featureError(error); }
-    finally { release?.(); this.endTurn(); if (!this.running && !this.exiting) complete?.(); }
+    finally { release?.(); this.endTurn(completed); if (!this.running && !this.exiting) complete?.(); }
   }
 
   private doChecks(arg = ''): void {
@@ -4638,6 +4642,7 @@ export class ShadowApp {
     this.commitBrandLine(); this.running = true; this.runStart = Date.now();
     const controller = new AbortController(); this.controller = controller;
     this.startTicker(); this.hudRef = this.hudState();
+    let completed = false;
     let release: (() => void) | null = null;
     try {
       release = await runLock.acquire(CLI_HOLDER, { priority: true, signal: controller.signal });
@@ -4662,9 +4667,10 @@ export class ShadowApp {
       }
       const after = this.withJobs((store) => store.get(id));
       if (after) this.pushLine({ text: `${id} · ${after.status} · acceptance ${after.acceptance.status} · /jobs show ${id}`, dimColor: true });
+      completed = after?.status === 'completed';
     } catch (error) {
       if (!controller.signal.aborted) this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red });
-    } finally { release?.(); this.endTurn(); }
+    } finally { release?.(); this.endTurn(completed); }
   }
 
   private doRoom(arg: string): void {
@@ -4778,6 +4784,7 @@ export class ShadowApp {
     const controller = new AbortController(); this.controller = controller;
     this.startTicker(); this.hudRef = this.hudState();
     this.pushLine({ kind: 'user', text: `${GLYPHS.promptPrefix}${followId ? `Follow-up ${followId}` : `Consult ${profile ?? 'current model'}`}: ${prompt}`, color: C.green, meta: 'you' });
+    let completed = false;
     let release: (() => void) | null = null;
     try {
       release = await runLock.acquire(CLI_HOLDER, { priority: true, signal: controller.signal });
@@ -4791,9 +4798,10 @@ export class ShadowApp {
         : 'No supported findings were reported. Verification remains unverified.' : result.answer;
       this.pushLine({ kind: 'assistant', text: answer, meta: 'reviewer' });
       this.pushLine({ text: `${result.id} · ${result.status} · ${result.usage.costKnown ? '$' + result.usage.costUSD!.toFixed(4) : 'cost unknown'} · /consult follow ${result.id} <question>${this.reviewFindings.length ? ' · /review findings' : ''}`, dimColor: true });
+      completed = result.ok;
     } catch (error) {
       if (!controller.signal.aborted) this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red });
-    } finally { release?.(); this.endTurn(); }
+    } finally { release?.(); this.endTurn(completed); }
   }
 
   private openReviewFindings(): void {
@@ -4844,9 +4852,7 @@ export class ShadowApp {
       this.pushLine({ kind: 'error', text: '  no models configured — /onboard', color: C.yellow });
       return;
     }
-    const activeEntry = entries.find(
-      (entry) => entry.provider === this.current.provider && entry.model === this.opts.cfg.model,
-    );
+    const activeEntry = displayedPreset(this.opts.cfg, this.provider, this.current);
     const picker = new ChoicePicker({
       title: 'Select a model', items: entries,
       selected: Math.max(0, entries.findIndex((entry) => entry === activeEntry)),
@@ -4933,19 +4939,38 @@ export class ShadowApp {
     this.tui.requestRender();
   }
 
+  private visionDisabled(): boolean {
+    const preset = matchingPreset(this.opts.cfg, this.provider, this.current.model);
+    return (this.provider.selection?.vision ?? preset?.capabilities?.vision) === false;
+  }
+
+  private effortLevels(): readonly Effort[] {
+    const preset = matchingPreset(this.opts.cfg, this.provider, this.current.model);
+    const scale = modelEffortScale(this.provider, this.current.model, preset);
+    return scale?.length ? scale : EFFORT_LEVELS;
+  }
+
+  private effectiveEffort(): Effort {
+    return clampEffortToScale(this.effort, this.effortLevels());
+  }
+
   private setEffort(effort: Effort): void {
     this.effort = effort;
     this.opts.cfg.effort = effort;
     this.loopRef?.setEffort(effort);
     void saveGlobalConfig({ effort });
-    this.pushLine({ text: `  Effort → ${effort} ${effortSymbol(effort)} — ${effortDescription(effort)} (applies next turn)`, color: C.green });
+    const effective = this.effectiveEffort();
+    const note = effective === effort ? '' : ` (requested ${effort})`;
+    this.pushLine({ text: `  Effort → ${effective}${note} ${effortSymbol(effective)} — ${effortDescription(effective)} (applies next turn)`, color: C.green });
   }
 
   private openEffortPicker(): void {
+    const levels = this.effortLevels();
+    const current = this.effectiveEffort();
     const picker = new ChoicePicker({
-      title: `Reasoning effort · current: ${this.effort}`, items: [...EFFORT_LEVELS],
-      selected: EFFORT_LEVELS.indexOf(this.effort),
-      label: (level) => `${level}${level === this.effort ? ' ●' : ''} · ${EFFORT_SUMMARIES[level]}`,
+      title: `Reasoning effort · current: ${current}`, items: [...levels],
+      selected: levels.indexOf(current),
+      label: (level) => `${level}${level === current ? ' ●' : ''} · ${EFFORT_SUMMARIES[level]}`,
       choose: (level) => { this.closePicker(); this.setEffort(level); },
       close: () => this.closePicker(), repaint: () => this.tui.requestRender(), rows: () => this.terminal.rows,
     });

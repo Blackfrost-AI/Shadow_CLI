@@ -90,7 +90,7 @@ export function makeAcceptanceCheckTool(shellTool: Tool<unknown, RunShellData>):
         const check = { command: input.command, exitCode: result.data?.exitCode ?? null, stdout: logTail(result.data?.stdout ?? '', 16_000), stderr: logTail(result.data?.stderr ?? result.summary, 8000),
           timedOut: result.data?.timedOut ?? false, aborted: result.data?.aborted ?? ctx.signal.aborted, recordedAt: Date.now(), workspaceRoot: checkRoot, sourceHash };
         const acceptance = evaluateAcceptance(checkRoot, job.acceptanceSpec, { artifactIds: [],
-          checks: [...job.acceptance.checks, check], answer: last?.answer, notBefore: last?.finishedAt, sourceHash });
+          checks: [...job.acceptance.checks, check], answer: last?.answer, notBefore: last?.finishedAt, sourceHash, executionStatus: job.status });
         store.recordAcceptance(job.id, acceptance);
         return ok('acceptance_check', 'exec', Date.now() - start, `${acceptance.status}: ${acceptance.reasons.join(' ')}`, acceptance);
       } catch (error) { return fail('acceptance_check', 'exec', Date.now() - start, 'acceptance_failed', (error as Error).message); }

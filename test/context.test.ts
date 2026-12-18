@@ -166,7 +166,11 @@ test('maybeSummarize abort after a partial delta leaves context byte-for-byte un
   const ctx = new Context({ contextBudget: 1_000_000, triggerRatio: 0.75, keepLastTurns: 1 });
   ctx.pinTask({ role: 'user', content: [{ type: 'text', text: 'the task' }] });
   for (let i = 0; i < 5; i++) {
-    ctx.append({ role: i % 2 ? 'user' : 'assistant', content: [{ type: 'text', text: `message ${i}` }] });
+    ctx.append({
+      role: i % 2 ? 'user' : 'assistant',
+      content: [{ type: 'text', text: `message ${i}` }],
+      ...(i % 2 ? {} : { providerReasoning: { model: 'mock', field: 'reasoning_content' as const, text: `state ${i}` } }),
+    });
   }
   ctx.recordActualTokens(1234);
   const before = structuredClone(ctx.exportState());
@@ -183,6 +187,37 @@ test('maybeSummarize abort after a partial delta leaves context byte-for-byte un
 
   assert.equal(await ctx.maybeSummarize(provider, 'mock', true, controller.signal), false);
   assert.deepEqual(ctx.exportState(), before, 'an aborted summary cannot rewrite or re-arm context state');
+});
+
+test('a partial digest never supersedes a completed tool call when the summary stream fails', async () => {
+  const cases: [ProviderEvent[], RegExp][] = [
+    [[{ type: 'error', code: 'stream_incomplete', message: 'lost connection', recoverable: false },
+      { type: 'done', stopReason: 'end_turn' }], /lost connection/],
+    [[{ type: 'done', stopReason: 'max_tokens' }], /max_tokens/],
+    [[{ type: 'done', stopReason: 'refusal' }], /refusal/],
+    [[], /without a completion event/],
+  ];
+  for (const [terminal, reason] of cases) {
+    const ctx = new Context({ contextBudget: 32_000, triggerRatio: 0.9, keepLastTurns: 12 });
+    ctx.pinTask({ role: 'user', content: [{ type: 'text', text: 'Run the check once.' }] });
+    ctx.append({ role: 'assistant', content: [{ type: 'tool_use', id: 'check', name: 'run_shell', input: {} }] });
+    ctx.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 'check', ok: true, content: 'passed' }] });
+    const before = structuredClone(ctx.exportState());
+    const provider = new MockProvider([[{ type: 'text', delta: 'TASK: Run the check' }, ...terminal]]);
+    assert.equal(await ctx.maybeSummarize(provider, 'mock', true), 'failed');
+    assert.match(ctx.takeFailureReason() ?? '', reason);
+    assert.deepEqual(ctx.exportState(), before);
+  }
+});
+
+test('degraded compaction spares the only observation even when the split walks past its result', async () => {
+  const ctx = new Context({ contextBudget: 32_000, triggerRatio: 0.9, keepLastTurns: 12 });
+  const body = 'x'.repeat(170_000);
+  ctx.pinTask({ role: 'user', content: [{ type: 'text', text: 'Analyze the file.' }] });
+  ctx.append({ role: 'assistant', content: [{ type: 'tool_use', id: 'file', name: 'read_file', input: {} }] });
+  ctx.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 'file', ok: true, content: body }] });
+  assert.equal(await ctx.maybeSummarize(new MockProvider(), 'mock'), 'failed');
+  assert.equal(toolResult(ctx, 'file')?.content, body);
 });
 
 test('maybeSummarize without force is a no-op under the threshold', async () => {
@@ -350,12 +385,14 @@ test('degraded truncation only touches state-bearing results once nothing else i
   ctx.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 'r1', ok: true, content: 'x'.repeat(40) }] });
   ctx.append({ role: 'assistant', content: [{ type: 'tool_use', id: 'a1', name: 'agent', input: {} }] });
   ctx.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 'a1', ok: true, content: 'y'.repeat(2_800) }] });
-  ctx.append({ role: 'assistant', content: [{ type: 'text', text: 'z'.repeat(400) }] });
+  ctx.append({ role: 'assistant', content: [{ type: 'tool_use', id: 'latest', name: 'read_file', input: {} }] });
+  ctx.append({ role: 'user', content: [{ type: 'tool_result', toolCallId: 'latest', ok: true, content: 'z'.repeat(400) }] });
   const provider = new MockProvider([[{ type: 'done', stopReason: 'end_turn' }]]);
 
   assert.equal(await ctx.maybeSummarize(provider, 'mock', true), 'truncated');
   assert.ok(isReclaimedContent(toolResult(ctx, 'r1')?.content ?? ''), 'pass 1 took the reproducible body');
   assert.ok(isReclaimedContent(toolResult(ctx, 'a1')?.content ?? ''), 'pass 2 took the state-bearing body — still over after pass 1');
+  assert.equal(toolResult(ctx, 'latest')?.content, 'z'.repeat(400), 'the newest result survives both passes');
 });
 
 test('microcompact never overwrites the degradation tombstone', () => {

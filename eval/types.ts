@@ -6,6 +6,8 @@
  * parsing the model's prose.
  */
 
+import type { OutputCapDiagnostic, RequestResourceRecord, ResourceTotals } from '../src/agent/resourceUsage.js';
+
 export interface RunResult {
   exitCode: number;
   timedOut: boolean;
@@ -27,6 +29,10 @@ export interface RunResult {
   /** Auto-compaction events fired during the run — proves the compaction task actually
    *  summarized context, not merely produced the right number. */
   compactions: number;
+  /** Leaf request-attempt records and rolled-up worker usage, with explicit coverage. */
+  resource?: ResourceTotals;
+  resourceRecords?: RequestResourceRecord[];
+  outputCaps?: OutputCapDiagnostic[];
 }
 
 export interface CheckResult {

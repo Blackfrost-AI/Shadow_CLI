@@ -95,3 +95,12 @@ test('explicitKeys excludes the UNTRUSTED project file — a cloned repo cannot 
   // Project file set parallelTools:true but it is NOT in explicitKeys → the profile still wins.
   assert.equal(resolveParallelTools({ parallelTools: true, explicitKeys: ['provider'] }, distill), false);
 });
+
+test('Blackfrost Qwen4 35B MoE family (dark-frost-35b, cyber-frost-35b) maps native effortScale', () => {
+  for (const m of ['dark-frost-35b', 'Blackfrost-AI/Dark-Frost-35B', 'cyber-frost-35b', 'Blackfrost-AI/Cyber-Frost-35B-NVFP4']) {
+    const p = familyProfile(m);
+    assert.equal(p?.family, 'qwen4-35b-moe', m);
+    assert.deepEqual(p?.effortScale, ['low', 'high', 'xhigh'], m);
+    assert.equal(p?.minOutputTokens, 64_000, m);
+  }
+});

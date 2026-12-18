@@ -222,7 +222,7 @@ function helpText(): string {
     '  --autonomy <level>   manual | auto-read | auto-edit | full   (default auto-edit)',
     '                       full = "full auto": auto-approve everything AND drop the filesystem jail + OS sandbox',
     '                       (catastrophic-command denylist stays on; use --yolo to drop that too).',
-    '  --provider <name>    anthropic | openai | mock',
+    '  --provider <name>    anthropic | openai | mock (ChatGPT/Claude subscriptions via plugins)',
     '  --model <id>         model id (default claude-opus-4-8)',
     '  --models <a,b,c>     allowlist of model labels for Ctrl+P quick cycling',
     '  --profile <name>     activate a named profile from ~/.shadow/config.json — bundles model +',
@@ -1349,6 +1349,12 @@ async function main(): Promise<void> {
   if (automation && process.argv[2] && adminSubcommands.has(process.argv[2])) {
     throw new Error('machine output supports task/piped runs and resume, not administrative subcommands');
   }
+  // A drafting process has no project bootstrap, preset repair or update chores.
+  if (rawArgv[0] === 'acp' && rawArgv.includes('--flake')) {
+    const { runAcp } = await import('./acp/cli.js');
+    await runAcp(rawArgv.slice(1));
+    return;
+  }
   ensureShadowLayout();
   // Self-heal local presets whose label is a bare HuggingFace snapshot hash (added before
   // deriveLocalName understood model FOLDERS). Cosmetic-only and best-effort: it renames the
@@ -2061,6 +2067,8 @@ async function main(): Promise<void> {
       // down; notifications only arrive once a turn is running, so it is always set by then.
       (task, reason) => wakeupHandler.fire(task, reason),
     ),
+    { workspaceRoot, sessionId: SessionLog.sessionIdFromPath(sessionLogBox.current.path), sessionLog: sessionLogBox.current,
+      getSession: () => ({ sessionId: SessionLog.sessionIdFromPath(sessionLogBox.current.path), sessionLog: sessionLogBox.current }) },
   );
 
   // Offline mode: skip MCP servers entirely — they are outbound connectors (another egress
@@ -2155,7 +2163,7 @@ async function main(): Promise<void> {
     inputSchema: zNotif.object({ message: zNotif.string().min(1) }),
     async run(input: any) {
       if (cfg.hooks?.notification?.length) {
-        runHookPhase('notification', cfg.hooks.notification, { workspaceRoot, extra: { message: input.message } });
+        await runHookPhase('notification', cfg.hooks.notification, { workspaceRoot, extra: { message: input.message } });
       }
       return { ok: true, summary: 'notification sent', data: { sent: true } } as any;
     },
@@ -2329,7 +2337,7 @@ async function main(): Promise<void> {
     // user_prompt_submit hook (can deny the prompt before it enters context)
     let promptDenied = false;
     if (cfg.hooks?.user_prompt_submit?.length) {
-      const h = runHookPhase('user_prompt_submit', cfg.hooks.user_prompt_submit, {
+      const h = await runHookPhase('user_prompt_submit', cfg.hooks.user_prompt_submit, {
         prompt: task,
         workspaceRoot,
       });
@@ -2383,7 +2391,7 @@ async function main(): Promise<void> {
         maxCostUSD: cfg.budget.maxCostUSD,
         maxWallClockSec: cfg.budget.maxWallClockSec,
       },
-      cfg.model,
+      session.wireModel,
       cfg.priceTable,
       Date.now(),
     );
@@ -2402,6 +2410,7 @@ async function main(): Promise<void> {
       // Live facts index (11.6.0 B4): rendered per request by the loop — system on non-caching
       // providers, uncached message tail on caching ones. Never baked into fullSystem.
       factsProvider: session.factsProvider,
+      capabilityWindow: session.capabilityWindow,
       // Live ops trigger feed (§7) — lead-only, capability-gated in bootstrap. Sub-agent
       // factories deliberately do NOT receive it (workers plan from their claimed intent).
       opsFeed: session.opsFeed,
@@ -2421,6 +2430,10 @@ async function main(): Promise<void> {
         fallbackSignal?.throwIfAborted();
         const activated = await session.activateModel(entry, fallbackSignal);
         fallbackSignal?.throwIfAborted();
+        session.provider = activated.provider;
+        session.wireModel = activated.model;
+        session.activeModelEntry = entry;
+        session.capabilityTarget = activated.capabilityTarget;
         activeMainProvider = activated.provider;
         activeAgentProvider = activated.provider;
         activeAgentModel = activated.model;
@@ -2626,7 +2639,7 @@ async function main(): Promise<void> {
       wakeup.clear();
       await stopGgufServers();
       if (cfg.hooks?.session_end?.length) {
-        runHookPhase('session_end', cfg.hooks.session_end, { workspaceRoot });
+        await runHookPhase('session_end', cfg.hooks.session_end, { workspaceRoot });
       }
     }
     if (automation) process.exitCode = automation.finish(Number(process.exitCode ?? 0));

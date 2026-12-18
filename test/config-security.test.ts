@@ -91,6 +91,35 @@ test('update discovery stays off until trusted user configuration enables it', (
   }
 });
 
+test('capability-window, tool-search, and PTC modes are legacy/off by default and global-only', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'cfgsec-capability-'));
+  try {
+    writeFileSync(
+      join(ws, 'shadow.config.json'),
+      JSON.stringify({ toolSearchMode: 'schema-in-result', capabilityWindow: 'frozen', ptcReadOnly: true }),
+    );
+    const projectCfg = loadConfig(ws);
+    assert.equal(projectCfg.toolSearchMode, 'legacy');
+    assert.equal(projectCfg.capabilityWindow, 'legacy');
+    assert.equal(projectCfg.ptcReadOnly, false);
+    assert.ok(!projectCfg.explicitKeys?.includes('toolSearchMode'));
+    assert.ok(!projectCfg.explicitKeys?.includes('capabilityWindow'));
+    assert.ok(!projectCfg.explicitKeys?.includes('ptcReadOnly'));
+
+    store.saveGlobalConfig({ toolSearchMode: 'schema-in-result', capabilityWindow: 'frozen', ptcReadOnly: true });
+    const globalCfg = loadConfig(ws);
+    assert.equal(globalCfg.toolSearchMode, 'schema-in-result');
+    assert.equal(globalCfg.capabilityWindow, 'frozen');
+    assert.equal(globalCfg.ptcReadOnly, true);
+    assert.ok(globalCfg.explicitKeys?.includes('toolSearchMode'));
+    assert.ok(globalCfg.explicitKeys?.includes('capabilityWindow'));
+    assert.ok(globalCfg.explicitKeys?.includes('ptcReadOnly'));
+  } finally {
+    store.saveGlobalConfig({ toolSearchMode: 'legacy', capabilityWindow: 'legacy', ptcReadOnly: false });
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
 test('untrusted project config cannot auto-connect an MCP server or redirect the key via a preset', () => {
   const ws = mkdtempSync(join(tmpdir(), 'cfgsec2-'));
   try {
@@ -304,6 +333,15 @@ test('maxIterations:0 with no budget gets a wall-clock backstop injected (never 
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('loop guard v2 defaults to 4 and 6 and preserves explicit limits', () => {
+  const defaults = loadConfig(HOME);
+  assert.equal(defaults.loopGuardNudge, 4);
+  assert.equal(defaults.loopGuardFatal, 6);
+  const configured = loadConfig(HOME, { loopGuardNudge: 0, loopGuardFatal: 8 });
+  assert.equal(configured.loopGuardNudge, 0);
+  assert.equal(configured.loopGuardFatal, 8);
 });
 
 test('budget.backstopWallClockSec raises the maxIterations:0 ceiling (long-range engagements)', () => {

@@ -14,6 +14,7 @@ export const AGENT_NAME = 'Shadow CLI';
 export const M_INITIALIZE = 'initialize';
 export const M_AUTHENTICATE = 'authenticate';
 export const M_SESSION_NEW = 'session/new';
+export const M_SESSION_LIST = 'session/list';
 export const M_SESSION_LOAD = 'session/load';
 export const M_SESSION_PROMPT = 'session/prompt';
 /** A NOTIFICATION (no response) — the editor cancels the running turn. */
@@ -84,6 +85,8 @@ export type AcpContentBlock = AcpTextBlock | { type: string; [k: string]: unknow
 export interface SessionNewParams {
   cwd?: string;
   mcpServers?: unknown;
+  /** WP-06: extra workspace roots the client grants (validated absolute directories). */
+  additionalDirectories?: unknown;
 }
 
 export interface SessionPromptParams {

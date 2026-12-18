@@ -1,4 +1,4 @@
-import type { Provider } from './provider.js';
+import type { ModelSelection, Provider } from './provider.js';
 import { demoMock, dialectMock, errorMock, recoveryMock } from './mock.js';
 import { AnthropicProvider } from './anthropic.js';
 import { OpenAIProvider } from './openai.js';
@@ -6,6 +6,7 @@ import { ResponsesProvider, useResponsesWire } from './responses.js';
 import { ChatGPTProvider } from './chatgpt.js';
 import { ClaudeCodeProvider } from './claudeCode.js';
 import type { AccountConnection, ModelCapabilities, ModelEntry } from '../config.js';
+import { isLocalBaseUrl } from '../safety/offline.js';
 
 export type ProviderName = 'anthropic' | 'openai' | 'mock';
 
@@ -33,6 +34,8 @@ export interface ProviderOptions {
   /** P1A-06: declarative per-model capability block (see config.ts ModelCapabilities). Consulted
    *  by the OpenAI adapter BEFORE id-regex guessing; overrides the guess where declared. */
   capabilities?: ModelCapabilities;
+  /** Local llama.cpp wire format, established only by a successful model-specific probe. */
+  llamaCppThinking?: { mode: 'effort' | 'toggle' | 'unsupported'; supportsNone: boolean };
   // --- P1A-04: per-endpoint stream resilience knobs (primarily for self-hosted endpoints) ---
   /** Mid-stream silence tolerated before the watchdog aborts the SSE. */
   idleTimeoutMs?: number;
@@ -87,11 +90,53 @@ export function entryStreamContract(
   };
 }
 
+/** Refine a fresh adapter's options without mutating the saved preset or live policy. */
+export async function discoverLocalThinking(
+  options: ProviderOptions,
+  entry?: ModelEntry | null,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (options.provider !== 'openai' || !isLocalBaseUrl(options.baseUrl) || options.connection || entry?.mlx || entry?.vllm ||
+      options.wire === 'responses' || (options.wire !== 'chat' && useResponsesWire())) return;
+  const { detectLlamaCppThinking } = await import('../gguf.js');
+  const template = await detectLlamaCppThinking(options, signal);
+  signal?.throwIfAborted();
+  if (!template) return;
+  const explicit = options.capabilities;
+  const levels = explicit?.effortScale ?? template.levels;
+  const mode = levels.length ? 'effort' : template.toggle || explicit?.chatTemplateEnableThinking !== undefined
+    ? 'toggle' : 'unsupported';
+  options.llamaCppThinking = { mode, supportsNone: template.supportsNone };
+  options.capabilities = {
+    ...explicit,
+    effortScale: explicit?.effortScale ?? (explicit?.chatTemplateEnableThinking === false ? []
+      : mode === 'toggle' ? ['medium'] : levels),
+  };
+}
+
 /**
  * Factory. Wires the mock (M0) and the real streaming adapters: native Anthropic
  * Messages API and OpenAI-compatible Chat Completions. Callers are unchanged.
  */
-export function createProvider(opts: ProviderOptions): Provider {
+export function createProvider(opts: ProviderOptions, preset?: ModelEntry | null): Provider {
+  const provider = createAdapter(opts);
+  // Keep the resolved preset with the adapter across UI, web, and worker turns.
+  // A discovered wire ID may have no catalog match, or match a different endpoint.
+  const selection: ModelSelection = {
+    wireModel: opts.model,
+    label: preset?.label,
+    fallback: preset?.fallback,
+    temperature: preset?.temperature,
+    topP: preset?.topP,
+    presencePenalty: preset?.presencePenalty,
+    repetitionPenalty: preset?.repetitionPenalty,
+    effortScale: opts.capabilities?.effortScale,
+    vision: opts.capabilities?.vision,
+  };
+  return Object.assign(provider, { selection });
+}
+
+function createAdapter(opts: ProviderOptions): Provider {
   // Account selection is explicit. Never send these requests with an API key, a configured
   // gateway, or a different transport just because one exists in the environment.
   if (opts.connection) {
@@ -99,7 +144,9 @@ export function createProvider(opts: ProviderOptions): Provider {
       throw new Error('ChatGPT account connections use the official OpenAI endpoint. Remove the custom base URL.');
     }
     if (opts.connection.kind === 'chatgpt' && opts.provider === 'openai') {
-      return new ChatGPTProvider({ profileId: opts.connection.profileId, model: opts.model });
+      return new ChatGPTProvider({
+        profileId: opts.connection.profileId, model: opts.model, reasoningRoundtrip: opts.reasoningRoundtrip,
+      });
     }
     if (opts.connection.kind === 'claude-code' && opts.provider === 'anthropic' && !opts.baseUrl) {
       return new ClaudeCodeProvider({ model: opts.model });
@@ -154,6 +201,7 @@ export function createProvider(opts: ProviderOptions): Provider {
             firstByteTimeoutMs: opts.firstByteTimeoutMs,
             streamRetries: opts.streamRetries,
             capabilities: opts.capabilities,
+            llamaCppThinking: opts.llamaCppThinking,
             reasoningRoundtrip: opts.reasoningRoundtrip,
           });
   }

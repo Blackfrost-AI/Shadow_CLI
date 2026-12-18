@@ -1,4 +1,5 @@
 import type { SseParseOutcome } from './sse.js';
+import type { CapSource, OutputCapWireDiagnostic } from './provider.js';
 
 type FinishReason = 'tool_calls' | 'function_call' | 'length' | 'stop' | 'content_filter' | 'other' | 'none';
 export type ToolParseOutcome = 'emitted' | 'empty' | 'nameless' | 'invalid_args';
@@ -28,6 +29,8 @@ export interface OpenAIStreamSummary {
   emptySlots: number;
   namelessCalls: number;
   invalidArgumentCalls: number;
+  /** Optional request-shaping detail; counts above never retain provider content. */
+  outputCap?: OutputCapWireDiagnostic;
 }
 
 export interface ProviderDiagnosticEvent {
@@ -111,6 +114,22 @@ export class OpenAIStreamDiagnostics {
       s.argumentFragments++;
       s.objectArgumentFragments++;
     } else if (args != null) s.unsupportedToolFragments++;
+  }
+
+  observeOutputCap(diagnostic: OutputCapWireDiagnostic): void {
+    this.summary.outputCap = { ...diagnostic, capProvenance: diagnostic.capProvenance ? [...diagnostic.capProvenance] : undefined };
+  }
+
+  observeOutputCapRetry(source: CapSource, retryReason: string, patch: Partial<OutputCapWireDiagnostic> = {}): void {
+    const previous = this.summary.outputCap;
+    this.summary.outputCap = {
+      configuredOutputCap: patch.configuredOutputCap ?? previous?.configuredOutputCap ?? 0,
+      wireOutputCap: patch.wireOutputCap ?? previous?.wireOutputCap,
+      wireField: patch.wireField ?? previous?.wireField,
+      capSource: source,
+      capProvenance: [...(previous?.capProvenance ?? []), source],
+      retryReason,
+    };
   }
 
   recordToolOutcome(outcome: ToolParseOutcome): void {

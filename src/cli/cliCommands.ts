@@ -59,6 +59,7 @@ export const CLI_FLAGS = [
   '--max-iterations',
   '--context-budget',
   '--max-wall-sec',
+  '--long-horizon',
   '--workspace',
   '--add-dir',
   '--dry-run',

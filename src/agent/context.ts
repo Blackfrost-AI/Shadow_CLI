@@ -1,4 +1,4 @@
-import type { ContentBlock, Message, Provider, ToolSchema } from '../provider/provider.js';
+import { isHumanTurn, type ContentBlock, type Message, type Provider, type StopReason, type ToolSchema } from '../provider/provider.js';
 import { envelopeSafeSlice, envelopUntrusted, stripUntrustedSpans } from '../safety/envelope.js';
 import { clearedContentLocator, droppedContentLocator } from './toolSpill.js';
 
@@ -29,6 +29,9 @@ export interface PreparedContextRequest {
   system: string;
   tools: ToolSchema[];
   messages: Message[];
+  registryRevision?: number;
+  /** Request-only; in-memory metadata, never exported into context snapshots. */
+  systemVolatileSuffix?: string;
 }
 
 export interface ContextOptions {
@@ -101,6 +104,7 @@ export class Context {
   private estimateCached = 0;
   private estimateDirty = true;
   private estimateProvider: Provider | null = null;
+  private estimateModel: string | undefined;
   /**
    * F04-11 visibility without warn-spam: set on the first degraded compaction of an episode so
    * the loop warns ONCE, not once per turn while the summarizer stays broken. Cleared by a
@@ -146,7 +150,9 @@ export class Context {
         ? next.contextBudget!
         : this.opts.contextBudget;
     const triggerRatio =
-      Number.isFinite(next.triggerRatio) && (next.triggerRatio ?? 0) > 0 && (next.triggerRatio ?? 0) <= 1
+      Number.isFinite(next.triggerRatio) &&
+      (next.triggerRatio ?? 0) > 0 &&
+      (next.triggerRatio ?? 0) <= 1
         ? next.triggerRatio!
         : this.opts.triggerRatio;
     const keepLastTurns =
@@ -164,8 +170,15 @@ export class Context {
       this.microcompactRatio = next.microcompactRatio!;
     }
     // Usage from the previous provider/model is not a valid request-size floor for the new one.
-    if (resetActualTokens) { this.lastActualTokens = 0; this.lastReportedTokens = 0; this.preparedRequest = undefined; }
-    if (shrank || resetActualTokens) this.rearmAtTokens = 0;
+    if (resetActualTokens) {
+      this.lastActualTokens = 0;
+      this.lastReportedTokens = 0;
+      this.preparedRequest = undefined;
+    }
+    if (shrank || resetActualTokens) {
+      this.rearmAtTokens = 0;
+      this.microcompactRearmAtTokens = 0;
+    }
     this.degradedReported = false; // a new model/budget is a new degradation episode
   }
 
@@ -189,7 +202,10 @@ export class Context {
    * includes the system prompt + tool definitions, which the message-only heuristic misses.
    */
   recordActualTokens(total: number): void {
-    if (total > 0) { this.lastActualTokens = total; this.lastReportedTokens = total; }
+    if (total > 0) {
+      this.lastActualTokens = total;
+      this.lastReportedTokens = total;
+    }
   }
 
   /** Seed the conversation with the task; the task is pinned. */
@@ -213,6 +229,7 @@ export class Context {
     this.lastActualTokens = 0;
     this.lastReportedTokens = 0;
     this.rearmAtTokens = 0;
+    this.microcompactRearmAtTokens = 0;
     this.degradedReported = false;
     this.estimateDirty = true; // F06-12
   }
@@ -238,16 +255,32 @@ export class Context {
   requestMessages(): Message[] {
     const pins = [...this.sourceAttachments.values()].filter((source) => source.state === 'pinned');
     if (pins.length === 0) return this.msgs;
-    return [{ role: 'user', content: pins.map((source) => ({ type: 'text' as const, text:
-      `[Pinned context: ${source.label.replace(/[\r\n\x00-\x1f\x7f]/g, ' ')}; retained across compaction]\n` +
-      envelopUntrusted({ tool: 'context_attachment', source: source.origin, content: source.content }),
-    })) }, ...this.msgs];
+    return [
+      {
+        role: 'user',
+        content: pins.map((source) => ({
+          type: 'text' as const,
+          text:
+            `[Pinned context: ${source.label.replace(/[\r\n\x00-\x1f\x7f]/g, ' ')}; retained across compaction]\n` +
+            envelopUntrusted({
+              tool: 'context_attachment',
+              source: source.origin,
+              content: source.content,
+            }),
+        })),
+      },
+      ...this.msgs,
+    ];
   }
 
-  sources(): ContextSource[] { return [...this.sourceAttachments.values()].map((source) => ({ ...source })); }
+  sources(): ContextSource[] {
+    return [...this.sourceAttachments.values()].map((source) => ({ ...source }));
+  }
 
   /** Last completed request's provider usage, not a prediction for the next request. */
-  actualTokens(): number { return this.lastReportedTokens; }
+  actualTokens(): number {
+    return this.lastReportedTokens;
+  }
 
   captureRequestMetadata(request: Omit<PreparedContextRequest, 'preparedAt'>): void {
     this.preparedRequest = structuredClone({ ...request, preparedAt: new Date().toISOString() });
@@ -259,11 +292,19 @@ export class Context {
   }
 
   pinSource(source: Omit<ContextSource, 'state'>): void {
-    if (!source.id.trim() || !source.origin.trim()) throw new Error('Context sources need an id and origin.');
-    if (source.content.length > MAX_CONTEXT_SOURCE_CHARACTERS) throw new Error(`Source exceeds ${MAX_CONTEXT_SOURCE_CHARACTERS.toLocaleString()} characters; pin a smaller excerpt.`);
-    const retained = [...this.sourceAttachments.values()].filter((item) => item.id !== source.id && item.state === 'pinned')
+    if (!source.id.trim() || !source.origin.trim())
+      throw new Error('Context sources need an id and origin.');
+    if (source.content.length > MAX_CONTEXT_SOURCE_CHARACTERS)
+      throw new Error(
+        `Source exceeds ${MAX_CONTEXT_SOURCE_CHARACTERS.toLocaleString()} characters; pin a smaller excerpt.`,
+      );
+    const retained = [...this.sourceAttachments.values()]
+      .filter((item) => item.id !== source.id && item.state === 'pinned')
       .reduce((total, item) => total + item.content.length, source.content.length);
-    if (retained > MAX_PINNED_CONTEXT_CHARACTERS) throw new Error(`Pinned context exceeds ${MAX_PINNED_CONTEXT_CHARACTERS.toLocaleString()} characters; remove a pin first.`);
+    if (retained > MAX_PINNED_CONTEXT_CHARACTERS)
+      throw new Error(
+        `Pinned context exceeds ${MAX_PINNED_CONTEXT_CHARACTERS.toLocaleString()} characters; remove a pin first.`,
+      );
     this.sourceAttachments.set(source.id, { ...source, state: 'pinned' });
     this.estimateDirty = true;
   }
@@ -272,18 +313,29 @@ export class Context {
   excludeSource(id: string, metadata?: Pick<ContextSource, 'label' | 'kind' | 'origin'>): void {
     const source = this.sourceAttachments.get(id);
     if (!source && !metadata) throw new Error('Unknown context source.');
-    this.sourceAttachments.set(id, source ? { ...source, state: 'excluded' } : { id, ...metadata!, content: '', state: 'excluded' });
+    this.sourceAttachments.set(
+      id,
+      source
+        ? { ...source, state: 'excluded' }
+        : { id, ...metadata!, content: '', state: 'excluded' },
+    );
     this.estimateDirty = true;
     // A previous larger request is not an estimate of the newly excluded request.
     this.lastActualTokens = 0;
   }
 
   removeSource(id: string): void {
-    if (this.sourceAttachments.delete(id)) { this.estimateDirty = true; this.lastActualTokens = 0; }
+    if (this.sourceAttachments.delete(id)) {
+      this.estimateDirty = true;
+      this.lastActualTokens = 0;
+    }
   }
 
   isSourceExcluded(idOrOrigin: string): boolean {
-    return [...this.sourceAttachments.values()].some((source) => source.state === 'excluded' && (source.id === idOrOrigin || source.origin === idOrOrigin));
+    return [...this.sourceAttachments.values()].some(
+      (source) =>
+        source.state === 'excluded' && (source.id === idOrOrigin || source.origin === idOrOrigin),
+    );
   }
 
   /** Export restorable state for session snapshots (resume / rewind). */
@@ -322,11 +374,20 @@ export class Context {
     this.lastActualTokens = data.lastActualTokens ?? 0;
     this.lastReportedTokens = data.lastReportedTokens ?? this.lastActualTokens;
     this.rearmAtTokens = data.rearmAtTokens ?? 0;
+    this.microcompactRearmAtTokens = 0;
     this.sourceAttachments.clear();
     this.preparedRequest = undefined;
     for (const source of data.sources ?? []) {
-      if (!source || typeof source.id !== 'string' || typeof source.label !== 'string' || typeof source.origin !== 'string' ||
-        typeof source.content !== 'string' || !['file', 'note'].includes(source.kind) || !['pinned', 'excluded'].includes(source.state)) continue;
+      if (
+        !source ||
+        typeof source.id !== 'string' ||
+        typeof source.label !== 'string' ||
+        typeof source.origin !== 'string' ||
+        typeof source.content !== 'string' ||
+        !['file', 'note'].includes(source.kind) ||
+        !['pinned', 'excluded'].includes(source.state)
+      )
+        continue;
       if (source.state === 'pinned') this.pinSource(source);
       else this.excludeSource(source.id, source);
     }
@@ -334,7 +395,7 @@ export class Context {
     this.estimateDirty = true; // F06-12: history replaced wholesale
   }
 
-  estimateTokens(provider: Provider): number {
+  estimateTokens(provider: Provider, model?: string): number {
     // Prefer the real last-request size when we have it (accounts for system + tools);
     // the heuristic still wins once history has grown beyond that last measurement.
     // F06-12: the heuristic pass re-runs only after a mutation (see the cache fields) — an
@@ -342,10 +403,14 @@ export class Context {
     // input. `truncateLocally`'s stop line deliberately bypasses this cache and calls the
     // provider directly: it measures the message-only heuristic, the one quantity
     // tombstoning can move.
-    if (this.estimateDirty || this.estimateProvider !== provider) {
-      this.estimateCached = provider.estimateTokens(this.requestMessages());
+    // Fallback may change the wire model while reusing the same provider object. A read
+    // without an explicit model (e.g. the HUD) follows the most recent request on that object.
+    const activeModel = model ?? (this.estimateProvider === provider ? this.estimateModel : undefined);
+    if (this.estimateDirty || this.estimateProvider !== provider || this.estimateModel !== activeModel) {
+      this.estimateCached = provider.estimateTokens(this.requestMessages(), activeModel);
       this.estimateDirty = false;
       this.estimateProvider = provider;
+      this.estimateModel = activeModel;
     }
     return Math.max(this.estimateCached, this.lastActualTokens);
   }
@@ -369,10 +434,10 @@ export class Context {
    * forensic evidence that a summarizer failed — so re-running each turn only touches
    * newly-stale results.
    */
-  microcompact(provider: Provider, spillBody?: SpillBody): boolean {
+  microcompact(provider: Provider, spillBody?: SpillBody, model?: string): boolean {
     if (!this.microcompactOn) return false;
     const gate = this.opts.contextBudget * Math.min(this.microcompactRatio, this.opts.triggerRatio);
-    const est = this.estimateTokens(provider);
+    const est = this.estimateTokens(provider, model);
     if (est <= gate) return false;
     if (this.microcompactRearmAtTokens > 0 && est < this.microcompactRearmAtTokens) return false;
 
@@ -387,7 +452,9 @@ export class Context {
     for (let i = 0; i < cutoff; i++) {
       const m = this.msgs[i]!;
       if (m.role === 'assistant') {
-        const uses = m.content.filter((b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use');
+        const uses = m.content.filter(
+          (b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use',
+        );
         if (uses.length > 0) {
           activeTurnTools.clear();
           for (const u of uses) activeTurnTools.set(u.id, u.name);
@@ -422,7 +489,7 @@ export class Context {
       // is not floored at the stale pre-clear value (every sibling reclaim path does this; the
       // missing reset made maybeSummarize run the full summarizer on already-shrunk history).
       this.lastActualTokens = 0;
-      const after = this.estimateTokens(provider);
+      const after = this.estimateTokens(provider, model);
       // Batch microcompaction with hysteresis when post-clear tokens stay above `gate`: wait for
       // meaningful growth (~8% of budget) before mutating prefix messages again so KV cache hits.
       const batchGap = Math.max(4_000, Math.floor(this.opts.contextBudget * 0.08));
@@ -447,7 +514,9 @@ export class Context {
       this.msgs[i] = {
         ...m,
         content: m.content.map((b) =>
-          b.type === 'image' ? ({ type: 'text', text: IMAGE_STRIPPED_SENTINEL } as ContentBlock) : b,
+          b.type === 'image'
+            ? ({ type: 'text', text: IMAGE_STRIPPED_SENTINEL } as ContentBlock)
+            : b,
         ),
       };
       removed += m.content.filter((b) => b.type === 'image').length;
@@ -491,9 +560,13 @@ export class Context {
           content: `${envelopeSafeSlice(b.content, OVERFLOW_TOOL_RESULT_CAP)}\n…[truncated for overflow recovery${loc ? ` — full output: ${loc}` : ''}]`,
         };
       });
-      if (i !== lastAssistant && content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking')) {
+      if (
+        i !== lastAssistant &&
+        content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking')
+      ) {
         content = content.filter((b) => b.type !== 'thinking' && b.type !== 'redacted_thinking');
-        if (content.length === 0) content = [{ type: 'text', text: '[earlier reasoning dropped for overflow recovery]' }];
+        if (content.length === 0)
+          content = [{ type: 'text', text: '[earlier reasoning dropped for overflow recovery]' }];
         changed = true;
       }
       if (changed && content !== m.content) this.msgs[i] = { ...m, content };
@@ -568,7 +641,7 @@ export class Context {
     const suffixTokens = countCtx?.volatileSuffix
       ? Math.ceil((countCtx.volatileSuffix.length / 4) * 1.05)
       : 0;
-    let tokens = this.estimateTokens(provider) + suffixTokens;
+    let tokens = this.estimateTokens(provider, model) + suffixTokens;
 
     if (!force) {
       // Hysteresis only applies when we are STILL under the trigger. Once we are over
@@ -587,9 +660,12 @@ export class Context {
               // Count the tail where the adapter will actually carry it: caching adapters
               // append it after the last persisted message (request-only), others fold it
               // into system. Either way it is part of the counted request.
-              system: provider.promptCaching === true
-                ? countCtx?.system
-                : [countCtx?.system, countCtx?.volatileSuffix].filter((s) => s && s.trim()).join('\n\n') || undefined,
+              system:
+                provider.promptCaching === true
+                  ? countCtx?.system
+                  : [countCtx?.system, countCtx?.volatileSuffix]
+                      .filter((s) => s && s.trim())
+                      .join('\n\n') || undefined,
               tools: countCtx?.tools as never,
               signal,
             });
@@ -601,7 +677,10 @@ export class Context {
             if (real > 0) {
               if (real > this.lastActualTokens) this.lastActualTokens = real;
               // On caching adapters the tail was NOT in the counted request — add it back.
-              tokens = Math.max(tokens, real + (provider.promptCaching === true ? suffixTokens : 0));
+              tokens = Math.max(
+                tokens,
+                real + (provider.promptCaching === true ? suffixTokens : 0),
+              );
             }
           } catch {
             /* ignore, keep heuristic */
@@ -638,7 +717,10 @@ export class Context {
     // turn, so the boundary would hand the summarizer the call and keep an answer to a call that
     // no longer exists. Walking forward can only GROW the summarized region, never orphan a kept
     // result.
-    while (end < this.msgs.length && this.msgs[end]?.content.some((b) => b.type === 'tool_result')) {
+    while (
+      end < this.msgs.length &&
+      this.msgs[end]?.content.some((b) => b.type === 'tool_result')
+    ) {
       end += 1;
     }
     // `end === msgs.length` (the walk ran off the end) is allowed, as it always was: the whole
@@ -649,47 +731,6 @@ export class Context {
       // answered. The overflow ladder answers this with LOCAL reclamation, which caps the fat
       // tool_result/image bodies a short history is actually dominated by.
       return tokens > trigger ? 'failed-short-history' : false;
-    }
-
-    // F06-08: preserved provider reasoning (Qwen/Kimi wire state) is a CONTINUATION contract,
-    // not history — the replay path keeps only the newest qualifying turn anyway (toOpenAIMessages),
-    // so every older retained copy is dead weight that the token estimator counts char-for-char.
-    // Strip it here, during the kept-tail trim, so compaction actually reclaims it and a long
-    // session cannot accumulate one full reasoning budget per past turn.
-    //
-    // Retention is PER DISTINCT MODEL, not newest-global: replay matches on the ACTIVE model
-    // (toOpenAIMessages replays only reasoning stamped by it), so a Qwen→Kimi→Qwen switch-back
-    // must keep the newest Qwen turn — stripping it because Kimi's is newer would permanently
-    // lose the Qwen continuation thread.
-    {
-      let lastRealUserIdx = -1;
-      for (let i = this.msgs.length - 1; i >= 0; i--) {
-        const mm = this.msgs[i]!;
-        const isToolOnly = mm.content.some((b) => b.type === 'tool_result') && !mm.content.some((b) => b.type === 'text' || b.type === 'image');
-        if (mm.role === 'user' && !mm.synthetic && !isToolOnly) {
-          lastRealUserIdx = i;
-          break;
-        }
-      }
-      const keptModels = new Set<string>();
-      let strippedReasoning = false;
-      for (let i = this.msgs.length - 1; i >= 0; i--) {
-        const m = this.msgs[i]!;
-        if (m.role !== 'assistant' || !m.providerReasoning?.text) continue;
-        // Preserve all reasoning inside the active user turn (supports 'turn' roundtrip mode).
-        if (i > lastRealUserIdx) {
-          keptModels.add(m.providerReasoning.model);
-          continue;
-        }
-        const model = m.providerReasoning.model;
-        if (keptModels.has(model)) {
-          delete m.providerReasoning; // in-place mutation of a KEPT message
-          strippedReasoning = true;
-        } else keptModels.add(model);
-      }
-      // F06-12: the estimator counts preserved reasoning char-for-char, so a strip moves the
-      // heuristic even though the message ARRAY was untouched.
-      if (strippedReasoning) this.estimateDirty = true;
     }
 
     const toSummarize = this.msgs.slice(this.pinnedPrefix, end);
@@ -708,9 +749,7 @@ export class Context {
     // CURRENT WORK lives overwhelmingly in the tail we keep. Cap recentTranscript too so a
     // session with giant tool outputs in the tail cannot overflow the summarizer's own request.
     const recentTranscript = capTranscript(
-      this.msgs
-        .slice(end)
-        .map((m) => `${m.role}: ${m.content.map(blockText).join(' ')}`),
+      this.msgs.slice(end).map((m) => `${m.role}: ${m.content.map(blockText).join(' ')}`),
       48_000,
     );
 
@@ -723,12 +762,13 @@ export class Context {
       : '';
 
     let summary = '';
-    let streamError = '';
+    let streamError: string | undefined;
+    let terminal: StopReason | undefined;
     try {
       countCtx?.beforeCompact?.();
       for await (const ev of provider.send({
         signal, // D3: compaction is a full round trip; without this ESC left the composer locked
-                // for 30-60s on a slow local model AFTER "interrupted" had already printed.
+        // for 30-60s on a slow local model AFTER "interrupted" had already printed.
         model,
         system:
           'You are compacting an IN-PROGRESS agent session so it can continue with a smaller ' +
@@ -766,7 +806,9 @@ export class Context {
         temperature: countCtx?.temperature,
       })) {
         if (ev.type === 'text') summary += ev.delta;
-        else if (ev.type === 'error' && ev.message) streamError = ev.message;
+        else if (ev.type === 'error') streamError ??= ev.message || ev.code || 'unknown error';
+        else if (ev.type === 'done') terminal ??= ev.stopReason;
+        else if (ev.type === 'tool_call') streamError ??= 'unexpected tool call during summarization';
       }
     } catch (e) {
       // F04-11: the summarizer round trip failed. An abort is a user action, not a failure —
@@ -779,18 +821,20 @@ export class Context {
       // takeFailureReason() for the caller's finding.
       const reason = e instanceof Error ? e.message : String(e);
       this.lastFailureReason = `summarizer request failed: ${reason}`;
-      return this.truncateLocally(provider, end, trigger, countCtx?.spillBody);
+      return this.truncateLocally(provider, model, end, trigger, countCtx?.spillBody);
     }
     // A provider can yield a partial summary before its fetch notices the abort. Never replace
     // valid history with that truncated handoff: steering and Esc both promise context remains
     // usable for the next turn.
     if (signal?.aborted) return false;
-    // An EMPTY summary is a failure too (a model that emitted nothing reclaimed nothing).
-    if (!summary.trim()) {
-      this.lastFailureReason = streamError
-        ? `summarizer stream error: ${streamError}`
-        : 'summarizer returned an empty summary';
-      return this.truncateLocally(provider, end, trigger, countCtx?.spillBody);
+    // Never replace history with a partial digest. Some transports emit a final done event
+    // after an error to close the stream, so the error must take precedence over that event.
+    if (streamError) this.lastFailureReason = `summarizer stream error: ${streamError}`;
+    else if (!terminal) this.lastFailureReason = 'summarizer stream ended without a completion event';
+    else if (terminal !== 'end_turn') this.lastFailureReason = `summarizer stopped early: ${terminal}`;
+    else if (!summary.trim()) this.lastFailureReason = 'summarizer returned an empty summary';
+    if (this.lastFailureReason) {
+      return this.truncateLocally(provider, model, end, trigger, countCtx?.spillBody);
     }
 
     // Reframe the pin: a raw first user prompt after compact reads as a FRESH request and
@@ -837,6 +881,7 @@ export class Context {
     // Keep recent messages; trim fat tool_result bodies so a single compact actually frees room
     // (otherwise rearm hysteresis is the only thing preventing thrash).
     const kept = this.msgs.slice(end).map((m) => trimKeptMessage(m, countCtx?.spillBody));
+    trimOlderReasoning(kept);
     this.msgs = [objectiveMsg, progressMsg, ...kept];
     this.pinnedPrefix = 1; // only the objective carrier is protected
     this.lastActualTokens = 0;
@@ -848,7 +893,7 @@ export class Context {
     // (with a shorter keep on small budgets) instead of sailing into a server 400.
     // F06-12: route through the cached estimator — identical value (lastActualTokens was just
     // zeroed, so max() collapses to the heuristic) and it seeds the cache for the next reads.
-    const after = this.estimateTokens(provider);
+    const after = this.estimateTokens(provider, model);
     const gap = Math.max(2_000, Math.floor(this.opts.contextBudget * 0.1));
     this.rearmAtTokens = after < trigger * 0.9 ? after + gap : 0;
     this.degradedReported = false; // a healthy compaction ends the degradation episode
@@ -904,7 +949,13 @@ export class Context {
    * Returns 'truncated' when at least one body was reclaimed, 'failed' when there was nothing
    * left to drop (the caller surfaces both — compaction failure is visible, never silent).
    */
-  private truncateLocally(provider: Provider, end: number, trigger: number, spillBody?: SpillBody): CompactResult {
+  private truncateLocally(
+    provider: Provider,
+    model: string,
+    end: number,
+    trigger: number,
+    spillBody?: SpillBody,
+  ): CompactResult {
     // A tool_result carries only a toolCallId; the originating tool NAME lives on the matching
     // tool_use block in an earlier assistant turn. Map id → name so pass 1 can spare
     // state-bearing results.
@@ -920,7 +971,8 @@ export class Context {
       const name = toolNameById.get(b.toolCallId);
       return !!name && MICROCOMPACTABLE_TOOLS.has(name);
     };
-    const underStopLine = (): boolean => provider.estimateTokens(this.requestMessages()) <= trigger * 0.9;
+    const underStopLine = (): boolean =>
+      provider.estimateTokens(this.requestMessages(), model) <= trigger * 0.9;
 
     let droppedMessages = 0;
     // 4 — LAST-RESORT TAIL RECLAMATION. The scan used to stop at `end`, the boundary of the kept
@@ -931,19 +983,27 @@ export class Context {
     //
     // Ordering is conservative — pass 1 (reproducible output) and pass 2 (state-bearing) both
     // work the summarized region exactly as before; only pass 2 then walks into the tail. Inside
-    // the tail the FINAL tool_result is always spared: it is the observation the next turn
-    // reasons over, and tombstoning it turns a degraded turn into a nonsensical one.
+    // a short history the split can advance past the final result, leaving no kept tail.
+    // Spare that observation regardless of which side of the split it ended up on.
     const finalResult = this.lastToolResultIndex();
     for (const allowStateBearing of [false, true]) {
       for (let i = this.pinnedPrefix; i < this.msgs.length && !underStopLine(); i++) {
-        if (i >= end && (!allowStateBearing || i === finalResult)) continue;
+        if (i === finalResult || (i >= end && !allowStateBearing)) continue;
         const m = this.msgs[i]!;
         if (!m.content.some((b) => droppable(b, allowStateBearing))) continue;
         this.msgs[i] = {
           ...m,
           content: m.content.map((b) =>
             droppable(b, allowStateBearing) && b.type === 'tool_result'
-              ? { ...b, content: reclaimedSentinel(b, toolNameById.get(b.toolCallId) ?? 'tool', spillBody, 'dropped') }
+              ? {
+                  ...b,
+                  content: reclaimedSentinel(
+                    b,
+                    toolNameById.get(b.toolCallId) ?? 'tool',
+                    spillBody,
+                    'dropped',
+                  ),
+                }
               : b,
           ),
         };
@@ -955,7 +1015,7 @@ export class Context {
     this.lastActualTokens = 0;
     this.estimateDirty = true; // F06-12: tombstoned bodies moved the heuristic
     // Same value as the direct call (lastActualTokens was just zeroed), but seeds the cache.
-    const after = this.estimateTokens(provider);
+    const after = this.estimateTokens(provider, model);
     const gap = Math.max(2_000, Math.floor(this.opts.contextBudget * 0.1));
     this.rearmAtTokens = after < trigger * 0.9 ? after + gap : 0;
     return 'truncated';
@@ -977,7 +1037,8 @@ export const IMAGE_STRIPPED_SENTINEL = '[image removed to free context]';
 /** P1B-02: replacement body for a stale tool_result whose output was reclaimed in place. */
 const MICROCOMPACT_SENTINEL = '[Old tool result content cleared]';
 /** F04-11: replacement body when the summarizer FAILED and context was reclaimed locally. */
-export const TRUNCATED_RESULT_SENTINEL = '[Tool result dropped — summarizer unavailable; context reclaimed locally]';
+export const TRUNCATED_RESULT_SENTINEL =
+  '[Tool result dropped — summarizer unavailable; context reclaimed locally]';
 
 /**
  * B2 (11.6.0): idempotence guard for BOTH reclaim paths. A body is already reclaimed when it is
@@ -1018,12 +1079,7 @@ function reclaimedSentinel(
 }
 
 /** Outcome of a compaction attempt (F04-11: failure must be distinguishable from no-op). */
-export type CompactResult =
-  | 'summarized'
-  | 'truncated'
-  | 'failed'
-  | 'failed-short-history'
-  | false;
+export type CompactResult = 'summarized' | 'truncated' | 'failed' | 'failed-short-history' | false;
 /**
  * Tools whose results are bulky and cheaply reproducible, so microcompaction may clear their
  * stale bodies. Deliberately excludes state-bearing tools (todo_write/agent/ask_user_question/
@@ -1199,12 +1255,44 @@ function mergeInstructions(primary: string[], secondary: string[]): string[] {
   return out;
 }
 
+/**
+ * Retain every continuation in the active human turn, plus the newest per model and wire
+ * for 'last' mode and model switch-back. Only copy messages in the successfully prepared
+ * tail: a failed or cancelled summary must leave both history and prior snapshots intact.
+ */
+function trimOlderReasoning(kept: Message[]): void {
+  const boundary = kept.findLastIndex(isHumanTurn);
+  const chatModels = new Set<string>();
+  const responseModels = new Set<string>();
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const message = kept[i]!;
+    if (message.role !== 'assistant' || message.interrupted) continue;
+    const chat = message.providerReasoning;
+    const responses = message.responsesReasoning;
+    const dropChat = i < boundary && chat && chatModels.has(chat.model);
+    const dropResponses = i < boundary && responses && responseModels.has(responses.model);
+    if (chat?.text) chatModels.add(chat.model);
+    if (responses?.items.length) responseModels.add(responses.model);
+    if (dropChat || dropResponses) {
+      const copy = { ...message };
+      if (dropChat) delete copy.providerReasoning;
+      if (dropResponses) delete copy.responsesReasoning;
+      kept[i] = copy;
+    }
+  }
+}
+
 /** Shrink tool_result payloads in a kept message so post-compact history stays lean.
  *  P3-05: the cut must be ENVELOPE-SAFE — severing a payload from its END marker would leave an
  *  open envelope in the context, exactly the gap a forged bare END inside it needs to read as
  *  "outside". envelopeSafeSlice keeps a prefix whose envelopes still close, and drops an envelope
  *  wholesale when its END would not fit. */
-function safeSpill(spillBody: SpillBody | undefined, toolName: string, toolCallId: string, body: string): string | null {
+function safeSpill(
+  spillBody: SpillBody | undefined,
+  toolName: string,
+  toolCallId: string,
+  body: string,
+): string | null {
   if (!spillBody) return null;
   try {
     return spillBody(toolName, toolCallId, body);

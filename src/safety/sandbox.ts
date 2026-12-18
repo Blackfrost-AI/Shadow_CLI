@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { buildLandlockArgs, probeLandlock, standardReadRoots, standardWritableDevices } from './landlock.js';
 
 /**
  * OS-level sandbox for run_shell — the real boundary the env-allowlist/denylist
@@ -120,7 +121,37 @@ function seatbeltProfile(
   socketDeny?: boolean,
   exclusiveWriteRoot?: string,
   readOnly?: boolean,
+  readConfined?: boolean,
 ): string {
+  // UNTRUSTED PROGRAM MODE: deny-by-default. An unlisted path is UNREADABLE, not readable via a
+  // deny-list that fails open on the file nobody enumerated. Only runtime libraries, /dev, and the
+  // private scratch directory are visible. Even if a generated program escapes its JS VM it cannot
+  // read the workspace, home, or temp state.
+  if (readConfined && exclusiveWriteRoot) {
+    const root = JSON.stringify(exclusiveWriteRoot);
+    return [
+      '(version 1)',
+      '(deny default)',
+      '(allow process-exec)',
+      '(allow process-fork)',
+      '(allow signal)',
+      '(allow sysctl-read)',
+      '(allow mach-lookup)',
+      '(allow file-read-metadata)',
+      '(allow file-read*',
+      '  (subpath "/usr") (subpath "/System") (subpath "/Library") (subpath "/bin") (subpath "/sbin")',
+      '  (subpath "/opt") (subpath "/dev") (subpath "/private/etc") (subpath "/private/var/db/dyld")',
+      '  (subpath "/private/var/select") (literal "/"))',
+      `(allow file-read* (subpath ${root}))`,
+      ...secretReadDenyPaths().map((p) => `(deny file-read* (subpath ${JSON.stringify(p)}))`),
+      '(allow file-map-executable (subpath "/System") (subpath "/Library") (subpath "/usr") (subpath "/opt"))',
+      '(allow file-write*',
+      `  (subpath ${root})`,
+      '  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/urandom")',
+      '  (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/tty"))',
+      allowNetwork ? '' : '(deny network*)',
+    ].filter(Boolean).join('\n');
+  }
   // READ-ONLY MODE: the fail-safe default from sandboxPolicy.ts. The workspace is NOT writable —
   // only /dev/null and friends, so ordinary `2>/dev/null` redirection still works but nothing can
   // persist. This is the mode a caller gets when they never said "yes, let the agent write".
@@ -227,6 +258,7 @@ function seatbeltPrefix(
   socketDeny?: boolean,
   exclusiveWriteRoot?: string,
   readOnly?: boolean,
+  readConfined?: boolean,
 ): string[] {
   return [
     'sandbox-exec',
@@ -234,8 +266,10 @@ function seatbeltPrefix(
     `WS=${ws}`,
     '-D',
     `SD=${shadowDir}`,
+    '-D',
+    `NX=${process.execPath}`,
     '-p',
-    seatbeltProfile(allowNetwork, extraWrite, socketDeny, exclusiveWriteRoot, readOnly),
+    seatbeltProfile(allowNetwork, extraWrite, socketDeny, exclusiveWriteRoot, readOnly, readConfined),
   ];
 }
 
@@ -280,7 +314,29 @@ function bwrapFlags(
   privateTmp?: boolean,
   exclusiveWriteRoot?: string,
   readOnly?: boolean,
+  readConfined?: boolean,
 ): string[] {
+  // UNTRUSTED PROGRAM MODE: expose only runtime libraries and the private scratch dir. Do NOT bind
+  // the workspace or the host root. A VM escape therefore has no useful filesystem to read.
+  if (readConfined && exclusiveWriteRoot) {
+    const runtimePaths = ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/opt'];
+    const flags = [
+      '--die-with-parent',
+      '--new-session',
+      '--unshare-pid',
+      ...runtimePaths.flatMap((path) => existsSync(path) ? ['--ro-bind', path, path] : []),
+      '--dev', '/dev',
+      '--proc', '/proc',
+      '--bind', exclusiveWriteRoot, exclusiveWriteRoot,
+      '--tmpfs', '/tmp',
+      '--chdir', exclusiveWriteRoot,
+    ];
+    for (const path of ['/etc/ld.so.cache', '/etc/ssl', '/etc/localtime', '/etc/nsswitch.conf', '/etc/resolv.conf']) {
+      if (existsSync(path)) flags.push('--ro-bind', path, path);
+    }
+    if (!allowNetwork) flags.push('--unshare-net');
+    return flags;
+  }
   // READ-ONLY MODE: whole fs read-only, no writable binds at all. /dev and /proc are re-mounted by
   // bwrap itself so ordinary redirection and process inspection still work; nothing else can be
   // written. A private tmpfs keeps scratch writes out of the host /tmp (which would otherwise be a
@@ -443,6 +499,7 @@ export function wrapCommand(opts: {
           undefined,
           exclusive,
           readOnly && !exclusive,
+          readConfined,
         ),
         ...tail,
       ],
@@ -450,7 +507,29 @@ export function wrapCommand(opts: {
     };
   }
 
-  // Linux: bubblewrap (bwrap) confines writes, masks credential stores, and optionally unshares net.
+  // Linux
+  //
+  // Read-confined (untrusted) execution prefers Landlock: it needs no unprivileged user
+  // namespaces, which are routinely disabled in containers and on hardened hosts — the exact
+  // environments where bwrap silently degrades to "no sandbox". Falling through to bwrap is still
+  // correct (its --ro-bind / gives the same read fence) so we try it only after Landlock.
+  if (readConfined) {
+    const ll = probeLandlock();
+    if (ll.ok && ll.launcher) {
+      const writable = readOnly ? standardWritableDevices() : [ws, ...standardWritableDevices()];
+      return {
+        argv: [
+          ll.launcher,
+          ...buildLandlockArgs(command, {
+            launcher: ll.launcher,
+            allowedRead: standardReadRoots(ws),
+            writableRoots: writable,
+          }),
+        ],
+        sandboxed: true,
+      };
+    }
+  }
   if (hasBwrap()) {
     return {
       argv: [
@@ -463,6 +542,7 @@ export function wrapCommand(opts: {
           undefined,
           exclusive,
           readOnly && !exclusive,
+          readConfined,
         ),
         ...tail,
       ],
@@ -471,8 +551,8 @@ export function wrapCommand(opts: {
   }
   if (readConfined) {
     return passthrough(
-      'READ CONFINEMENT UNAVAILABLE: bubblewrap (bwrap) is not usable here — untrusted ' +
-        'execution must not proceed unconfined (install bubblewrap)',
+      'READ CONFINEMENT UNAVAILABLE: neither Landlock nor bwrap is usable here — untrusted ' +
+        'execution must not proceed unconfined (install bubblewrap, or use a kernel with Landlock)',
     );
   }
   return passthrough('bubblewrap (bwrap) not found — run_shell runs unconfined');
@@ -533,7 +613,7 @@ export function wrapMcpArgv(opts: {
 export function sandboxToolAvailable(): boolean {
   if (IS_WIN) return false;
   if (IS_MAC) return existsSync('/usr/bin/sandbox-exec');
-  return hasBwrap();
+  return hasBwrap() || probeLandlock().ok;
 }
 
 /**

@@ -76,11 +76,44 @@ export const EFFORT_SUMMARIES: Record<Effort, string> = {
 };
 
 /**
+ * Clamp a requested effort onto an endpoint/preset's declared `effortScale` (ascending).
+ * When no scale is declared, returns `level` unchanged. Keeps the prompt directive aligned
+ * with the wire `reasoning_effort` so a capped model (e.g. `["low", "high"]`) never receives
+ * a contradicting "Work at **max** effort" tail directive.
+ */
+export function clampEffortToScale(level: Effort, scale?: readonly Effort[]): Effort {
+  if (!scale || scale.length === 0) return level;
+  const wantIdx = Math.max(0, EFFORT_LEVELS.indexOf(level));
+  for (const tier of scale) {
+    if (EFFORT_LEVELS.indexOf(tier) >= wantIdx) return tier;
+  }
+  return scale[scale.length - 1] ?? level;
+}
+
+/**
  * A concise, model-agnostic directive appended to the system prompt every turn.
  * Any model — including one with no native effort param — can act on this. Kept
  * short (it re-sends every turn) and framed as operating style, not fluff.
+ *
+ * When `opts.planMode` is true, suppresses execution-oriented phrasing ("verify
+ * relentlessly by execution, leave nothing unexamined") that directly contradicts
+ * plan mode's write/shell prohibition and triggers circular deliberation loops.
  */
-export function effortDirective(level: Effort): string {
+export function effortDirective(level: Effort, opts?: { planMode?: boolean }): string {
+  if (opts?.planMode) {
+    const planGuidance =
+      level === 'low'
+        ? 'concise planning — read only what is needed, write a brief plan with plan_write, and call exit_plan_mode'
+        : level === 'medium'
+          ? 'focused planning — inspect key files, write a clear plan with plan_write, and call exit_plan_mode'
+          : 'thorough planning — inspect the relevant code carefully, write a concrete plan with plan_write, and call exit_plan_mode as soon as the plan is ready (do not deliberate in circles or attempt execution before plan mode exits)';
+    return [
+      `## Operating effort: ${level} (plan mode)`,
+      '',
+      `Work at **${level}** effort in plan mode: ${planGuidance}.`,
+      'Report outcomes faithfully regardless of level.',
+    ].join('\n');
+  }
   return [
     `## Operating effort: ${level}`,
     '',

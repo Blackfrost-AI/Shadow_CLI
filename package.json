@@ -1,6 +1,6 @@
 {
   "name": "shadow",
-  "version": "13.1.0",
+  "version": "14.0.0",
   "description": "Shadow — a private, provider-neutral security engineering CLI powered by the model and endpoint you choose.",
   "type": "module",
   "private": true,
@@ -44,7 +44,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@earendil-works/pi-tui": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.10.0",
     "ajv": "8.20.0",
     "re2js": "2.8.6",
     "undici": "^8.11.2",

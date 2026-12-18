@@ -31,7 +31,7 @@ export type ApprovalDecision =
   | 'approve'
   | 'deny'
   | { setAutonomy: AutonomyLevel }
-  | { answers: UserAnswer[] }
+  | { answers: UserAnswer[]; autoSelected?: boolean }
   | { approveForSession: true }
   | { approveForPrefix: string };
 
@@ -152,16 +152,31 @@ export class ScriptedApprovalGate implements ApprovalGate {
   }
 }
 
-/** Always approves — useful for `--autonomy full` smoke runs and the mock loop. */
+/**
+ * Always approves permissions — used for `--yolo`/smoke runs and the mock loop.
+ *
+ * A `user_question` is not a permission: picking an option is a synthetic answer. When an
+ * interactive `questionGate` is supplied (the fullscreen `--yolo` session), delegate so the
+ * human still sees the popup. Otherwise auto-select each question's first option and tag the
+ * decision `autoSelected: true` so the loop reports provenance honestly rather than telling the
+ * model the user answered.
+ */
 export class AutoApproveGate implements ApprovalGate {
+  constructor(private readonly questionGate?: ApprovalGate) {}
+
   request(req: ApprovalRequest): Promise<ApprovalDecision> {
-    if (req.kind === 'user_question' && req.questions?.length) {
-      return Promise.resolve({
-        answers: req.questions.map((q) => ({
-          question: q.question,
-          selected: q.options[0] ? [q.options[0].label] : [],
-        })),
-      });
+    if (req.kind === 'user_question') {
+      if (this.questionGate) return this.questionGate.request(req);
+      if (req.questions?.length) {
+        return Promise.resolve({
+          answers: req.questions.map((q) => ({
+            question: q.question,
+            selected: q.options[0] ? [q.options[0].label] : [],
+          })),
+          autoSelected: true,
+        });
+      }
+      return Promise.resolve({ answers: [], autoSelected: true });
     }
     return Promise.resolve('approve');
   }

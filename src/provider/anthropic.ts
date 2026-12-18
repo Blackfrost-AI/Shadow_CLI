@@ -17,11 +17,12 @@ import {
   type ProviderEvent,
   type StopReason,
 } from './provider.js';
-import { streamWithRetry } from './stream.js';
+import { outputCapFromBody, streamWithRetry, withOutputCapDiagnostic } from './stream.js';
+import { openAIOutputCapDiagnostic, registerOpenAIOutputCapDiagnostic } from './openai.js';
 import { sseEvents, parseSseData, nonEmptyParts } from './sse.js';
 import { shadowFetch } from '../safety/egress.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
-import { eventsFromAnthropicMessage } from './nonStream.js';
+import { eventsFromAnthropicMessage, mapAnthropicStop } from './nonStream.js';
 import { parseToolArgs } from './toolJson.js';
 import type { ModelCapabilities } from '../config.js';
 import { planUltra, planNotice, type UltraPlan } from '../agent/ultraMode.js';
@@ -200,13 +201,16 @@ export class AnthropicProvider implements Provider {
     if (this.authToken) headers['authorization'] = `Bearer ${this.authToken}`;
     else headers['x-api-key'] = this.apiKey ?? '';
 
-    yield* streamWithRetry({
+    const streamBody = buildAnthropicBody(req, model, true, { capabilities: this.capabilities });
+    const nonStreamBody = buildAnthropicBody(req, model, false, { capabilities: this.capabilities });
+    let capDiagnostic = openAIOutputCapDiagnostic(req, model, streamBody, {});
+    const stream = streamWithRetry({
       url: this.url,
       headers,
-      body: buildAnthropicBody(req, model, true, { capabilities: this.capabilities }),
+      body: streamBody,
       parse: parseAnthropicSSE,
       signal: req.signal,
-      nonStreamBody: buildAnthropicBody(req, model, false, { capabilities: this.capabilities }),
+      nonStreamBody,
       parseNonStream: eventsFromAnthropicMessage,
       // The marker must travel with the attempt: streamWithRetry recomputes only from the URL,
       // so a hand-configured REMOTE self-hosted Anthropic front-end got the 120s public idle
@@ -216,7 +220,18 @@ export class AnthropicProvider implements Provider {
       idleTimeoutMs: this.idleTimeoutMs,
       firstByteTimeoutMs: this.firstByteTimeoutMs,
       streamRetries: this.streamRetries,
+      onOutputCapChanged: (change) => {
+        capDiagnostic = {
+          ...capDiagnostic,
+          wireField: change.field ?? capDiagnostic.wireField,
+          wireOutputCap: change.value ?? capDiagnostic.wireOutputCap,
+          capSource: change.source,
+          capProvenance: [...(capDiagnostic.capProvenance ?? []), change.source],
+          retryReason: change.reason,
+        };
+      },
     });
+    yield* withOutputCapDiagnostic(stream, () => capDiagnostic);
   }
 }
 
@@ -426,6 +441,7 @@ export function buildAnthropicBody(
       messages.push({ role: 'user', content: [{ type: 'text', text: volatileTail }] });
     }
   }
+  const capSteps = [] as Array<{ source: 'family'; before: number; after: number }>;
   const body: Record<string, unknown> = {
     model: wireModel,
     max_tokens: adaptive ? Math.max(req.maxOutputTokens, MIN_THINKING_MAX_TOKENS) : req.maxOutputTokens,
@@ -481,6 +497,19 @@ export function buildAnthropicBody(
     });
   }
 
+  const capAfter = outputCapFromBody(body).value;
+  if (capAfter !== undefined && capAfter !== req.maxOutputTokens) {
+    capSteps.push({ source: 'family', before: req.maxOutputTokens, after: capAfter });
+  }
+  registerOpenAIOutputCapDiagnostic(body, {
+    configuredOutputCap: req.maxOutputTokens,
+    wireOutputCap: capAfter,
+    wireField: 'max_tokens',
+    capSource: capSteps.at(-1)?.source ?? 'configured',
+    capProvenance: ['configured', ...capSteps.map((step) => step.source)],
+    capSteps,
+  });
+
   // tool_choice / stop_sequences: caller-supplied, omitted by default (matches Claude
   // Code, which sends each only when provided — the API defaults to `auto` for tools).
   if (req.toolChoice) {
@@ -528,7 +557,7 @@ interface AntBlockState {
   thinking: string;
   signature: string;
   data: string; // redacted_thinking payload (arrives whole at content_block_start, no deltas)
-  done?: boolean; // emitted at content_block_stop — guards against a double-emit on the end flush
+  done?: boolean;
 }
 
 export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIterable<ProviderEvent> {
@@ -538,23 +567,10 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
   let cacheWriteTokens = 0;
   let stopReason: StopReason = 'end_turn';
   const blocks = new Map<number, AntBlockState>();
-  let sawMessageStop = false;
+  let sawTerminal = false;
+  let failed = false;
 
-  // Emit any tool_use block that accumulated args but never got a content_block_stop
-  // (truncated / non-conforming Anthropic-compat stream). The per-block `done` flag is set
-  // when content_block_stop already emitted it, so this can never double-emit a call.
-  function* flushPendingToolUse(): Generator<ProviderEvent> {
-    for (const b of blocks.values()) {
-      // Guard on `name` (set by content_block_start), NOT `json` — a zero-arg call has empty
-      // json and must still flush as {} args, matching the content_block_stop path.
-      if (b.type !== 'tool_use' || b.done || !b.name) continue;
-      b.done = true;
-      const parsed = parseToolArgs(b.json);
-      if (parsed.ok) yield { type: 'tool_call', call: { id: b.id, name: b.name, input: parsed.value } };
-      else yield { type: 'error', recoverable: true, code: 'bad_tool_json', message: `tool "${b.name}" ${parsed.error}` };
-    }
-  }
-
+  stream:
   for await (const ev of sseEvents(lines)) {
     if (ev.kind === 'other') continue; // keepalives / comments / blank separators
     // P2-03 (F01-08): spec-compliant SSE reassembly — one event's data field may span several
@@ -577,7 +593,7 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
         }
         case 'content_block_start': {
           if (typeof evt.index === 'number') {
-            blocks.set(evt.index, {
+            const block: AntBlockState = {
               type: evt.content_block?.type ?? '',
               id: evt.content_block?.id ?? '',
               name: evt.content_block?.name ?? '',
@@ -586,7 +602,13 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
               signature: '',
               // redacted_thinking carries its whole (encrypted) payload here — no deltas follow.
               data: typeof evt.content_block?.data === 'string' ? evt.content_block.data : '',
-            });
+            };
+            blocks.set(evt.index, block);
+            // A zero-argument tool may never send a JSON delta. Report intent now, while
+            // keeping the actual call gated on the enclosing message's terminal signal.
+            if (block.type === 'tool_use') {
+              yield { type: 'tool_call_partial', id: block.id || `block_${evt.index}`, name: block.name, jsonDelta: '' };
+            }
           }
           break;
         }
@@ -595,6 +617,7 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
           if (!d || typeof evt.index !== 'number') break;
           // some Anthropic-compat streams omit content_block_start — lazy-create.
           let b = blocks.get(evt.index);
+          const firstDeltaWithoutStart = !b;
           if (!b) {
             const inferredType =
               d.type === 'input_json_delta'
@@ -605,14 +628,17 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
             b = { type: inferredType, id: '', name: '', json: '', thinking: '', signature: '', data: '' };
             blocks.set(evt.index, b);
           }
+          if (b.done) break;
           if (d.type === 'text_delta' && typeof d.text === 'string') {
             yield { type: 'text', delta: d.text };
           } else if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') {
             b.json += d.partial_json;
-            yield { type: 'tool_call_partial', id: b.id, name: b.name, jsonDelta: d.partial_json };
+            if (d.partial_json || firstDeltaWithoutStart) {
+              yield { type: 'tool_call_partial', id: b.id || `block_${evt.index}`, name: b.name, jsonDelta: d.partial_json };
+            }
           } else if (d.type === 'thinking_delta' && typeof d.thinking === 'string') {
             b.thinking += d.thinking;
-            yield { type: 'thinking', delta: d.thinking };
+            yield { type: 'thinking', delta: d.thinking, ...(d.text ? { mixedOutput: true as const } : {}) };
           } else if (d.type === 'signature_delta' && typeof d.signature === 'string') {
             // The signature arrives (possibly in parts) on the thinking block; it must
             // be captured and echoed back verbatim on the next request.
@@ -623,61 +649,37 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
         case 'content_block_stop': {
           if (typeof evt.index !== 'number') break;
           const b = blocks.get(evt.index);
-          if (b && b.type === 'thinking') {
-            b.done = true;
+          if (!b || b.done) break;
+          b.done = true;
+          if (b.type === 'thinking') {
             // Emit the completed, signed thinking block for the loop to stash in
             // history so it can be echoed back on the next turn.
             yield { type: 'thinking_block', thinking: b.thinking, signature: b.signature };
-          } else if (b && b.type === 'redacted_thinking') {
-            b.done = true;
+          } else if (b.type === 'redacted_thinking') {
             // Encrypted reasoning — preserve the blob for verbatim echo-back next turn.
             yield { type: 'redacted_thinking_block', data: b.data };
-          } else if (b && b.type === 'tool_use') {
-            b.done = true;
-            if (!b.name) {
-              // A stream that omitted content_block_start gives us input_json_delta with no name/id — there
-              // is nothing to reconstruct the call from. Surface a recoverable error (the loop retries)
-              // instead of emitting an empty-named tool_call (→ confusing "unknown tool: ") or dropping it.
-              yield {
-                type: 'error',
-                recoverable: true,
-                code: 'nameless_tool_call',
-                message: 'tool call streamed without a name (endpoint omitted content_block_start) — resend the call',
-              };
-              break;
-            }
-            const parsed = parseToolArgs(b.json); // repair ladder before giving up
-            if (parsed.ok) {
-              yield { type: 'tool_call', call: { id: b.id, name: b.name, input: parsed.value } };
-            } else {
-              yield {
-                type: 'error',
-                recoverable: true,
-                code: 'bad_tool_json',
-                message: `tool "${b.name}" ${parsed.error}`,
-              };
-            }
           }
           break;
         }
         case 'message_delta': {
-          if (evt.delta?.stop_reason) stopReason = mapAnthropicStop(evt.delta.stop_reason);
+          if (evt.delta?.stop_reason) {
+            sawTerminal = true;
+            stopReason = mapAnthropicStop(evt.delta.stop_reason);
+          }
           if (typeof evt.usage?.output_tokens === 'number') outputTokens = evt.usage.output_tokens;
           break;
         }
         case 'message_stop': {
-          yield* flushPendingToolUse(); // any in-flight tool_use must land BEFORE done
-          sawMessageStop = true;
-          yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
-          yield { type: 'done', stopReason };
-          break;
+          sawTerminal = true;
+          break stream;
         }
         case 'error': {
           const code = evt.error?.type ?? 'api_error';
           // overloaded / transient api errors are retryable; the rest are terminal.
           const recoverable = code === 'overloaded_error' || code === 'api_error';
           yield { type: 'error', recoverable, code, message: evt.error?.message ?? 'stream error' };
-          break;
+          failed = true;
+          break stream;
         }
         default:
           break;
@@ -685,34 +687,35 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
     }
   }
 
-  // Stream ended WITHOUT a message_stop (truncated / non-conforming endpoint): salvage any
-  // in-flight tool call and synthesize the terminal events so the loop completes the turn
-  // instead of silently committing an empty one.
-  if (!sawMessageStop) {
-    yield* flushPendingToolUse();
-    yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
-    yield { type: 'done', stopReason };
+  // A block can end before the enclosing message fails. Publish each proposed tool once, only
+  // after a terminal message signal. Compatible servers sometimes omit content_block_stop.
+  if (!failed && !sawTerminal) {
+    yield {
+      type: 'error',
+      recoverable: true,
+      code: 'stream_incomplete',
+      message: 'Anthropic stream ended before stop_reason or message_stop. Partial output was retained. No tools were run.',
+    };
+  } else if (sawTerminal && !failed) {
+    for (const b of blocks.values()) {
+      if (b.type !== 'tool_use') continue;
+      if (stopReason === 'end_turn') stopReason = 'tool_use';
+      if (!b.name) {
+        yield {
+          type: 'error',
+          recoverable: true,
+          code: 'nameless_tool_call',
+          message: 'tool call streamed without a name (endpoint omitted content_block_start) — resend the call',
+        };
+        continue;
+      }
+      const parsed = parseToolArgs(b.json);
+      if (parsed.ok) yield { type: 'tool_call', call: { id: b.id, name: b.name, input: parsed.value } };
+      else yield { type: 'error', recoverable: true, code: 'bad_tool_json', message: `tool "${b.name}" ${parsed.error}` };
+    }
   }
+  yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+  yield { type: 'done', stopReason };
 }
 
-export function mapAnthropicStop(reason: string): StopReason {
-  switch (reason) {
-    case 'tool_use':
-      return 'tool_use';
-    case 'max_tokens':
-      return 'max_tokens';
-    case 'pause_turn':
-      // A long turn the server paused mid-flight; resend to let it continue.
-      return 'pause_turn';
-    case 'end_turn':
-    case 'stop_sequence':
-    default:
-      return 'end_turn';
-    case 'refusal':
-      // A refusal is NOT a normal end of turn and must not be reported as one. Collapsed into
-      // `end_turn`, it reads to the loop as "the model finished" — so the turn looks complete,
-      // the empty answer goes to the user with no explanation, and nothing records that the
-      // endpoint declined. Keeping it distinct lets the loop say what happened.
-      return 'refusal';
-  }
-}
+export { mapAnthropicStop };

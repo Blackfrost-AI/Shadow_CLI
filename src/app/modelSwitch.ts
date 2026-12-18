@@ -14,7 +14,7 @@ import {
   isLocalServedEntry,
   mlxOfflineReady,
 } from '../gguf.js';
-import { createProvider, entryStreamContract, type ProviderName, type ProviderOptions } from '../provider/index.js';
+import { createProvider, discoverLocalThinking, entryStreamContract, type ProviderName, type ProviderOptions } from '../provider/index.js';
 import { capabilityTargetFromProviderOptions, type CapabilityTarget } from '../doctor/capabilityRecords.js';
 import { subProviderFor } from '../auth/spec.js';
 import { ensureFreshSubscriptionCredential } from '../auth/refresh.js';
@@ -158,6 +158,27 @@ export class ModelSwitcher {
         return { ok: false, error: `Local model failed: ${(e as Error).message}`, fatal: true };
       }
     }
+    const providerOptions: ProviderOptions = {
+      // F10-01: a live /model switch or in-TUI fallback must carry the entry's P1A-04 stream
+      // knobs + P1A-06 capability block exactly like bootstrap does — omitting them silently
+      // reverted the idle watchdog to 120s and dropped the self-hosted contract mid-session.
+      ...entryStreamContract(entry, host.cfg.stream),
+      provider,
+      model: wireModel,
+      apiKey,
+      authToken: cred.authToken,
+      baseUrl,
+      // A local launcher rewrote baseUrl; otherwise the credential's endpoint contract travels with it.
+      extraHeaders: isLocalServedEntry(entry) ? undefined : entryCred.extraHeaders,
+      wire: isLocalServedEntry(entry) ? undefined : entryCred.wire,
+      selfHosted:
+        provider === 'openai'
+          ? entry.selfHosted === true ||
+            isLocalModelTarget({ gguf: entry.gguf, mlx: entry.mlx, vllm: entry.vllm, baseUrl })
+          : undefined,
+      reasoningRoundtrip: entry.reasoningRoundtrip ?? host.cfg.reasoningRoundtrip,
+    };
+    if (opts.applyPolicy?.() ?? true) await discoverLocalThinking(providerOptions, entry);
     // Derive a complete policy for THIS provider/model. Query local/self-hosted servers after startup;
     // explicit contextWindow metadata covers cloud/custom presets. Resetting actual tokens is
     // essential because the old provider's usage is not a valid floor for the new request.
@@ -199,27 +220,7 @@ export class ModelSwitcher {
         }
       }
     }
-    const providerOptions: ProviderOptions = {
-      // F10-01: a live /model switch or in-TUI fallback must carry the entry's P1A-04 stream
-      // knobs + P1A-06 capability block exactly like bootstrap does — omitting them silently
-      // reverted the idle watchdog to 120s and dropped the self-hosted contract mid-session.
-      ...entryStreamContract(entry, host.cfg.stream),
-      provider,
-      model: wireModel,
-      apiKey,
-      authToken: cred.authToken,
-      baseUrl,
-      // A local launcher rewrote baseUrl; otherwise the credential's endpoint contract travels with it.
-      extraHeaders: isLocalServedEntry(entry) ? undefined : entryCred.extraHeaders,
-      wire: isLocalServedEntry(entry) ? undefined : entryCred.wire,
-      selfHosted:
-        provider === 'openai'
-          ? entry.selfHosted === true ||
-            isLocalModelTarget({ gguf: entry.gguf, mlx: entry.mlx, vllm: entry.vllm, baseUrl })
-          : undefined,
-      reasoningRoundtrip: host.cfg.reasoningRoundtrip,
-    };
-    const client = createProvider(providerOptions);
+    const client = createProvider(providerOptions, entry);
     const capabilityTarget = capabilityTargetFromProviderOptions(providerOptions, host.cfg.activeProfile);
     const selfHosted =
       provider === 'openai' &&
@@ -280,6 +281,8 @@ export class ModelSwitcher {
       // such as `/provider` use this label to select the right credential when presets share a
       // provider/model/endpoint tuple.
       host.cfg.lastModel = entry.label;
+      host.cfg.provider = built.provider;
+      host.cfg.baseUrl = built.baseUrl;
       host.cfg.connection = entry.connection;
       host.pushLine({ text: `Model → ${entry.label} (${built.provider}/${built.model})`, color: C.cyan });
       // `entryModel`, never `built.model`: an autoModel entry's identity is the preset, and that is

@@ -58,3 +58,11 @@ test('maybeNotifyUpdate notifies on a NEWER version, stays quiet otherwise, and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('versionGreater handles SemVer pre-release ordering', () => {
+  assert.equal(versionGreater('1.0.0', '1.0.0-rc.1'), true, 'release outranks its pre-release');
+  assert.equal(versionGreater('1.0.0-rc.2', '1.0.0-rc.1'), true, 'numeric pre-release identifiers compare numerically');
+  assert.equal(versionGreater('1.0.0-beta.1', '1.0.0-alpha.9'), true);
+  assert.equal(versionGreater('1.0.0-alpha.9', '1.0.0-beta.1'), false);
+  assert.equal(versionGreater('1.0.0+build.5', '1.0.0+build.3'), false, 'build metadata is ignored');
+});

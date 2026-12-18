@@ -4,7 +4,10 @@ import type { AutonomyLevel } from '../safety/permissions.js';
 import type { TodoItem } from './todo.js';
 import type { PlanSnapshot } from './planMode.js';
 import type { MissionSnapshot } from './mission.js';
+import type { WorkerCompletion } from './workerCompletion.js';
 import type { ApprovalKind, UserQuestion } from './approval.js';
+import type { OutputCapDiagnostic, RequestResourceRecord } from './resourceUsage.js';
+import type { CapabilityLeverageRecord } from './capabilityLeverage.js';
 
 /**
  * Typed events the loop emits. The UI (Ink) and the plain REPL both subscribe;
@@ -55,6 +58,12 @@ export type LoopEvent =
       iterOutputTokens?: number;
     }
   | { type: 'latency'; ms: number }
+  /** One logical provider attempt's resource usage; additive to the HUD-oriented usage event. */
+  | { type: 'resource_usage'; record: RequestResourceRecord }
+  /** Metadata-only local capability discovery/invocation/reuse evidence. */
+  | { type: 'capability_leverage'; record: CapabilityLeverageRecord }
+  /** Structured cap-stop diagnosis. Emitted for visible and empty max-token stops. */
+  | { type: 'output_cap'; diagnostic: OutputCapDiagnostic }
   | { type: 'compaction'; trigger: 'auto' | 'manual'; degraded?: boolean } // earlier turns summarized to reclaim context (surfaced for TUI + eval verification); degraded: the summarizer FAILED and context was reclaimed by local truncation only (F04-11)
   | { type: 'autonomy'; level: AutonomyLevel }
   | { type: 'todo'; items: TodoItem[] }
@@ -72,13 +81,15 @@ export type LoopEvent =
   | { type: 'shell_output'; callId: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'shell_pid'; pid: number | null; warn: string | null } // active run_shell child + interrupt warning
   | { type: 'model_fallback'; from: string; to: string; reason: string }
-  | { type: 'task_notification'; taskId: string; answer: string; fromSubagent?: string; status?: 'completed' | 'partial' | 'failed' | 'cancelled'; stopReason?: StopReasonExt } // bg agent result delivered as user-role message (Claude parity)
+  | { type: 'task_notification'; taskId: string; attemptId?: string; answer: string; completion?: WorkerCompletion; fromSubagent?: string; status?: 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted'; stopReason?: StopReasonExt;
+      /** The session at worker launch. A committed notification only needs to wake its owner. */
+      recipientSessionId?: string; notificationPersisted?: boolean }
   | { type: 'bg_agent_launched'; taskId: string; prompt: string; subagentType?: string } // launch metadata recorded to main ctx for snapshot/recovery
   // A finished sub-agent's TOTAL spend, emitted once by the `agent` tool. Sub-agents run on their
   // own Budget, so their per-turn `usage` events must NOT reach the parent HUD (see SubagentBus);
   // this carries the one number the session cost readout genuinely needs. `taskId` + token counts
   // let the HUD attribute the spend to the exact agent panel row (not just the type).
-  | { type: 'subagent_usage'; costUSD: number; subagent?: string; taskId?: string; inputTokens?: number; outputTokens?: number }
+  | { type: 'subagent_usage'; costUSD: number; subagent?: string; taskId?: string; jobId?: string; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; coverage?: 'complete' | 'partial' | 'unknown' }
   // Sub-agent visibility (BUG 3). Emitted by the `agent` tool directly on the PARENT bus so the
   // TUI/REPL can surface what delegated agents are doing WITHOUT folding them into the parent's
   // single live-tool row. `subagent_start`/`subagent_end` bracket a sub-agent's run; live activity
@@ -198,6 +209,10 @@ export const SUBAGENT_FORWARDED_EVENTS: ReadonlySet<LoopEvent['type']> = new Set
   'tool_denied',
   'task_notification',
   'subagent_usage',
+  'resource_usage',
+  'output_cap',
+  // Contains no arguments, results, paths, queries, or capability bodies.
+  'capability_leverage',
   'error',
   // F04-11: a sub-agent's degraded compaction (and its loop-guard warnings) must reach the
   // operator, not die on a bus nobody renders. Findings are rare operator-facing warnings —

@@ -126,7 +126,7 @@ test('initialize advertises protocol v1, durable loading, modes, and the version
     agentCapabilities: {
       loadSession: true,
       promptCapabilities: { image: false, audio: false, embeddedContext: false },
-      sessionCapabilities: { close: {} },
+      sessionCapabilities: { close: {}, list: {} },
       _meta: { shadowWorkExtension: 1 },
     },
     authMethods: [],
@@ -143,7 +143,7 @@ test('unknown method → -32601', async () => {
   await h.close();
 });
 
-test('authenticate remains unsupported while invalid load/mode/model requests are typed errors', async () => {
+test('authenticate succeeds as a no-op while invalid load/mode/model requests are typed errors', async () => {
   const h = makeHarness(scripted(() => {}));
   const ids: number[] = [];
   ids.push(await h.rpc('authenticate', { methodId: 'x' }));
@@ -151,7 +151,7 @@ test('authenticate remains unsupported while invalid load/mode/model requests ar
   ids.push(await h.rpc('session/set_mode', { sessionId: 'x', modeId: 'm' }));
   ids.push(await h.rpc('session/set_model', { sessionId: 'x', modelId: 'm' }));
   await until(() => ids.every((i) => Boolean(h.responseFor(i))));
-  assert.equal(h.responseFor(ids[0]!)!.error.code, -32601);
+  assert.equal(h.responseFor(ids[0]!)!.error, undefined, 'authenticate is accepted (Shadow resolves its own credentials)');
   for (const i of ids.slice(1)) assert.equal(h.responseFor(i)!.error.code, -32602);
   await h.close();
 });
@@ -541,6 +541,15 @@ test('tool approvals make a full round-trip through session/request_permission',
   await until(() => Boolean(h.responseFor(promptId)));
   assert.deepEqual(h.responseFor(promptId)!.result, { stopReason: 'end_turn' });
   assert.deepEqual(decisions, ['"approve"']);
+  await h.close();
+});
+
+test('registry failures produce an ACP error instead of a successful empty turn', async () => {
+  const h = makeHarness(async () => { throw new Error('session was continued elsewhere'); });
+  const created = await h.server.handleRequest('session/new', { cwd: ALLOWED }) as { sessionId: string };
+  await assert.rejects(h.server.handleRequest('session/prompt', {
+    sessionId: created.sessionId, prompt: [{ type: 'text', text: 'hello' }],
+  }), /session was continued elsewhere/);
   await h.close();
 });
 

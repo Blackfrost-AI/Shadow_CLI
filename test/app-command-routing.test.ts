@@ -91,6 +91,8 @@ function harness(workspaceRoot: string, rules: PermissionRule[] = [], options: H
     modelChecking: false,
     autonomy: 'manual',
     current: { provider: cfg.provider, model: cfg.model },
+    provider: { name: cfg.provider },
+    effort: cfg.effort,
     contextPct: 0,
     costUSD: 0,
     sessionInputTokens: 0,
@@ -327,7 +329,7 @@ test('pi doctor runs local diagnostics without contacting a provider', (t) => {
   assert.match(h.text(), /sandbox-policy:/);
 });
 
-test('shadow keybindings are listed and retired Ink commands are unknown', (t) => {
+test('shadow keybindings are listed and /vim, /statusline, /table resolve', (t) => {
   const teams: string[] = [];
   const h = harness(workspace(t, false).cwd, [], { state: { doTeam: (arg: string) => teams.push(arg) } });
   h.app.runSlash('/keybindings show');
@@ -338,8 +340,8 @@ test('shadow keybindings are listed and retired Ink commands are unknown', (t) =
   assert.match(text, /Shift\+Tab\s+toggle plan mode/);
   assert.match(text, /Ctrl\+V\s+paste clipboard image/);
   assert.doesNotMatch(text, /Ink-only/);
-  assert.match(text, /Unknown command: \/vim/);
-  assert.match(text, /Unknown command: \/statusline/);
+  assert.match(text, /Vim modal editing/i);
+  assert.match(text, /Status line set: echo unsafe/);
   assert.match(text, /Shadow collaboration uses \/team and \/consult/);
   assert.deepEqual(teams, [''], '/table routes to the collaboration preset picker');
 

@@ -24,6 +24,35 @@ test('parseAcpArgs: --help / -h', () => {
   assert.deepEqual(parseAcpArgs(['-h']), { addProjects: [], help: true });
 });
 
+test('model refresh is an explicit single-preset action independent of RPC and project changes', () => {
+  assert.deepEqual(parseAcpArgs(['--refresh-models', 'Studio Mac']), {
+    addProjects: [], help: false, refreshModels: 'Studio Mac',
+  });
+  assert.equal(parseAcpArgs(['--refresh-models=My endpoint']).refreshModels, 'My endpoint');
+  assert.throws(() => parseAcpArgs(['--refresh-models']), /one <preset>/);
+  assert.throws(() => parseAcpArgs(['--refresh-models=a', '--refresh-models=b']), /one <preset>/);
+  assert.throws(() => parseAcpArgs(['--refresh-models=a', '--probe']), /own/);
+  assert.throws(() => parseAcpArgs(['--refresh-models=a', '--add-project=/tmp']), /own/);
+});
+
+test('manual mode and a metadata-only probe do not implicitly add any project', () => {
+  assert.deepEqual(parseAcpArgs(['--manual', '--probe']), {
+    addProjects: [], help: false, manual: true, probe: true,
+  });
+  assert.throws(() => parseAcpArgs(['--probe', '--add-project', '/tmp']), /cannot add/);
+});
+
+test('Flakes are opt-in Manual sessions with separate trust and discovery commands', () => {
+  assert.deepEqual(parseAcpArgs(['--manual', '--flake', '--probe']), {
+    addProjects: [], help: false, manual: true, flake: true, probe: true,
+  });
+  assert.equal(parseAcpArgs(['--flake', '--manual']).flake, true);
+  assert.throws(() => parseAcpArgs(['--flake']), /--manual/);
+  assert.throws(() => parseAcpArgs(['--manual', '--flake', '--add-project', '/tmp']), /separately/);
+  assert.throws(() => parseAcpArgs(['--manual', '--flake', '--refresh-models', 'A']), /separately/);
+  assert.throws(() => parseAcpArgs(['--add-project', '--flake']), /separately/);
+});
+
 test('parseAcpArgs: unknown flags and a missing path throw loudly', () => {
   assert.throws(() => parseAcpArgs(['--add-projct', '/a']), /unknown argument/);
   assert.throws(() => parseAcpArgs(['--add-project']), /needs a <path>/);

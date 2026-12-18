@@ -91,6 +91,10 @@ export interface WebSession {
   readonly displayPath: string;
   /** Existing transcript to hydrate on first build (ACP session/load only). */
   readonly resumeSessionPath?: string;
+  /** WP-06: ACP client-supplied extra workspace roots (validated at session/new). */
+  readonly additionalDirectories?: readonly string[];
+  /** WP-06: ACP client-supplied MCP servers (validated at session/new, merged into boot config). */
+  readonly extraMcpServers?: Readonly<Record<string, unknown>>;
 
   readonly bus: EventBus;
   readonly stream: SessionStream;
@@ -170,6 +174,9 @@ export interface CreateSessionSpec {
   origin?: 'web' | 'acp';
   id?: string;
   resumeSessionPath?: string;
+  /** WP-06: ACP client-supplied extra roots and MCP servers (validated by the caller). */
+  additionalDirectories?: string[];
+  mcpServers?: Record<string, unknown>;
 }
 
 /** Injected so the registry is unit-testable with no credentials, MCP or model server. */
@@ -212,8 +219,8 @@ export interface SessionRegistry {
   decide(id: string, approvalId: string, decision: ApprovalDecision): boolean;
   /** Change a browser-created session's autonomy (the composer's access pill). */
   setAutonomy(id: string, level: AutonomyLevel): boolean;
-  /** Change the configured model before the lazy agent is built. */
-  setModel(id: string, model: string): boolean;
+  /** Select before lazy build, or record the completed activation of an idle ACP agent. */
+  setModel(id: string, model: string, activatedAgent?: AgentSession): boolean;
   interrupt(id: string): boolean;
   remove(id: string): Promise<boolean>;
   each(fn: (s: WebSession) => void): void;
@@ -251,6 +258,8 @@ export function createSessionRegistry(deps: {
     autonomy: () => AutonomyLevel;
     getAbort?: () => AbortController | null;
     resumeSessionPath?: string;
+    additionalDirectories?: readonly string[];
+    extraMcpServers?: Record<string, unknown>;
   }): WebSessionInternal {
     const workCenter = new WorkCenter();
     workCenter.subscribe(init.bus);
@@ -294,6 +303,8 @@ export function createSessionRegistry(deps: {
       title: init.title,
       displayPath: init.displayPath,
       resumeSessionPath: init.resumeSessionPath,
+      additionalDirectories: init.additionalDirectories,
+      extraMcpServers: init.extraMcpServers,
       bus: init.bus,
       stream,
       workCenter,
@@ -536,6 +547,8 @@ export function createSessionRegistry(deps: {
         model: () => model,
         autonomy: () => autonomy,
         resumeSessionPath: spec.resumeSessionPath,
+        additionalDirectories: spec.additionalDirectories,
+        extraMcpServers: spec.mcpServers,
       });
       s.setAutonomy = (level) => {
         autonomy = level;
@@ -602,9 +615,10 @@ export function createSessionRegistry(deps: {
       return true;
     },
 
-    setModel(id: string, model: string): boolean {
+    setModel(id: string, model: string, activatedAgent?: AgentSession): boolean {
       const s = sessions.get(id);
-      if (!s || !s.canPrompt || !s.setModel || s.agent || s.building || s.status === 'running' || s.status === 'queued') return false;
+      if (!s || !s.canPrompt || !s.setModel || !['idle', 'error'].includes(s.status)) return false;
+      if (activatedAgent ? s.origin !== 'acp' || s.agent !== activatedAgent : s.agent || s.building) return false;
       s.setModel(model);
       return true;
     },

@@ -267,3 +267,36 @@ test('search cannot reveal a denied tool', async () => {
   assert.deepEqual(reg.listRevealed(), []);
   assert.ok(!reg.toSchemas().some((s) => s.name === 'sample_run'));
 });
+
+test('schema-in-result discovery returns schemas without promoting declarations', async () => {
+  const reg = searchRegistry();
+  const search = makeToolSearch(reg, { mode: 'schema-in-result' });
+  reg.register(search);
+  const before = reg.toSchemas();
+  const revision = reg.revision();
+
+  const result = await search.run(
+    { query: 'detonate' },
+    { workspaceRoot: process.cwd(), signal: new AbortController().signal, log: () => {}, dryRun: false } as never,
+  );
+
+  assert.equal(result.ok, true);
+  assert.equal(result.data?.schemas[0]?.name, 'sample_run');
+  assert.deepEqual(reg.toSchemas(), before, 'schema-in-result must not mutate native tools[]');
+  assert.equal(reg.revision(), revision, 'discovery without promotion has no registry revision');
+  assert.deepEqual(reg.listRevealed(), []);
+  assert.match(result.summary, /deferred_invoke/i);
+  assert.doesNotMatch(result.summary, /loaded .*active tool list/i);
+});
+
+test('legacy discovery keeps capped native promotion', async () => {
+  const reg = searchRegistry();
+  const search = makeToolSearch(reg, { mode: 'legacy' });
+  reg.register(search);
+  await search.run(
+    { query: 'detonate' },
+    { workspaceRoot: process.cwd(), signal: new AbortController().signal, log: () => {}, dryRun: false } as never,
+  );
+  assert.deepEqual(reg.listRevealed(), ['sample_run']);
+  assert.ok(reg.toSchemas().some((schema) => schema.name === 'sample_run'));
+});

@@ -31,7 +31,9 @@ test('pins remain verbatim across successful and failed compaction, overflow, sn
   const ctx = context(); ctx.pinSource(source);
   for (let i = 0; i < 12; i++) ctx.append({ role: i % 2 ? 'user' : 'assistant', content: [{ type: 'text', text: `filler ${i}` }] });
   const originalPin = structuredClone(ctx.requestMessages()[0]);
-  assert.equal(await ctx.maybeSummarize(new MockProvider([[{ type: 'text', delta: 'NEXT STEP — inspect the fixture.' }]]), 'mock', true), 'summarized');
+  assert.equal(await ctx.maybeSummarize(new MockProvider([[
+    { type: 'text', delta: 'NEXT STEP — inspect the fixture.' }, { type: 'done', stopReason: 'end_turn' },
+  ]]), 'mock', true), 'summarized');
   assert.deepEqual(ctx.requestMessages()[0], originalPin);
   assert.ok(!JSON.stringify(ctx.messages()).includes('PINNED_EXACT_SENTINEL'), 'pins do not become lossy summary or harvested instructions');
   ctx.append({ role: 'assistant', content: [{ type: 'tool_use', id: 'old', name: 'read_file', input: { path: 'old.ts' } }] });

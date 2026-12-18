@@ -53,16 +53,12 @@ function records(path: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-test('the terminal command catalog advertises implemented Shadow commands and omits retired Ink commands', () => {
+test('the terminal command catalog advertises implemented Shadow commands including /vim and /statusline', () => {
   const pi = terminalCommandsFor('pi');
   const names = pi.map((command) => command.name);
 
-  for (const required of ['/fork', '/provider', '/local', '/mcp', '/plugins', '/table', '/team', '/consult', '/image']) {
+  for (const required of ['/fork', '/provider', '/local', '/mcp', '/plugins', '/table', '/team', '/consult', '/image', '/vim', '/statusline']) {
     assert.ok(names.includes(required), `${required} is advertised by the Shadow command catalog`);
-  }
-  for (const retired of ['/vim', '/statusline']) {
-    assert.ok(!names.includes(retired), `${retired} is omitted from autocomplete/help`);
-    assert.equal(TERMINAL_COMMANDS.find((command) => command.name === retired), undefined, `${retired} was removed with the legacy Ink shell`);
   }
   assert.equal(new Set(names).size, names.length, 'Shadow advertises each command once');
   assert.ok(pi.every((command) => command.renderers.pi.handler), 'every advertised row has a handler');

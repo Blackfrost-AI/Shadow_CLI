@@ -86,8 +86,18 @@ test('pi advertises the daily command surface and collaboration commands', () =>
     '/consult',
   ];
   for (const name of expected) assert.ok(piNames.has(name), `${name} must be reachable in Shadow`);
-  for (const retired of ['/vim', '/statusline']) {
-    assert.equal(findTerminalCommand(retired), undefined, `${retired} retired with Ink`);
+  for (const restored of ['/vim', '/statusline']) {
+    assert.ok(findTerminalCommand(restored), `${restored} must remain a real Shadow command`);
+  }
+});
+
+test('every arg-completion key resolves to a catalogued pi handler', async () => {
+  const { SHARED_ARG_COMPLETIONS } = await import('../src/tui/slashCatalog.js');
+  const handlers = new Set(
+    terminalCommandsFor('pi').map((command) => `/${command.renderers.pi.handler!}`),
+  );
+  for (const key of Object.keys(SHARED_ARG_COMPLETIONS)) {
+    assert.ok(handlers.has(key), `completion key ${key} has no catalogued pi handler`);
   }
 });
 

@@ -1,12 +1,14 @@
 import type { ToolCall } from '../provider/provider.js';
+import { evaluatePolicy, type PolicyRule } from './policy.js';
 
 export type PermissionAction = 'deny' | 'ask' | 'allow';
 
-export interface PermissionRule {
-  tool: string;
-  pattern?: string;
-  action: PermissionAction;
-}
+/**
+ * A permission rule. The required core is the v1 shape (`tool`, `action`, optional operative-field
+ * `pattern`); the optional fields are the v2 policy-engine matchers/tiers (WP-03) — see
+ * `src/safety/policy.ts`. Existing configs keep v1 semantics unchanged.
+ */
+export type PermissionRule = PolicyRule;
 
 /**
  * The ONE field a rule's pattern is tested against, per tool. Matching the whole serialized input
@@ -75,6 +77,36 @@ export function isValidRulePattern(pattern: string, action: PermissionAction): b
  * Evaluating deny first makes a restriction you just typed actually take effect.
  */
 export function resolvePermissionRule(
+  call: ToolCall,
+  preview: string,
+  rules: PermissionRule[],
+  ctx: { autonomy?: string; subagent?: string } = {},
+): PermissionAction | null {
+  // WP-03 v2 policy engine: any rule that carries a v2 field (tier, a narrowing matcher, modes or
+  // subagent scope) is evaluated by the ordered tier algebra. Pure-v1 rule sets keep the exact v1
+  // path below (deny → ask → allow; no behavioral drift for existing configs).
+  if (rules.some(isV2Rule)) {
+    const d = evaluatePolicy(rules, call, { autonomy: ctx.autonomy ?? 'full', subagent: ctx.subagent });
+    return d ? d.action : null;
+  }
+  return resolvePermissionRuleV1(call, preview, rules);
+}
+
+function isV2Rule(rule: PermissionRule): boolean {
+  return (
+    rule.tier !== undefined ||
+    rule.commandPrefix !== undefined ||
+    rule.commandRegex !== undefined ||
+    rule.pathGlob !== undefined ||
+    rule.urlDomain !== undefined ||
+    rule.mcpName !== undefined ||
+    (rule.modes !== undefined && rule.modes.length > 0) ||
+    rule.subagent !== undefined ||
+    rule.denyMessage !== undefined
+  );
+}
+
+function resolvePermissionRuleV1(
   call: ToolCall,
   preview: string,
   rules: PermissionRule[],

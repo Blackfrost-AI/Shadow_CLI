@@ -26,17 +26,45 @@ function statePath(): string {
   return join(GLOBAL_DIR, 'update-check.json');
 }
 
-/** `a` newer than `b` for dotted versions (2.5.10 > 2.5.9). A pure numeric-tuple compare; if either
- *  carries a non-numeric pre-release segment we fall back to a string compare rather than guess. */
+/**
+ * `a` newer than `b`. SemVer precedence: dotted numeric core (2.5.10 > 2.5.9), then build metadata
+ * ignored, and a pre-release suffix (`-dev.3`, `-rc.1`) sorts BEFORE the same core without one
+ * (1.0.0-rc.1 < 1.0.0). Pre-release identifiers compare numerically where both are numeric, else
+ * lexically. Falls back to a lexical compare for anything that is not a SemVer-ish string.
+ */
 export function versionGreater(a: string, b: string): boolean {
-  const seg = (v: string): number[] => v.split(/[.\-+]/).map((x) => (/^\d+$/.test(x) ? parseInt(x, 10) : NaN));
-  const pa = seg(a);
-  const pb = seg(b);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const x = pa[i] ?? 0;
-    const y = pb[i] ?? 0;
-    if (Number.isNaN(x) || Number.isNaN(y)) return a > b; // odd suffix → lexical fallback
+  const parse = (v: string): { core: number[]; pre: string | null } | null => {
+    const m = /^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v.trim());
+    if (!m) return null;
+    return { core: m[1]!.split('.').map((n) => parseInt(n, 10)), pre: m[2] ?? null };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return a > b; // odd suffix → lexical fallback
+  for (let i = 0; i < Math.max(pa.core.length, pb.core.length); i++) {
+    const x = pa.core[i] ?? 0;
+    const y = pb.core[i] ?? 0;
     if (x !== y) return x > y;
+  }
+  // Same numeric core: a release outranks any pre-release of that core.
+  if (pa.pre === null && pb.pre === null) return false;
+  if (pa.pre === null) return true;
+  if (pb.pre === null) return false;
+  const as = pa.pre.split('.');
+  const bs = pb.pre.split('.');
+  for (let i = 0; i < Math.max(as.length, bs.length); i++) {
+    const x = as[i];
+    const y = bs[i];
+    if (x === undefined) return false; // shorter pre-release sorts first
+    if (y === undefined) return true;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      const d = parseInt(x, 10) - parseInt(y, 10);
+      if (d !== 0) return d > 0;
+    } else if (x !== y) {
+      return x > y;
+    }
   }
   return false;
 }

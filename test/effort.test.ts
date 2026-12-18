@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   EFFORT_LEVELS,
+  clampEffortToScale,
   cycleEffort,
   effortDescription,
   effortDirective,
@@ -52,4 +53,21 @@ test('effortDirective is model-agnostic: names the level, explains the style, an
 
 test('effortDirective differs across levels', () => {
   assert.notEqual(effortDirective('low'), effortDirective('max'));
+});
+
+test('effortDirective in plan mode suppresses execution phrasing and prevents deliberation loops', () => {
+  const d = effortDirective('max', { planMode: true });
+  assert.match(d, /Operating effort: max \(plan mode\)/);
+  assert.doesNotMatch(d, /verify relentlessly by execution/i);
+  assert.doesNotMatch(d, /leave nothing unexamined/i);
+  assert.match(d, /exit_plan_mode/);
+  assert.match(d, /do not deliberate in circles/i);
+});
+
+test('clampEffortToScale aligns prompt effort with declared capabilities.effortScale', () => {
+  assert.equal(clampEffortToScale('max', undefined), 'max');
+  assert.equal(clampEffortToScale('max', []), 'max');
+  assert.equal(clampEffortToScale('max', ['low', 'high']), 'high');
+  assert.equal(clampEffortToScale('medium', ['low', 'high']), 'high');
+  assert.equal(clampEffortToScale('low', ['low', 'high']), 'low');
 });

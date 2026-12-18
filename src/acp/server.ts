@@ -8,7 +8,9 @@
  * ACP v1 capabilities, persisted session loading, modes, and model options are advertised by
  * `initialize`; Shadow's versioned `_shadow/work/*` extension exposes Work Center state.
  */
-import { basename } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
+import { displayedUserRequest, findAcpSession, listAcpSessions, rememberAcpModel } from './history.js';
+import { acpModelChoices, safeModelText, type AcpModelChoice } from './modelCatalog.js';
 import { RpcFailure } from './jsonrpc.js';
 import { mapEventToUpdate } from './events.js';
 import { AcpPermissionGate, type PermissionAsk } from './gate.js';
@@ -22,6 +24,7 @@ import {
   M_INITIALIZE,
   M_SESSION_CANCEL,
   M_SESSION_CLOSE,
+  M_SESSION_LIST,
   M_SESSION_LOAD,
   M_SESSION_NEW,
   M_SESSION_PROMPT,
@@ -41,11 +44,12 @@ import {
 import type { StopReasonExt } from '../agent/events.js';
 import type { ApprovalGate } from '../agent/approval.js';
 import { AUTONOMY_LEVELS, type AutonomyLevel } from '../safety/permissions.js';
-import { redact } from '../util/redact.js';
+import { redact, redactString } from '../util/redact.js';
+import { stripAnsi } from '../util/lc.js';
 import { resolveJail as defaultResolveJail } from '../web/projects.js';
 import type { JailCapability, SessionRegistry, WebSession } from '../web/registry.js';
-import { loadConfig } from '../config.js';
-import { SessionLog } from '../state/session.js';
+import { loadConfig, type ShadowConfig } from '../config.js';
+import { GLOBAL_DIR } from '../state/globalStore.js';
 import { resumeSession } from '../state/resume.js';
 import { readLatestWorkCenterSnapshot } from '../state/workCenterPersistence.js';
 
@@ -65,6 +69,13 @@ export function toAcpStopReason(reason: StopReasonExt): string {
 
 export interface AcpServerDeps {
   registry: SessionRegistry;
+  /** Match the builder's immutable startup catalog exactly. */
+  bootConfig?: Pick<ShadowConfig, 'model' | 'models' | 'provider' | 'baseUrl' | 'lastModel'>;
+  catalog?: AcpModelChoice[];
+  reloadCatalog?: () => AcpModelChoice[];
+  initialMode?: AutonomyLevel;
+  /** A disposable settings probe can never open a project, load a log or run a turn. */
+  probe?: boolean;
   /** Trust boundary for session/new. Injectable so tests skip the global allowlist. */
   resolveJail?: (root: string) => JailCapability;
   version: string;
@@ -87,9 +98,70 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
   const resolve = deps.resolveJail ?? defaultResolveJail;
   /** One session bus subscription per created session; removed on close(). */
   const subscriptions = new Map<string, () => void>();
+  const switching = new Map<string, AbortController>();
+  let catalog = deps.catalog;
+  const choicesFor = (cwd: string) => catalog ?? acpModelChoices((deps.bootConfig ?? loadConfig(cwd)).models);
 
   const unsupported = (method: string, why: string): RpcFailure =>
     new RpcFailure(E_METHOD_NOT_FOUND, `${method}: not supported — ${why}`);
+
+  /** WP-06: validate client-supplied MCP servers (ACP McpServer[] shape) into the config map. */
+  function parseClientMcpServers(raw: unknown): Record<string, unknown> | undefined {
+    if (raw == null) return undefined;
+    if (!Array.isArray(raw)) throw new RpcFailure(E_INVALID_PARAMS, 'mcpServers must be an array');
+    const out: Record<string, unknown> = {};
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') throw new RpcFailure(E_INVALID_PARAMS, 'invalid mcpServers entry');
+      const e = item as Record<string, unknown>;
+      const name = e.name;
+      if (typeof name !== 'string' || !name.trim()) throw new RpcFailure(E_INVALID_PARAMS, 'mcpServers entry requires a name');
+      const cfg: Record<string, unknown> = {};
+      if (typeof e.command === 'string' && e.command) cfg.command = e.command;
+      if (Array.isArray(e.args)) cfg.args = e.args.filter((v): v is string => typeof v === 'string');
+      if (Array.isArray(e.env)) {
+        const env: Record<string, string> = {};
+        for (const kv of e.env) {
+          if (kv && typeof kv === 'object' && typeof (kv as { name?: unknown }).name === 'string') {
+            env[(kv as { name: string }).name] = String((kv as { value?: unknown }).value ?? '');
+          }
+        }
+        cfg.env = env;
+      } else if (e.env && typeof e.env === 'object') {
+        cfg.env = e.env;
+      }
+      if (typeof e.url === 'string' && e.url) cfg.url = e.url;
+      if (Array.isArray(e.headers)) {
+        const headers: Record<string, string> = {};
+        for (const kv of e.headers) {
+          if (kv && typeof kv === 'object' && typeof (kv as { name?: unknown }).name === 'string') {
+            headers[(kv as { name: string }).name] = String((kv as { value?: unknown }).value ?? '');
+          }
+        }
+        cfg.headers = headers;
+      } else if (e.headers && typeof e.headers === 'object') {
+        cfg.headers = e.headers;
+      }
+      if (!cfg.command && !cfg.url) {
+        throw new RpcFailure(E_INVALID_PARAMS, `mcpServers entry "${name}" requires a command or url`);
+      }
+      out[name.trim()] = cfg;
+    }
+    return out;
+  }
+
+  /** WP-06: validate client-supplied extra workspace roots (absolute paths only). */
+  function parseAdditionalDirectories(raw: unknown): string[] | undefined {
+    if (raw == null) return undefined;
+    if (!Array.isArray(raw)) throw new RpcFailure(E_INVALID_PARAMS, 'additionalDirectories must be an array');
+    const dirs: string[] = [];
+    for (const d of raw) {
+      if (typeof d !== 'string' || !isAbsolute(d)) {
+        throw new RpcFailure(E_INVALID_PARAMS, 'additionalDirectories entries must be absolute paths');
+      }
+      dirs.push(d);
+    }
+    return dirs;
+  }
 
   const modeState = (session: WebSession) => ({
     currentModeId: session.autonomy(),
@@ -102,20 +174,23 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
   });
 
   const modelOptions = (session: WebSession) => {
-    const cfg = loadConfig(session.displayPath);
-    const models = cfg.models ?? [];
+    const cfg = deps.bootConfig ?? loadConfig(session.displayPath);
+    const models = choicesFor(session.displayPath);
     if (!models.length) return [];
+    const matching = models.filter(({ entry }) => entry.provider === cfg.provider && entry.model === cfg.model
+      && entry.baseUrl === cfg.baseUrl);
     const current = session.model()
-      || models.find((entry) => entry.provider === cfg.provider && entry.model === cfg.model)?.label
-      || cfg.model;
+      || matching.find(({ option }) => option.value === cfg.lastModel)?.option.value
+      || (matching.length === 1 ? matching[0]?.option.value : undefined)
+      || (safeModelText(cfg.model) ? cfg.model : 'unavailable');
     return [{
       id: 'model',
       name: 'Model',
-      description: 'Model preset for this session (change before the first prompt).',
+      description: 'Model and endpoint for this session.',
       category: 'model',
       type: 'select',
       currentValue: current,
-      options: models.map((entry) => ({ value: entry.label, name: entry.label || entry.model })),
+      options: models.map(({ option }) => option),
     }];
   };
 
@@ -128,9 +203,11 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
   function sessionNew(params: unknown): Record<string, unknown> {
     const p = (params ?? {}) as SessionNewParams;
     const cwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd : process.cwd();
+    const extraMcpServers = parseClientMcpServers(p.mcpServers);
+    const additionalDirectories = parseAdditionalDirectories(p.additionalDirectories);
     let jail: JailCapability;
     try {
-      jail = resolve(cwd);
+      jail = deps.probe ? { workspaceRoot: GLOBAL_DIR, additionalRoots: [] } : resolve(cwd);
     } catch (err) {
       throw new RpcFailure(
         E_INVALID_PARAMS,
@@ -146,7 +223,9 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
         // ACP adapter decision: auto-edit with the ACP permission gate — what reaches the gate is
         // editor-mediated (strictly more than the web console's deny-only gate); the
         // fail-closed floor and the denylist force-confirm are unchanged.
-        autonomy: 'auto-edit',
+        autonomy: deps.initialMode ?? 'auto-edit',
+        additionalDirectories,
+        mcpServers: extraMcpServers,
       });
     } catch (err) {
       throw new RpcFailure(E_INTERNAL, err instanceof Error ? err.message : String(err));
@@ -164,35 +243,46 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
     return sessionResponse(session);
   }
 
+  function sessionList(params: unknown): Record<string, unknown> {
+    const p = (params ?? {}) as { cwd?: unknown; cursor?: unknown };
+    if (p.cwd != null && (typeof p.cwd !== 'string' || !isAbsolute(p.cwd))) {
+      throw new RpcFailure(E_INVALID_PARAMS, 'cwd must be an absolute path');
+    }
+    if (p.cursor != null && typeof p.cursor !== 'string') throw new RpcFailure(E_INVALID_PARAMS, 'invalid cursor');
+    try {
+      const jail = resolve(p.cwd ?? process.cwd());
+      return listAcpSessions(jail.workspaceRoot, p.cursor ?? undefined);
+    } catch (err) {
+      throw new RpcFailure(E_INVALID_PARAMS, err instanceof Error ? err.message : String(err));
+    }
+  }
+
   function sessionLoad(params: unknown): Record<string, unknown> {
     const p = (params ?? {}) as { sessionId?: unknown; cwd?: unknown; mcpServers?: unknown; additionalDirectories?: unknown };
     if (typeof p.sessionId !== 'string' || !p.sessionId) throw new RpcFailure(E_INVALID_PARAMS, 'sessionId is required');
     const cwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd : process.cwd();
-    if (Array.isArray(p.mcpServers) && p.mcpServers.length) {
-      throw new RpcFailure(E_INVALID_PARAMS, 'client-supplied MCP servers are not accepted; configure trusted MCP servers in Shadow');
-    }
-    if (Array.isArray(p.additionalDirectories) && p.additionalDirectories.length) {
-      throw new RpcFailure(E_INVALID_PARAMS, 'additionalDirectories are not supported by this adapter');
-    }
+    const extraMcpServers = parseClientMcpServers(p.mcpServers);
+    const additionalDirectories = parseAdditionalDirectories(p.additionalDirectories);
     let jail: JailCapability;
     try { jail = resolve(cwd); } catch (err) {
       throw new RpcFailure(E_INVALID_PARAMS, err instanceof Error ? err.message : String(err));
     }
-    const path = SessionLog.list(jail.workspaceRoot).find((candidate) => {
-      const id = SessionLog.sessionIdFromPath(candidate);
-      return id === p.sessionId || id.endsWith(p.sessionId as string) || candidate === p.sessionId;
-    });
-    if (!path) throw new RpcFailure(E_INVALID_PARAMS, `unknown persisted session: ${p.sessionId}`);
-    const storedId = SessionLog.sessionIdFromPath(path);
+    const saved = findAcpSession(jail.workspaceRoot, p.sessionId);
+    if (!saved) throw new RpcFailure(E_INVALID_PARAMS, `unknown persisted session: ${p.sessionId}`);
+    const { path, preset } = saved;
+    const models = choicesFor(jail.workspaceRoot);
     let session: WebSession;
     try {
       session = deps.registry.create({
-        id: storedId,
+        id: p.sessionId,
+        model: models.find(({ option }) => option.value === preset)?.option.value,
         projectRoot: jail.workspaceRoot,
         title: basename(jail.workspaceRoot),
         origin: 'acp',
-        autonomy: 'auto-edit',
+        autonomy: deps.initialMode ?? 'auto-edit',
         resumeSessionPath: path,
+        additionalDirectories,
+        mcpServers: extraMcpServers,
       });
     } catch (err) {
       throw new RpcFailure(E_INTERNAL, err instanceof Error ? err.message : String(err));
@@ -202,16 +292,17 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
       if (update) deps.notify(M_SESSION_UPDATE, { sessionId: session.id, update: redact(update) });
     });
     subscriptions.set(session.id, off);
-    session.workCenter.restore(readLatestWorkCenterSnapshot(path));
     try {
       const cfg = loadConfig(jail.workspaceRoot);
-      const { context } = resumeSession(path, {
+      const { context, state } = resumeSession(path, {
         contextBudget: cfg.contextBudget,
         triggerRatio: cfg.summarizeTriggerRatio,
         keepLastTurns: cfg.keepLastTurns,
       });
+      session.workCenter.restore(state.workCenter ?? readLatestWorkCenterSnapshot(path));
       for (const message of context.messages()) {
-        const text = message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
+        const raw = message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
+        const text = saved.fromAcp && message.role === 'user' ? displayedUserRequest(raw) : raw;
         if (!text) continue;
         deps.notify(M_SESSION_UPDATE, {
           sessionId: session.id,
@@ -238,6 +329,7 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
     if (typeof id !== 'string' || !id) throw new RpcFailure(E_INVALID_PARAMS, 'sessionId is required');
     const session = deps.registry.get(id);
     if (!session) throw new RpcFailure(E_INVALID_PARAMS, `unknown session: ${id}`);
+    if (switching.has(id)) throw new RpcFailure(E_INVALID_PARAMS, 'model change in progress');
 
     // This ACP v1 adapter is TEXT-ONLY and says so in initialize
     // (image/audio/embeddedContext false). A non-text
@@ -264,8 +356,10 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
     // guarantees one on every path (normal stop, interrupt, build failure, turn throw).
     // Subscribe BEFORE submit so no path can finish between accept and listen.
     let offStop: (() => void) | undefined;
+    let turnError: string | undefined;
     const stopped = new Promise<StopReasonExt>((resolveStop) => {
       offStop = session.bus.on((e) => {
+        if (e.type === 'error') turnError = redactString(stripAnsi(e.message)).slice(0, 2048);
         if (e.type !== 'stop') return;
         offStop?.();
         resolveStop(e.reason);
@@ -278,11 +372,20 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
       throw new RpcFailure(accepted.code === 404 ? E_INVALID_PARAMS : E_INTERNAL, accepted.reason);
     }
     const reason = await stopped;
+    // A failed build or a lost writer lease must not look like a successful empty
+    // turn to a client that does not render thought chunks.
+    if (reason === 'provider_error' || reason === 'fatal_tool_error') {
+      throw new RpcFailure(E_INTERNAL, turnError || 'Shadow could not complete this turn (' + reason + ')');
+    }
     return { stopReason: toAcpStopReason(reason) };
   }
 
   return {
     async handleRequest(method: string, params: unknown): Promise<unknown> {
+      if (deps.probe && ![M_INITIALIZE, M_SESSION_NEW, M_SESSION_CLOSE, M_SESSION_SET_MODE,
+        M_SESSION_SET_MODEL, M_SESSION_SET_CONFIG_OPTION].includes(method)) {
+        throw unsupported(method, 'metadata-only probe');
+      }
       switch (method) {
         case M_INITIALIZE:
           return {
@@ -290,16 +393,21 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
             agentCapabilities: {
               loadSession: true,
               promptCapabilities: { image: false, audio: false, embeddedContext: false },
-              sessionCapabilities: { close: {} },
+              sessionCapabilities: { close: {}, list: {} },
               _meta: { shadowWorkExtension: 1 },
             },
             authMethods: [],
             agentInfo: { name: AGENT_NAME, version: deps.version },
           };
         case M_AUTHENTICATE:
-          throw unsupported(method, 'Shadow resolves credentials from its own vault/env, never from the editor');
+          // WP-06: authenticate is accepted as a no-op — Shadow resolves its own credentials from
+          // the vault/env and never receives them from the editor. A client calling it gets a
+          // successful (empty) result instead of a -32601 it would have to handle.
+          return {};
         case M_SESSION_NEW:
           return sessionNew(params);
+        case M_SESSION_LIST:
+          return sessionList(params);
         case M_SESSION_LOAD:
           return sessionLoad(params);
         case M_SESSION_PROMPT:
@@ -309,6 +417,7 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
             const id = (params as { sessionId?: unknown } | undefined)?.sessionId;
             if (typeof id !== 'string' || !id) throw new RpcFailure(E_INVALID_PARAMS, 'sessionId is required');
             const off = subscriptions.get(id);
+            switching.get(id)?.abort();
             off?.();
             subscriptions.delete(id);
             if (!(await deps.registry.remove(id))) throw new RpcFailure(E_INVALID_PARAMS, 'unknown session');
@@ -329,22 +438,59 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
             if (typeof p.sessionId !== 'string' || typeof p.modelId !== 'string') throw new RpcFailure(E_INVALID_PARAMS, 'sessionId and modelId are required');
             const session = deps.registry.get(p.sessionId);
             if (!session) throw new RpcFailure(E_INVALID_PARAMS, 'unknown session');
-            const models = loadConfig(session.displayPath).models ?? [];
+            if (switching.has(session.id) || !['idle', 'error'].includes(session.status)) {
+              throw new RpcFailure(E_INVALID_PARAMS, 'model can only change between turns');
+            }
+            let models = choicesFor(session.displayPath);
+            if (!models.some(m => m.option.value === p.modelId) && deps.reloadCatalog &&
+                /^shadow-model-[a-f0-9]{64}$/.test(p.modelId)) {
+              catalog = models = deps.reloadCatalog();
+            }
             // Standard config-option values are preset labels. Keep accepting the legacy raw
             // wire id when it names exactly one preset, then normalize to the label so duplicate
             // model ids on different endpoints never select the wrong credential/base URL.
-            const exact = models.find((entry) => entry.label === p.modelId);
-            const byWire = models.filter((entry) => entry.model === p.modelId);
+            const exact = models.find(({ option }) => option.value === p.modelId);
+            const byWire = models.filter(({ entry }) => entry.model === p.modelId);
             const selected = exact ?? (byWire.length === 1 ? byWire[0] : undefined);
             if (!selected) throw new RpcFailure(E_INVALID_PARAMS, 'unknown or ambiguous model preset');
-            if (!deps.registry.setModel(p.sessionId, selected.label)) throw new RpcFailure(E_INVALID_PARAMS, 'model can only change before the first prompt');
+            const { entry } = selected;
+            const agent = session.agent;
+            if (!agent) {
+              if (!deps.registry.setModel(session.id, entry.label)) throw new RpcFailure(E_INVALID_PARAMS, 'session unavailable');
+              return {};
+            }
+            if (session.model() === entry.label && agent.activeModelEntry?.label === entry.label) return {};
+            const controller = new AbortController();
+            switching.set(session.id, controller);
+            try {
+              resolve(session.displayPath);
+              const active = await agent.activateModel(entry, controller.signal);
+              controller.signal.throwIfAborted();
+              if (!deps.registry.setModel(session.id, entry.label, agent)) throw new Error('session unavailable');
+              agent.activeModelEntry = entry;
+              agent.provider = active.provider;
+              agent.wireModel = active.model;
+              agent.capabilityTarget = active.capabilityTarget;
+              agent.cfg.selfHosted = entry.selfHosted;
+              agent.cfg.lastModel = entry.label;
+            } catch {
+              throw new RpcFailure(E_INTERNAL, 'Could not activate the selected Shadow model. Check the preset in Shadow CLI.');
+            } finally { switching.delete(session.id); }
+            if (agent.sessionLog.persistent) {
+              try { rememberAcpModel(session.displayPath, session.id, agent.sessionLog.path, entry.label); }
+              catch { /* The next durable snapshot will retry the history update. */ }
+            }
             return {};
           }
         case M_SESSION_SET_CONFIG_OPTION:
           {
             const p = (params ?? {}) as { sessionId?: unknown; configId?: unknown; value?: unknown };
             if (p.configId !== 'model') throw new RpcFailure(E_INVALID_PARAMS, 'unknown configId');
-            return this.handleRequest(M_SESSION_SET_MODEL, { sessionId: p.sessionId, modelId: p.value });
+            if (typeof p.sessionId !== 'string') throw new RpcFailure(E_INVALID_PARAMS, 'sessionId is required');
+            await this.handleRequest(M_SESSION_SET_MODEL, { sessionId: p.sessionId, modelId: p.value });
+            const session = deps.registry.get(p.sessionId);
+            if (!session) throw new RpcFailure(E_INVALID_PARAMS, 'unknown session');
+            return { configOptions: modelOptions(session) };
           }
         case M_SHADOW_WORK_LIST:
           {
@@ -408,6 +554,7 @@ export function createAcpServer(deps: AcpServerDeps): AcpServer {
     },
 
     async close(): Promise<void> {
+      for (const controller of switching.values()) controller.abort();
       for (const off of subscriptions.values()) off();
       subscriptions.clear();
       await deps.registry.closeAll();

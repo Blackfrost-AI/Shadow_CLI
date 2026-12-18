@@ -76,7 +76,13 @@ export interface ImageBlock {
   data: string;
 }
 
-export type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock | ThinkingBlock | RedactedThinkingBlock | ImageBlock;
+export type ContentBlock =
+  | TextBlock
+  | ToolUseBlock
+  | ToolResultBlock
+  | ThinkingBlock
+  | RedactedThinkingBlock
+  | ImageBlock;
 
 /** Reasoning depth control. Maps to Anthropic `output_config.effort` on capable models. */
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -121,6 +127,8 @@ export interface Message {
    * legacy snapshots simply lack it (unmarked = legacy semantics).
    */
   synthetic?: boolean;
+  /** The loop guard intervened on this tool-result turn. Snapshot metadata only. */
+  loopGuard?: boolean;
 }
 
 export interface ToolCall {
@@ -140,8 +148,35 @@ export interface ToolSchema {
 
 export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'pause_turn' | 'refusal';
 
+export type CapSource =
+  | 'configured'
+  | 'profile'
+  | 'family'
+  | 'server-advertised'
+  | 'shrink-ladder'
+  | 'fallback'
+  | 'unknown';
+export type OutputCapField = 'max_tokens' | 'max_completion_tokens' | 'max_output_tokens';
+
+export interface OutputCapStep {
+  source: CapSource;
+  before: number;
+  after: number;
+}
+
+export interface OutputCapWireDiagnostic {
+  configuredOutputCap: number;
+  wireOutputCap?: number;
+  wireField?: OutputCapField;
+  capSource: CapSource;
+  capProvenance?: CapSource[];
+  capSteps?: OutputCapStep[];
+  retryReason?: string;
+}
+
 export type ProviderEvent =
   | ProviderDiagnosticEvent
+  | { type: 'output_cap_diagnostic'; data: OutputCapWireDiagnostic }
   | {
       /**
        * A user-visible one-shot notice about how this request was ACTUALLY shaped, e.g. an ultra
@@ -155,7 +190,9 @@ export type ProviderEvent =
       severity: 'info' | 'warn' | 'error';
     }
   | { type: 'text'; delta: string }
-  | { type: 'thinking'; delta: string } // streamed reasoning text (display)
+  // A single wire frame can carry both reasoning and other output. A breaker
+  // may stop on the first part before the parser can emit the rest.
+  | { type: 'thinking'; delta: string; mixedOutput?: true }
   | { type: 'reasoning_block'; text: string; field: 'reasoning_content' | 'reasoning' } // complete OpenAI-compat reasoning (echo-back)
   | { type: 'response_reasoning_item'; item: ResponsesReasoningItem }
   | { type: 'thinking_block'; thinking: string; signature: string } // complete block (echo-back)
@@ -168,10 +205,19 @@ export type ProviderEvent =
       outputTokens: number;
       cacheReadTokens?: number;
       cacheWriteTokens?: number;
+      /** Optional reasoning subset of outputTokens. Never add this to outputTokens. */
+      reasoningTokens?: number;
       /** Plan allowance usage has no per-token API dollar charge in Shadow. */
       billing?: 'subscription';
     }
-  | { type: 'error'; recoverable: boolean; code: string; message: string }
+  | {
+      type: 'error';
+      recoverable: boolean;
+      code: string;
+      message: string;
+      /** Only set by the local repetition detector. Remote error codes alone cannot opt into retry. */
+      loopChannel?: 'thinking' | 'text' | 'tool_args';
+    }
   | { type: 'done'; stopReason: StopReason };
 
 export interface CompletionRequest {
@@ -192,6 +238,8 @@ export interface CompletionRequest {
   systemVolatileSuffix?: string;
   messages: Message[];
   tools: ToolSchema[];
+  /** Registry projection revision, captured atomically with tools for prefix replay. */
+  registryRevision?: number;
   maxOutputTokens: number; // per-call OUTPUT cap (distinct from the budget ceiling)
   /** Optional sampling overrides; OpenAI-compatible adapters send them only to self-hosted endpoints. */
   temperature?: number;
@@ -217,7 +265,22 @@ export type ToolChoice =
   | { type: 'auto' | 'any' | 'none'; disableParallelToolUse?: boolean }
   | { type: 'tool'; name: string; disableParallelToolUse?: boolean };
 
+/** Non-credential settings bound at activation. An absent label denotes a
+ * direct target, including when an endpoint override detached the preset. */
+export interface ModelSelection {
+  wireModel: string;
+  label?: string;
+  fallback?: string;
+  temperature?: number;
+  topP?: number;
+  presencePenalty?: number;
+  repetitionPenalty?: number;
+  effortScale?: readonly Effort[];
+  vision?: boolean;
+}
+
 export interface Provider {
+  readonly selection?: ModelSelection;
   readonly name: string;
   /** Resolved endpoint base URL when configured (used by privacy-preserving fallback checks). */
   readonly baseUrl?: string;
@@ -236,7 +299,7 @@ export interface Provider {
   readonly allowAutomaticFallback?: boolean;
   send(req: CompletionRequest): AsyncIterable<ProviderEvent>;
   /** LOCAL, synchronous token estimate for budget + summarization (never a network call). */
-  estimateTokens(messages: Message[]): number;
+  estimateTokens(messages: Message[], model?: string): number;
   /**
    * Optional accurate count (for Anthropic this hits the count_tokens endpoint).
    * Falls back to estimate if not implemented. May be async and may incur a small cost.
@@ -264,19 +327,55 @@ export function toolUsesOf(blocks: ContentBlock[]): ToolUseBlock[] {
   return blocks.filter((b): b is ToolUseBlock => b.type === 'tool_use');
 }
 
+/** A tool result can carry images, status notices or repair text alongside the result. */
+export function isHumanTurn(message: Message): boolean {
+  return message.role === 'user' && !message.synthetic && !message.content.some((b) => b.type === 'tool_result');
+}
+
+export type ReasoningRoundtrip = 'turn' | 'last' | 'none';
+
+/** Select by message position so opaque continuation items remain attached to their own call. */
+export function selectReasoningReplay<T>(
+  messages: readonly Message[],
+  mode: ReasoningRoundtrip,
+  select: (message: Message) => T | undefined,
+  stopAt?: (message: Message) => boolean,
+): Map<number, T> {
+  const selected = new Map<number, T>();
+  if (mode === 'none') return selected;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (stopAt?.(message) || (mode === 'turn' && isHumanTurn(message))) break;
+    if (message.role !== 'assistant' || message.interrupted) continue;
+    const value = select(message);
+    if (value === undefined) continue;
+    selected.set(i, value);
+    if (mode === 'last') break;
+  }
+  return selected;
+}
+
 /** Rough char/4 heuristic used by the mock and as a fallback estimator.
  *  Real usage numbers from the provider (inputTokens in usage events) are preferred
  *  by Context for summarization decisions. This is only for the very first estimate
  *  or when no usage has been observed yet.
  */
 export function estimateTokensFromMessages(messages: Message[]): number {
-  let chars = 0;
+  return estimateTokensWithReplay(messages, undefined);
+}
+
+/** When a wire adapter selects its own reasoning, count only those characters. In particular,
+ * don't charge Chat Completions for Responses ciphertext or Anthropic thinking, and vice versa. */
+export function estimateTokensWithReplay(messages: Message[], replayChars: number | undefined): number {
+  let chars = replayChars ?? 0;
   for (const m of messages) {
-    if (m.providerReasoning) chars += m.providerReasoning.text.length;
-    if (m.responsesReasoning) chars += JSON.stringify(m.responsesReasoning.items).length;
+    if (replayChars === undefined) {
+      if (m.providerReasoning) chars += m.providerReasoning.text.length;
+      if (m.responsesReasoning) chars += JSON.stringify(m.responsesReasoning.items).length;
+    }
     for (const b of m.content) {
       if (b.type === 'text') chars += b.text.length;
-      else if (b.type === 'thinking') chars += b.thinking.length;
+      else if (b.type === 'thinking' && replayChars === undefined) chars += b.thinking.length;
       else if (b.type === 'tool_use') chars += b.name.length + JSON.stringify(b.input ?? {}).length;
       else if (b.type === 'tool_result') chars += (b.content ?? '').length;
       else if (b.type === 'image') chars += 4000; // ~1k tokens flat; real cost comes from usage events

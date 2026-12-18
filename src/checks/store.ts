@@ -26,12 +26,14 @@ export interface CheckRecord {
   version: 1; id: string; profileId: string; profileHash: string; command: string;
   status: CheckStatus; recordedAt: string; durationMs: number; exitCode: number | null;
   summary: string; stdout: string; stderr: string;
+  /** Git source fingerprint at execution time; undefined means unavailable, not unchanged. */
+  sourceHash?: string;
 }
 const checkRecordSchema = z.object({
   version: z.literal(1), id: z.string().uuid(), profileId: z.string().max(64), profileHash: z.string().regex(/^[a-f0-9]{64}$/),
   command: z.string().max(8000), status: z.enum(['passed', 'failed', 'not_run', 'blocked', 'cancelled']), recordedAt: z.string().datetime(),
   durationMs: z.number().finite().nonnegative(), exitCode: z.number().int().nullable(), summary: z.string().max(4000),
-  stdout: z.string().max(16_000), stderr: z.string().max(8000),
+  stdout: z.string().max(16_000), stderr: z.string().max(8000), sourceHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict().refine((record) => record.status !== 'passed' || record.exitCode === 0, 'Passed evidence needs exit code 0.');
 export interface CheckSelection { profile: CheckProfile; selected: boolean; status: CheckStatus; latest?: CheckRecord; }
 export function checkProfileHash(profile: CheckProfile): string {
@@ -82,7 +84,7 @@ export class ProjectCheckStore {
       return { profile, selected: this.selected.has(profile.id), status: latest && !this.invalidated.has(profile.id) ? latest.status : 'not_run', latest };
     });
   }
-  record(profile: CheckProfile, result: ToolResult, dryRun = false): CheckRecord {
+  record(profile: CheckProfile, result: ToolResult, dryRun = false, sourceHash?: string): CheckRecord {
     const data = result.data as Partial<RunShellData> | undefined;
     const code = result.error?.code;
     const status: CheckStatus = dryRun ? 'not_run' : data?.aborted || code === 'aborted' || code === 'cancelled' ? 'cancelled'
@@ -92,6 +94,7 @@ export class ProjectCheckStore {
       command: redactString(profile.command), status, recordedAt: new Date().toISOString(), durationMs: result.meta.durationMs,
       exitCode: typeof data?.exitCode === 'number' ? data.exitCode : null,
       summary: redactString(result.summary).slice(0, 4000), stdout: redactString(data?.stdout ?? '').slice(-16_000), stderr: redactString(data?.stderr ?? '').slice(-8000),
+      ...(sourceHash ? { sourceHash } : {}),
     };
     this.current.set(profile.id, record);
     this.invalidated.delete(profile.id);

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { resolveWithin } from '../safety/workspaceJail.js';
+import type { WorkerCompletion } from '../agent/workerCompletion.js';
 
 export type JobStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted';
 export type AcceptanceStatus = 'passed' | 'failed' | 'unverified';
@@ -24,6 +25,8 @@ export interface JobAttempt {
   startedAt: number; finishedAt?: number; status: JobStatus; stopReason?: string;
   answer?: string; artifactIds: string[]; retryOf?: string;
   usage?: { inputTokens: number; outputTokens: number; costUSD?: number; costConfidence: 'known' | 'unknown' };
+  /** Structured worker report. Worker claims here never replace lead-verified acceptance. */
+  completion?: WorkerCompletion;
 }
 export interface ProjectJob {
   id: string; parentId?: string; room: string; input: JobInput; createdAt: number; updatedAt: number;
@@ -186,11 +189,15 @@ export class JobStore {
       return this.save(job);
     });
   }
-  finishAttempt(id: string, token: string, result: { status: Exclude<JobStatus, 'pending' | 'running'>; stopReason?: string; answer?: string; artifactIds?: string[]; usage?: JobAttempt['usage'] }): ProjectJob {
+  /** Only asynchronous attempts have a recipient. Commit their notification together
+   * with the terminal status, so a crash before the live event cannot strand a result. */
+  finishAttempt(id: string, token: string, result: { status: Exclude<JobStatus, 'pending' | 'running'>; stopReason?: string; answer?: string; artifactIds?: string[]; usage?: JobAttempt['usage']; completion?: WorkerCompletion },
+    notification?: Omit<RoomMessage, 'id' | 'createdAt'>): ProjectJob {
     return this.transaction(() => {
       const job = this.require(id); const attempt = job.attempts.at(-1);
       if (!attempt || attempt.ownerToken !== token || job.status !== 'running') throw new Error('Job ownership changed; stale completion ignored');
       Object.assign(attempt, result, { artifactIds: result.artifactIds ?? attempt.artifactIds, finishedAt: Date.now(), heartbeatAt: Date.now() });
+      if (notification) this.insertMessage(notification);
       job.status = result.status; return this.save(job);
     });
   }
@@ -264,17 +271,18 @@ export class JobStore {
       : { profiles, reason: 'Insufficient comparable evidence: at least two profiles need five verified jobs each in this category with known, unmixed configuration versions.' };
   }
   postMessage(input: Omit<RoomMessage, 'id' | 'createdAt'>): RoomMessage {
-    return this.transaction(() => {
-      if (!input.room.trim() || !input.from.trim() || !input.body.trim()) throw new Error('Room, sender and body are required');
-      if (input.replyTo !== undefined) {
-        const parent = this.db.prepare('SELECT room FROM messages WHERE id=?').get(input.replyTo) as { room: string } | undefined;
-        if (!parent || parent.room !== input.room) throw new Error('Reply must refer to a message in the same room');
-      }
-      const createdAt = Date.now();
-      const result = this.db.prepare('INSERT INTO messages(room,sender,recipient,reply_to,body,created_at,job_id) VALUES(?,?,?,?,?,?,?)')
-        .run(input.room, input.from, input.to ?? null, input.replyTo ?? null, input.body.slice(0, 32_000), createdAt, input.jobId ?? null);
-      return { ...input, body: input.body.slice(0, 32_000), id: Number(result.lastInsertRowid), createdAt };
-    });
+    return this.transaction(() => this.insertMessage(input));
+  }
+  private insertMessage(input: Omit<RoomMessage, 'id' | 'createdAt'>): RoomMessage {
+    if (!input.room.trim() || !input.from.trim() || !input.body.trim()) throw new Error('Room, sender and body are required');
+    if (input.replyTo !== undefined) {
+      const parent = this.db.prepare('SELECT room FROM messages WHERE id=?').get(input.replyTo) as { room: string } | undefined;
+      if (!parent || parent.room !== input.room) throw new Error('Reply must refer to a message in the same room');
+    }
+    const createdAt = Date.now();
+    const result = this.db.prepare('INSERT INTO messages(room,sender,recipient,reply_to,body,created_at,job_id) VALUES(?,?,?,?,?,?,?)')
+      .run(input.room, input.from, input.to ?? null, input.replyTo ?? null, input.body.slice(0, 32_000), createdAt, input.jobId ?? null);
+    return { ...input, body: input.body.slice(0, 32_000), id: Number(result.lastInsertRowid), createdAt };
   }
   readMessages(room: string, reader: string, options: { unread?: boolean; limit?: number; after?: number } = {}): RoomMessage[] {
     const cursor = this.db.prepare('SELECT last_id FROM cursors WHERE room=? AND reader=?').get(room, reader) as { last_id: number } | undefined;

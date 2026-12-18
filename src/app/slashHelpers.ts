@@ -8,9 +8,11 @@ import type { AutocompleteItem, OverlayHandle, Terminal, TuiAltScreen } from '@e
 import { EFFORT_LEVELS, EFFORT_SUMMARIES } from '../agent/effort.js';
 import type { MissionSnapshot } from '../agent/mission.js';
 import type { TuiOpts } from '../tui/types.js';
-import type { Effort } from '../provider/provider.js';
+import type { Effort, Provider } from '../provider/provider.js';
 import { sandboxConfinement } from '../safety/sandbox.js';
-import { saveGlobalConfig } from '../state/globalStore.js';
+import { resolveBaseUrl, resolveEntryCredential, type ModelEntry, type ShadowConfig } from '../config.js';
+import { vaultExists } from '../auth/vault.js';
+import { saveGlobalConfig, vaultUnlocked } from '../state/globalStore.js';
 import { listResumableSessions } from '../state/resume.js';
 import type { RewindableTurn } from '../state/rewind.js';
 import type { OutputStyle } from '../agent/styles.js';
@@ -140,6 +142,7 @@ export function runShadowTheme(host: ThemeHost, arg: string): void {
 }
 
 export interface StatusHost {
+  provider: Provider;
   opts: TuiOpts;
   current: { provider: string; model: string };
   activeTarget: { baseUrl?: string; selfHosted: boolean };
@@ -154,6 +157,68 @@ export interface StatusHost {
   goal: string | null;
   planMode: boolean;
   pushLine: PushLine;
+}
+
+export function displayedPreset(
+  cfg: ShadowConfig, provider: Provider, current: StatusHost['current'],
+): ModelEntry | undefined {
+  const selected = provider.selection;
+  const matches = (entry: ModelEntry): boolean =>
+    entry.provider === current.provider && entry.model === cfg.model;
+  // A one-off endpoint override can explicitly detach a preset. Never mark
+  // another row active just because it happens to have the same wire ID.
+  if (selected) return cfg.models?.find((entry) => matches(entry) && entry.label === selected.label);
+  return cfg.models?.find((entry) => matches(entry) && entry.label === cfg.lastModel)
+    ?? cfg.models?.find((entry) => matches(entry) &&
+      resolveBaseUrl(entry.provider, entry.baseUrl) === (provider.baseUrl ?? cfg.baseUrl));
+}
+
+export function runShadowProvider(
+  cfg: ShadowConfig, provider: Provider, current: StatusHost['current'],
+  activeTarget: StatusHost['activeTarget'], pushLine: PushLine,
+): void {
+  const baseUrl = activeTarget.baseUrl;
+  const entry = displayedPreset(cfg, provider, current);
+  const credential = resolveEntryCredential(entry ?? { provider: current.provider }, {
+    vaultIsLocked: vaultExists() && !vaultUnlocked(),
+  });
+  const hasApiKey = credential.ok && Boolean(credential.apiKey);
+  const hasAuthToken = credential.ok && Boolean(credential.authToken);
+  const envName = current.provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
+  const source = !credential.ok
+    ? `model credential ${credential.reason}`
+    : credential.source === 'credRef'
+      ? `model vault slot: ${entry?.credRef}`
+      : credential.source === 'inline'
+        ? 'model-specific key'
+        : process.env[envName]
+          ? envName
+          : `shared provider slot: ${current.provider}`;
+  const authLines = current.provider === 'mock'
+    ? [
+      { text: 'auth: not required (mock provider)', dimColor: true },
+      { text: 'configured credential source: built-in mock provider', dimColor: true },
+    ]
+    : [
+      { text: `auth: api key ${hasApiKey ? 'present' : 'missing'} · bearer ${hasAuthToken ? 'present' : 'missing'}`, dimColor: true },
+      { text: approvalText(`configured credential source: ${source}`), dimColor: true },
+    ];
+  const total = cfg.models?.length ?? 0;
+  const disabled = cfg.models?.filter((candidate) => candidate.disabled).length ?? 0;
+  pushLine({
+    kind: 'system',
+    text: 'provider',
+    lines: [
+      { text: approvalText(`${current.provider}/${current.model}`), color: C.cyan },
+      { text: approvalText(`endpoint: ${baseUrl || '(provider default)'}`), dimColor: true },
+      ...(activeTarget.selfHosted
+        ? [{ text: `temperature: ${formatTemperature(provider.selection?.temperature ?? entry?.temperature ?? cfg.temperature)} · self-hosted sampling`, dimColor: true }]
+        : []),
+      ...authLines,
+      { text: `presets: ${total} configured${disabled ? ` · ${disabled} disabled` : ''}`, dimColor: true },
+      { text: 'Commands: /model list · /model add · /model use <label> · /model default <label>', dimColor: true },
+    ],
+  });
 }
 
 export function runShadowStatus(host: StatusHost): void {
@@ -194,7 +259,7 @@ export function runShadowStatus(host: StatusHost): void {
       { text: `autonomy   ${host.autonomy}${host.opts.bypass ? ' (yolo)' : ''} · style ${host.style}` },
       { text: `effort     ${host.effort}${host.opts.cfg.fastMode ? ' · fast mode on' : ''}`, dimColor: true },
       ...(host.activeTarget.selfHosted
-        ? [{ text: `temperature ${formatTemperature(host.opts.cfg.temperature)} · self-hosted only`, dimColor: true }]
+        ? [{ text: `temperature ${formatTemperature(host.provider.selection?.temperature ?? host.opts.cfg.temperature)} · self-hosted only`, dimColor: true }]
         : []),
       {
         text: `context    ${Math.round(host.contextPct * 100)}% of ${host.opts.cfg.contextBudget.toLocaleString()} · ${(host.sessionInputTokens + host.sessionOutputTokens).toLocaleString()} tokens`,
@@ -217,6 +282,7 @@ export interface CommandSpecHost {
   opts: TuiOpts;
   tmuxClient: Pick<TmuxConnection, 'list'>;
   getEffort: () => Effort;
+  getEffortLevels?: () => readonly Effort[];
   getRewindable: () => RewindableTurn[];
   getAdditionalRoots: () => string[];
   discoverCommands: () => CustomCommand[];
@@ -270,7 +336,7 @@ function buildArgCompleter(
   }
   if (canonical === '/effort') {
     return (prefix: string) =>
-      EFFORT_LEVELS.filter((level) => level.startsWith(prefix.toLowerCase())).map((level) => ({
+      (host.getEffortLevels?.() ?? EFFORT_LEVELS).filter((level) => level.startsWith(prefix.toLowerCase())).map((level) => ({
         value: level,
         label: `${level}${level === host.getEffort() ? ' · current' : ''}`,
         description: EFFORT_SUMMARIES[level],

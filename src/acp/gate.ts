@@ -58,7 +58,7 @@ export class AcpPermissionGate implements ApprovalGate {
             .join(' | ')}`,
         );
       }
-      return { answers };
+      return { answers, autoSelected: true };
     }
 
     if (req.kind === 'plan_enter' || req.kind === 'plan_exit') return 'approve';

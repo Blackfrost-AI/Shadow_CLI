@@ -11,6 +11,7 @@ import { approvalText } from '../util/approvalText.js';
 import { SubAgentsCell } from './subagents.js';
 import { ToastCell, type Toast } from './toast.js';
 import { bgAnsi, RESET, style } from './ansi.js';
+import { vimNormalKey } from '../tui/vim.js';
 
 export interface ShadowLayoutState {
   version: string;
@@ -43,6 +44,10 @@ export interface ShadowLayoutState {
   attachCount?: number;
   effort?: string;
   fastMode?: boolean;
+  /** Custom footer line rendered from a user `/statusline` shell command. */
+  statusLine?: string;
+  /** Modal (NORMAL/INSERT) composer editing enabled via `/vim`. */
+  vimMode?: boolean;
 }
 
 const safe = (text: string) => approvalText(text).replace(/\s+/g, ' ').trim();
@@ -125,7 +130,11 @@ export class ShadowStatus implements Component {
     left = cut(left, leftRoom);
     const padding = ' '.repeat(SPACING.page);
     const gap = ' '.repeat(Math.max(0, available - visibleWidth(left) - visibleWidth(right)));
-    return [fill(padding + left + gap + right + padding, width, C.panel ?? C.menuBg)];
+    const rows = [fill(padding + left + gap + right + padding, width, C.panel ?? C.menuBg)];
+    if (s.statusLine) {
+      rows.push(fill(padding + style.dim(cut(safe(s.statusLine), available)) + padding, width, C.panel ?? C.menuBg));
+    }
+    return rows;
   }
 }
 
@@ -134,14 +143,64 @@ export class ShadowStatus implements Component {
 export class ShadowEditor extends Editor {
   private rowMap: number[] = [];
   private shadowAutocomplete: (AutocompleteProvider & { consumeAppliedSubmit?: () => boolean }) | null = null;
+  private vimModal: 'insert' | 'normal' = 'insert';
+  private vimPendingOp = '';
   constructor(tui: TUI, theme: EditorTheme, private getState: () => ShadowLayoutState, private rows: () => number) {
     super(tui, theme, { paddingX: SPACING.page, autocompleteMaxVisible: 8 });
+  }
+  /** pi-tui Editor internals needed for NORMAL-mode cursor placement. */
+  private internals(): {
+    state: { lines: string[]; cursorLine: number; cursorCol: number };
+    setCursorCol(col: number): void;
+  } {
+    return this as unknown as {
+      state: { lines: string[]; cursorLine: number; cursorCol: number };
+      setCursorCol(col: number): void;
+    };
   }
   override setAutocompleteProvider(provider: AutocompleteProvider): void {
     this.shadowAutocomplete = provider as AutocompleteProvider & { consumeAppliedSubmit?: () => boolean };
     super.setAutocompleteProvider(provider);
   }
+  /** Handle a NORMAL-mode key. Returns true when consumed. */
+  private handleVimNormal(data: string): boolean {
+    const st = this.internals();
+    if (data === '\x1b') return true; // stay in NORMAL
+    if (data === '\r' || data === '\n') {
+      // Enter still submits; the next prompt starts in INSERT.
+      this.vimModal = 'insert';
+      this.vimPendingOp = '';
+      super.handleInput(data);
+      return true;
+    }
+    // Multi-byte escape sequences (arrows, page keys, ctrl chords) keep their handlers.
+    const chars = [...data];
+    if (chars.length !== 1 || data.charCodeAt(0) < 32) return false;
+    const line = st.state.lines[st.state.cursorLine] ?? '';
+    const res = vimNormalKey(line, st.state.cursorCol, this.vimPendingOp, chars[0]!);
+    this.vimPendingOp = res.pendingOp;
+    if (res.input !== line) st.state.lines[st.state.cursorLine] = res.input;
+    st.setCursorCol(Math.max(0, Math.min(res.cursor, res.input.length)));
+    if (res.mode === 'insert') this.vimModal = 'insert';
+    this.onChange?.(this.getText());
+    return true;
+  }
   override handleInput(data: string): void {
+    if (this.getState().vimMode === true) {
+      if (this.vimModal === 'insert') {
+        if (data === '\x1b') {
+          // Esc enters NORMAL mode and clamps the caret off the end of the line.
+          this.vimModal = 'normal';
+          this.vimPendingOp = '';
+          const st = this.internals();
+          const line = st.state.lines[st.state.cursorLine] ?? '';
+          st.setCursorCol(Math.max(0, Math.min(st.state.cursorCol, Math.max(0, line.length - 1))));
+          return;
+        }
+      } else {
+        if (this.handleVimNormal(data)) return;
+      }
+    }
     const confirmingAutocomplete =
       this.isShowingAutocomplete() && getKeybindings().matches(data, 'tui.select.confirm');
     super.handleInput(data);
@@ -152,7 +211,8 @@ export class ShadowEditor extends Editor {
   protected override renderTopBorder(width: number, hidden: number): string {
     const s = this.getState();
     const img = s.attachCount && s.attachCount > 0 ? ` · ${s.attachCount} img` : '';
-    return rule(`${s.planMode ? 'Plan' : s.running ? 'Queue a follow-up' : 'Message'}${img}${hidden ? ` · ↑ ${hidden}` : ''}`, width);
+    const vim = s.vimMode === true ? (this.vimModal === 'normal' ? ' · NORMAL' : ' · INSERT') : '';
+    return rule(`${s.planMode ? 'Plan' : s.running ? 'Queue a follow-up' : 'Message'}${img}${vim}${hidden ? ` · ↑ ${hidden}` : ''}`, width);
   }
   protected override renderBottomBorder(width: number, hidden: number): string {
     const hint = hidden ? `↓ ${hidden}` : width >= 65 ? 'Enter send · Shift+Enter newline · / commands · @ files' : 'Enter send · / commands';

@@ -19,7 +19,7 @@ in a fresh throwaway workspace, then is graded by:
 2. **Telemetry** from the run's session log — tool calls executed, **`bad_tool_json`
    count** (the #1 local-model failure signal), iterations, stop reason, tokens.
 
-## The suite (8 tasks)
+## The suite (20 tasks)
 
 | id | capability | what it proves |
 |---|---|---|
@@ -51,7 +51,7 @@ Scorecards print to stdout and are written to `eval/results/<timestamp>.md`.
 
 ## Reading a scorecard
 
-- **passed X/8** — headline drivability.
+- **passed X/Y** — headline drivability.
 - **tool-call JSON validity %** — of all tool calls attempted, how many were valid
   JSON. A low number means the model emits malformed tool calls and needs the
   harness's repair ladder + constrained decoding (tracked in the roadmap).

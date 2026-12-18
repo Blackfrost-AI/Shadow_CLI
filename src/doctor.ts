@@ -85,11 +85,20 @@ export function runDoctor(cwd: string): DoctorReport {
       detail: present ? 'bubblewrap present (ready when guardrails on)' : 'bwrap not installed — OS sandbox unavailable on Linux',
     });
   } else {
+    let wsl = false;
+    try {
+      execFileSync('wsl.exe', ['--status'], { stdio: 'ignore' });
+      wsl = true;
+    } catch {
+      /* no WSL2 reachable */
+    }
     checks.push({
       id: 'sandbox-tool',
-      ok: true,
-      severity: 'info',
-      detail: 'Windows: no OS sandbox (expected)',
+      ok: false,
+      severity: 'warn',
+      detail: wsl
+        ? 'Windows: no native OS sandbox — run inside WSL2 with bubblewrap for confined run_shell/sample_run'
+        : 'Windows: no OS sandbox — run_shell, MCP children and sample_run run UNCONFINED',
     });
   }
 

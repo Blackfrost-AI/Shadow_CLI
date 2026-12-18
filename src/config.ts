@@ -72,6 +72,17 @@ const PermissionRuleSchema = z.object({
   tool: z.string(),
   pattern: z.string().optional(),
   action: z.enum(['deny', 'ask', 'allow']),
+  // WP-03 policy engine v2 — optional narrowing matchers and scoping. Absent fields keep the
+  // v1 semantics exactly (tool + operative-field pattern, deny → ask → allow).
+  commandPrefix: z.string().optional(),
+  commandRegex: z.string().optional(),
+  pathGlob: z.string().optional(),
+  urlDomain: z.string().optional(),
+  mcpName: z.string().optional(),
+  modes: z.array(z.string()).optional(),
+  subagent: z.string().optional(),
+  denyMessage: z.string().optional(),
+  tier: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]).optional(),
 });
 
 // F08-09 hooks v2: an entry is either the v1 bare command string, or `{ command, matcher? }`
@@ -92,6 +103,13 @@ const HooksSchema = z.object({
   stop: z.array(HookEntrySchema).default([]),
   subagent_stop: z.array(HookEntrySchema).default([]),
   notification: z.array(HookEntrySchema).default([]),
+  // WP-04: frontier-parity lifecycle events. Same trust rules as the original ten (absolute
+  // command paths, scrubbed env, JSON on stdin); snake_case kept for consistency with the above.
+  subagent_start: z.array(HookEntrySchema).default([]),
+  permission_request: z.array(HookEntrySchema).default([]),
+  post_tool_use_failure: z.array(HookEntrySchema).default([]),
+  pre_model_request: z.array(HookEntrySchema).default([]),
+  post_model_request: z.array(HookEntrySchema).default([]),
 });
 
 // An MCP server is reached over stdio (`command`) OR HTTP (`url`, Streamable HTTP).
@@ -196,6 +214,8 @@ export const ModelEntrySchema = z.object({
   topP: z.number().min(0).max(1).optional(),
   presencePenalty: z.number().min(-2).max(2).optional(),
   repetitionPenalty: z.number().positive().max(2).optional(),
+  /** Optional per-preset reasoning round-trip override ('turn' | 'last' | 'none'). */
+  reasoningRoundtrip: z.enum(['turn', 'last', 'none']).optional(),
   apiKey: z.string().optional(),
   authToken: z.string().optional(),
   /**
@@ -500,7 +520,15 @@ const ConfigSchema = z.object({
   // N-1 full error transcripts in context). FATAL: when attempts reach this limit the run stops
   // (fatal_tool_error). 0 disables that stage. A success of the same call clears its record.
   loopGuardNudge: z.number().int().nonnegative().default(4),
-  loopGuardFatal: z.number().int().nonnegative().default(8),
+  loopGuardFatal: z.number().int().nonnegative().default(6),
+  // PR 1C/1D — trusted, opt-in capability projection modes. Project-local config cannot enable
+  // either one: they alter provider tool declarations and invocation topology, so their source
+  // must remain visible in the existing top-level explicitKeys provenance.
+  toolSearchMode: z.enum(['legacy', 'schema-in-result']).default('legacy'),
+  capabilityWindow: z.enum(['legacy', 'frozen']).default('legacy'),
+  // PR 4B — read-only programmatic tool calling. Global-only because it introduces a new
+  // generated-code execution surface, even though the pilot is sandboxed and read-only.
+  ptcReadOnly: z.boolean().default(false),
   // Generous default so reasoning models (incl. custom LOCAL reasoners that isReasoningModel
   // can't detect by name) don't burn the whole budget on hidden thinking and hit the cap before
   // answering. Local servers just cap generation; a cloud model with a smaller hard limit gets a
@@ -738,7 +766,7 @@ const CONFIG_FILE = 'shadow.config.json';
 // `lastModel` drives an automatic startup selection. Project model entries stay available for an
 // explicit picker action, but a cloned repo cannot plant or replace the remembered global choice.
 // Update discovery is an outbound request: only the user can enable it, not a project file.
-const PROJECT_UNTRUSTED_KEYS = ['connection', 'baseUrl', 'selfHosted', 'shellEnvAllowlist', 'autonomy', 'denylistExtra', 'systemPromptPath', 'sandbox', 'sandboxNetwork', 'sandboxFailurePolicy', 'egress', 'additionalDirectories', 'projects', 'web', 'offline', 'hooks', 'statusLine', 'permissionRules', 'diagnostics', 'formatters', 'lsp', 'updateCheck', 'pluginIndexUrl', 'pluginIndexKey', 'profiles', 'harnesses', 'lastModel', 'sessionRetentionDays', 'sessionRetentionKeep', 'skillsDisabled'];
+const PROJECT_UNTRUSTED_KEYS = ['connection', 'baseUrl', 'selfHosted', 'shellEnvAllowlist', 'autonomy', 'denylistExtra', 'systemPromptPath', 'sandbox', 'sandboxNetwork', 'sandboxFailurePolicy', 'egress', 'additionalDirectories', 'projects', 'web', 'offline', 'hooks', 'statusLine', 'permissionRules', 'diagnostics', 'formatters', 'lsp', 'updateCheck', 'pluginIndexUrl', 'pluginIndexKey', 'profiles', 'harnesses', 'lastModel', 'sessionRetentionDays', 'sessionRetentionKeep', 'skillsDisabled', 'toolSearchMode', 'capabilityWindow', 'ptcReadOnly'];
 
 /**
  * Layered precedence: CLI flags > env > active profile > project config file (de-fanged) >
@@ -795,7 +823,7 @@ export function loadConfig(
   // `credRef` is in this list for the same reason as `apiKey`: a project file that could name a
   // vault slot would let a cloned repo aim YOUR sealed credential at ITS `baseUrl`. The pointer is
   // not secret, but the ability to choose which secret gets sent is exactly the capability we deny.
-  const PRESET_UNTRUSTED_FIELDS = ['connection', 'baseUrl', 'selfHosted', 'apiKey', 'authToken', 'credRef', 'gguf', 'ggufServer', 'ggufArgs', 'ggufPort', 'mlx', 'mlxServer', 'vllm', 'vllmArgs', 'vllmImage'];
+  const PRESET_UNTRUSTED_FIELDS = ['connection', 'baseUrl', 'selfHosted', 'reasoningRoundtrip', 'apiKey', 'authToken', 'credRef', 'gguf', 'ggufServer', 'ggufArgs', 'ggufPort', 'mlx', 'mlxServer', 'vllm', 'vllmArgs', 'vllmImage'];
   // These capability declarations alter the request wire: reasoningField/preserveThinking replay
   // hidden reasoning and can emit preserve_thinking, effortScale emits reasoning_effort,
   // maxOutputTokens changes the request cap, and chatTemplateEnableThinking emits an SGLang

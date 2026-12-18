@@ -8,7 +8,7 @@
  *
  *   NUDGE (4): the 4th identical FAILING call is refused with an explicit redirect; the run
  *              continues (the model holds 3 full error transcripts in context).
- *   FATAL (8): attempts reaching 8 stop the run via the existing fatal_tool_error plumbing.
+ *   FATAL (6): the sixth attempt ends the run with fatal_tool_error.
  *   success of that call clears its record; a genuine user steer clears all records.
  *
  * Env knob: SHADOW_LOOP_GUARD_MAX_FAILS sets both limits (tests, live diagnostics).
@@ -30,7 +30,7 @@ import { ok, fail } from '../src/tools/types.js';
 function buildLoop(
   provider: Provider,
   tools: Tool[],
-  opts: { maxIterations?: number } = {},
+  opts: { maxIterations?: number; loopGuard2?: LoopDeps['loopGuard2'] } = {},
 ): { loop: AgentLoop; events: LoopEvent[] } {
   const registry = new ToolRegistry();
   for (const t of tools) registry.register(t);
@@ -51,6 +51,7 @@ function buildLoop(
     gate: new AutoApproveGate(),
     bus,
     budget,
+    loopGuard2: opts.loopGuard2,
     context,
     signal: new AbortController().signal,
     model: 'mock',
@@ -134,9 +135,9 @@ test('v2 nudge: 4th cumulative identical FAILURE is refused, run continues (inte
   assert.equal(res.finalAnswer, 'gave up properly.');
 });
 
-test('v2 fatal: 8 cumulative attempts (ignored nudge) terminate the run with fatal_tool_error', async () => {
+test('v2 fatal: 6 cumulative attempts (ignored nudge) terminate the run with fatal_tool_error', async () => {
   const executed: string[] = [];
-  // 3 executed failures → nudge denials on attempts 4..7 → the 8th attempt is FATAL.
+  // Three executed failures, two refused retries and a fatal refusal on the sixth attempt.
   const provider = new MockProvider([
     [doomedCall({ arg: 'attempt' }), done], // 1 executed fail
     [inspectCall('x'), done],
@@ -148,11 +149,7 @@ test('v2 fatal: 8 cumulative attempts (ignored nudge) terminate the run with fat
     [inspectCall('x'), done],
     [doomedCall({ arg: 'attempt' }), done], // 5 → nudge
     [inspectCall('x'), done],
-    [doomedCall({ arg: 'attempt' }), done], // 6 → nudge
-    [inspectCall('x'), done],
-    [doomedCall({ arg: 'attempt' }), done], // 7 → nudge
-    [inspectCall('x'), done],
-    [doomedCall({ arg: 'attempt' }), done], // 8 → FATAL
+    [doomedCall({ arg: 'attempt' }), done], // 6 → FATAL
   ]);
   const { loop, events } = buildLoop(provider, [
     failingTool((a) => executed.push(a)),
@@ -166,7 +163,26 @@ test('v2 fatal: 8 cumulative attempts (ignored nudge) terminate the run with fat
   const fatalDenial = events
     .filter((e) => e.type === 'tool_denied')
     .find((e) => /persisted after loop guard v2/.test(e.reason));
-  assert.ok(fatalDenial, 'the fatal refusal names the persisted pattern');
+  assert.match(fatalDenial?.reason ?? '', /\(6 attempts\)/);
+});
+
+test('v2 config: an explicit fatal limit can extend or disable the stop independently of the nudge', async () => {
+  for (const fatal of [8, 0]) {
+    const executed: string[] = [];
+    const provider = new MockProvider([
+      ...Array.from({ length: 8 }, () => [
+        [doomedCall({ arg: 'same' }), done],
+        [inspectCall('different'), done],
+      ]).flat(),
+      finalAnswer,
+    ]);
+    const { loop, events } = buildLoop(provider, [failingTool((a) => executed.push(a)), benignTool()],
+      { loopGuard2: { nudge: 4, fatal } });
+    const result = await loop.run();
+    assert.equal(executed.length, 3, 'the fourth attempt is still refused');
+    assert.equal(result.stopReason, fatal ? 'fatal_tool_error' : 'end_turn');
+    if (fatal) assert.ok(events.some((e) => e.type === 'tool_denied' && /\(8 attempts\)/.test(e.reason)));
+  }
 });
 
 test('v2 reset: a success of the same call clears its record', async () => {
@@ -353,7 +369,7 @@ test('v2 steer reset: a genuine user steer clears all records; a bare ESC does n
   assert.ok(!events2.some((e) => e.type === 'steer_applied'), 'no steer_applied — the clearing path never ran');
 });
 
-test('v2 parallel batch: identical failing siblings trip each other and terminate by the third batch', async () => {
+test('v2 parallel batch: three identical failing siblings stop the run on the second batch', async () => {
   const executed: string[] = [];
   const failing: Tool<{ arg: string }, { never: string }> = {
     name: 'doomed',
@@ -365,9 +381,7 @@ test('v2 parallel batch: identical failing siblings trip each other and terminat
       return fail('doomed', 'read', 1, 'nonzero_exit', 'corrupted');
     },
   };
-  // Batch shape: THREE identical failing calls in one turn (the parallel-batch path),
-  // repeated across three turns. The v1 guard exempts identical siblings from each other;
-  // v2 deliberately does NOT for failing calls — that is the incident shape.
+  // Each failed sibling counts toward the cumulative attempt limit.
   const batch = () => [
     { type: 'tool_call' as const, call: { id: 'b1', name: 'doomed', input: { arg: 'same' } } },
     { type: 'tool_call' as const, call: { id: 'b2', name: 'doomed', input: { arg: 'same' } } },
@@ -377,25 +391,17 @@ test('v2 parallel batch: identical failing siblings trip each other and terminat
   const provider = new MockProvider([
     // Batch 1: no record exists → all 3 siblings execute and fail (fails=3).
     batchTurn(),
-    // Batch 2: attempts = 3 fails + 1 ≥ 4 → the whole batch is nudged (denied advances once,
-    // as a uniform batch is ONE decision — the same philosophy as the v1 guard).
+    // Batch 2: the three siblings are attempts 4, 5 and 6. All are refused and the last is fatal.
     batchTurn(),
-    // Batches 3-5: each nudged (denied grows per batch). After enough batches the cumulative
-    // attempts reach the fatal limit and the run stops via fatal_tool_error.
-    batchTurn(),
-    batchTurn(),
-    batchTurn(),
-    batchTurn(),
-    // Terminal turn so a post-fatal provider consult still has a script.
+    // A third provider consult would miss the stop.
     [{ type: 'text' as const, delta: 'done.' }, { type: 'done' as const, stopReason: 'end_turn' as const }],
   ]);
   const { loop, events } = buildLoop(provider, [failing]);
   const res = await loop.run();
 
-  // Batch 1: all 3 pass their pre-checks (no record yet) → 3 executed failures recorded as one step.
   assert.equal(executed.length, 3, 'first batch executes all 3 siblings before any record exists');
   const denials = events.filter((e) => e.type === 'tool_denied' && /loop guard v2/.test(e.reason));
-  assert.ok(denials.length >= 3, 'every subsequent batch is refused wholesale (fails=3 ≥ nudge limit)');
+  assert.equal(denials.length, 3, 'the second batch is refused in full');
   assert.ok(
     events.some((e) => e.type === 'stop' && e.reason === 'fatal_tool_error'),
     'cumulative attempts reach the fatal limit and stop the run via the existing fatal plumbing',
@@ -409,8 +415,7 @@ test('v2 config: SHADOW_LOOP_GUARD_MAX_FAILS=0 turns off the nudge but keeps the
   process.env.SHADOW_LOOP_GUARD_MAX_FAILS = '0';
   try {
     const executed: string[] = [];
-    // env=0 ⇒ nudge=0, fatal=max(0,8)=8. Reviewer blocker fix: the redirect stage is off,
-    // but the incident's hard stop stays armed — one knob can never silently disarm it.
+    // env=0 disables the nudge while retaining the default fatal limit of 6.
     const provider = new MockProvider([
       [doomedCall({ arg: 'attempt' }), done], // attempt 1 executes
       [inspectCall('i'), done],
@@ -422,11 +427,7 @@ test('v2 config: SHADOW_LOOP_GUARD_MAX_FAILS=0 turns off the nudge but keeps the
       [inspectCall('i'), done],
       [doomedCall({ arg: 'attempt' }), done], // 5
       [inspectCall('i'), done],
-      [doomedCall({ arg: 'attempt' }), done], // 6
-      [inspectCall('i'), done],
-      [doomedCall({ arg: 'attempt' }), done], // 7
-      [inspectCall('i'), done],
-      [doomedCall({ arg: 'attempt' }), done], // 8 → attempts=8 ≥ fatal → FATAL stop
+      [doomedCall({ arg: 'attempt' }), done], // 6 → FATAL stop
     ]);
     const { loop, events } = buildLoop(provider, [
       failingTool((a) => executed.push(a)),
@@ -434,14 +435,14 @@ test('v2 config: SHADOW_LOOP_GUARD_MAX_FAILS=0 turns off the nudge but keeps the
     ]);
     const res = await loop.run();
 
-    assert.equal(executed.length, 7, 'no nudge refusal: attempts 1-7 all execute');
+    assert.equal(executed.length, 5, 'no nudge refusal: attempts 1-5 all execute');
     assert.ok(
       !events.some((e) => e.type === 'tool_denied' && /loop guard v2, \d+ failures/.test(e.reason)),
       'the nudge stage never fires',
     );
     assert.ok(
       events.some((e) => e.type === 'stop' && e.reason === 'fatal_tool_error'),
-      'the fatal backstop still stops the run at attempts=8',
+      'the fatal backstop still stops the run at attempts=6',
     );
     assert.equal(res.stopReason, 'fatal_tool_error');
   } finally {

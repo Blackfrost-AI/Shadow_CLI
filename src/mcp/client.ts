@@ -29,7 +29,10 @@ const MCP_DEFAULT_RESULT_CAP = 16_384;
 /** Sanitize server-controlled name text interpolated OUTSIDE the envelope markers — a CR/LF in the
  *  header line splits the framing (same class as a raw Location header). */
 function nameSafe(s: string): string {
-  return s.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64);
+  return s
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, 64);
 }
 
 /** One MCP tool-result content part — the fields both transports read. */
@@ -49,19 +52,38 @@ interface McpContentPart {
  * content at all).
  */
 function mcpResultBody(parts: McpContentPart[]): string {
-  const text = parts.map((c) => c.text ?? c.resource?.text ?? '').filter(Boolean).join('\n');
+  const text = parts
+    .map((c) => c.text ?? c.resource?.text ?? '')
+    .filter(Boolean)
+    .join('\n');
   const nonText = parts.filter((c) => c.type !== 'text' && !c.resource?.text);
-  const noteTail = nonText.map((c) => `[${c.type}${c.resource?.uri ? ` ${c.resource.uri}` : ''}]`).join(' ');
+  const noteTail = nonText
+    .map((c) => `[${c.type}${c.resource?.uri ? ` ${c.resource.uri}` : ''}]`)
+    .join(' ');
   return [text, noteTail].filter(Boolean).join('\n');
 }
 
 /** Archive overflow without discarding a successful remote result if local storage fails. */
-function resultArtifact(runtime: McpRuntimeOptions, body: string, cap: number, server: string, tool: string): unknown {
+function resultArtifact(
+  runtime: McpRuntimeOptions,
+  body: string,
+  cap: number,
+  server: string,
+  tool: string,
+): unknown {
   if (body.length <= cap || !runtime.artifacts) return undefined;
   try {
-    return { artifact: runtime.artifacts.save(body, mcpSafeNamePart(server), mcpSafeNamePart(tool)), truncated: true, retrieval: 'mcp_artifact' };
+    return {
+      artifact: runtime.artifacts.save(body, mcpSafeNamePart(server), mcpSafeNamePart(tool)),
+      truncated: true,
+      retrieval: 'mcp_artifact',
+    };
   } catch {
-    return { truncated: true, artifactUnavailable: true, note: 'The full MCP result could not be saved locally; only the bounded excerpt is available.' };
+    return {
+      truncated: true,
+      artifactUnavailable: true,
+      note: 'The full MCP result could not be saved locally; only the bounded excerpt is available.',
+    };
   }
 }
 
@@ -74,7 +96,8 @@ function resultArtifact(runtime: McpRuntimeOptions, body: string, cap: number, s
  * resultArtifact's artifactUnavailable note keeps today's visible degradation: no locator promised.
  */
 function artifactProvenance(artifactData: unknown): string {
-  const a = (artifactData as { artifact?: { id?: string; characters?: number } } | undefined)?.artifact;
+  const a = (artifactData as { artifact?: { id?: string; characters?: number } } | undefined)
+    ?.artifact;
   if (!a?.id) return '';
   return `Full result (${a.characters ?? '?'} chars) saved as MCP artifact ${a.id} — retrieve it with the mcp_artifact tool.\n`;
 }
@@ -151,6 +174,11 @@ export interface McpJail {
 export interface McpConnection {
   start(): Promise<void>;
   listTools(): Promise<McpToolInfo[]>;
+  /** WP-05: MCP resources and prompts (previously tools-only). */
+  listResources?(): Promise<{ uri: string; name?: string; mimeType?: string; description?: string }[]>;
+  readResource?(uri: string): Promise<{ text?: string; blob?: string; mimeType?: string }>;
+  listPrompts?(): Promise<{ name: string; description?: string }[]>;
+  getPrompt?(name: string, args?: Record<string, string>): Promise<{ text: string }>;
   /** `signal` (P2-01): user interrupt — aborting it cancels the in-flight MCP call.
    *  `resultCap` (P3-05): the loop's tool-result budget; the reply payload is clamped to it
    *  BEFORE enveloping so the envelope's END marker always survives into the context.
@@ -210,14 +238,19 @@ export class McpClient implements McpConnection {
   private decoder = new StringDecoder('utf8');
   private nextId = 1;
   private readonly lifecycle: McpLifecycle;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void }
+  >();
 
   constructor(
     private readonly name: string,
     private readonly cfg: McpServerConfig,
     private readonly jail?: McpJail,
     private readonly runtime: McpRuntimeOptions = {},
-  ) { this.lifecycle = new McpLifecycle(name, runtime); }
+  ) {
+    this.lifecycle = new McpLifecycle(name, runtime);
+  }
 
   async start(): Promise<void> {
     if (this.child) return;
@@ -310,6 +343,39 @@ export class McpClient implements McpConnection {
     return res.tools ?? [];
   }
 
+  async listResources(): Promise<{ uri: string; name?: string; mimeType?: string; description?: string }[]> {
+    const res = (await this.request('resources/list', {})) as {
+      resources?: { uri: string; name?: string; mimeType?: string; description?: string }[];
+    };
+    return res.resources ?? [];
+  }
+
+  async readResource(uri: string): Promise<{ text?: string; blob?: string; mimeType?: string }> {
+    const res = (await this.request('resources/read', { uri })) as {
+      contents?: { text?: string; blob?: string; mimeType?: string }[];
+    };
+    const first = res.contents?.[0] ?? {};
+    return { text: first.text, blob: first.blob, mimeType: first.mimeType };
+  }
+
+  async listPrompts(): Promise<{ name: string; description?: string }[]> {
+    const res = (await this.request('prompts/list', {})) as {
+      prompts?: { name: string; description?: string }[];
+    };
+    return res.prompts ?? [];
+  }
+
+  async getPrompt(name: string, args?: Record<string, string>): Promise<{ text: string }> {
+    const res = (await this.request('prompts/get', { name, arguments: args ?? {} })) as {
+      messages?: { content?: { text?: string } }[];
+    };
+    const text = (res.messages ?? [])
+      .map((m) => (typeof m.content?.text === 'string' ? m.content.text : ''))
+      .filter(Boolean)
+      .join('\n');
+    return { text };
+  }
+
   async callTool(
     name: string,
     args: unknown,
@@ -346,11 +412,28 @@ export class McpClient implements McpConnection {
       // to the result budget BEFORE enveloping so the END marker always survives — a downstream
       // cut that severed it would hand a forged END inside the reply its escape wedge.
       if (res.isError) {
-        const msg = body ? `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}` : 'MCP tool error';
-        return { ...fail(toolName, risk, Date.now() - start, 'mcp_error', msg), ...(artifactData ? { data: artifactData } : {}) };
+        const msg = body
+          ? `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}`
+          : 'MCP tool error';
+        return {
+          ...fail(toolName, risk, Date.now() - start, 'mcp_error', msg),
+          ...(artifactData ? { data: artifactData } : {}),
+        };
       }
-      if (!body) return ok(toolName, risk, Date.now() - start, parts.length ? 'tool returned non-text content' : 'ok');
-      return ok(toolName, risk, Date.now() - start, `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}`, artifactData);
+      if (!body)
+        return ok(
+          toolName,
+          risk,
+          Date.now() - start,
+          parts.length ? 'tool returned non-text content' : 'ok',
+        );
+      return ok(
+        toolName,
+        risk,
+        Date.now() - start,
+        `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}`,
+        artifactData,
+      );
     } catch (e) {
       // A JSON-RPC error reply is server-authored — untrusted content too (it used to surface raw
       // via mcp_failed). Our own transport/timeout/abort messages stay plain.
@@ -382,7 +465,12 @@ export class McpClient implements McpConnection {
     // than accumulating forever.
     if (this.buf.length > 16 * 1024 * 1024) {
       this.buf = '';
-      for (const [, p] of this.pending) p.reject(new Error(`MCP server "${this.name}" framing error: response exceeded 16MB with no newline`));
+      for (const [, p] of this.pending)
+        p.reject(
+          new Error(
+            `MCP server "${this.name}" framing error: response exceeded 16MB with no newline`,
+          ),
+        );
       this.pending.clear();
       try {
         this.child?.kill();
@@ -398,7 +486,10 @@ export class McpClient implements McpConnection {
       if (!line) continue;
       try {
         const msg = JSON.parse(line) as JsonRpcResponse & { method?: string; params?: unknown };
-        if (msg.method === 'notifications/progress') { this.lifecycle.progress(msg.params); continue; }
+        if (msg.method === 'notifications/progress') {
+          this.lifecycle.progress(msg.params);
+          continue;
+        }
         const p = this.pending.get(msg.id);
         if (!p) continue;
         if (msg.error) p.reject(new McpServerReplyError(String(msg.error.message)));
@@ -419,30 +510,62 @@ export class McpClient implements McpConnection {
   private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      if (signal?.aborted) { reject(new Error(`MCP request aborted: ${method}`)); return; }
+      if (signal?.aborted) {
+        reject(new Error(`MCP request aborted: ${method}`));
+        return;
+      }
       const input = params as Record<string, unknown>;
-      const token = method === 'tools/call' ? this.lifecycle.start(id, String(input.name ?? 'tool')) : undefined;
-      const wireParams = token ? { ...input, _meta: { ...((input._meta as object | undefined) ?? {}), progressToken: token } } : params;
+      const token =
+        method === 'tools/call'
+          ? this.lifecycle.start(id, String(input.name ?? 'tool'))
+          : undefined;
+      const wireParams = token
+        ? {
+            ...input,
+            _meta: { ...((input._meta as object | undefined) ?? {}), progressToken: token },
+          }
+        : params;
       const finish = (error: Error | null, value?: unknown, cancelled = false): void => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
-        this.lifecycle.finish(token, cancelled ? 'cancelled' : error || (value as { isError?: boolean } | undefined)?.isError ? 'failed' : 'completed');
-        if (error) reject(error); else resolve(value);
+        this.lifecycle.finish(
+          token,
+          cancelled
+            ? 'cancelled'
+            : error || (value as { isError?: boolean } | undefined)?.isError
+              ? 'failed'
+              : 'completed',
+        );
+        if (error) reject(error);
+        else resolve(value);
       };
       const cancel = (reason: string): void => {
         if (!this.pending.has(id)) return;
         if (method !== 'initialize') {
-          try { void this.notify('notifications/cancelled', { requestId: id, reason }); } catch { /* disconnected */ }
+          try {
+            void this.notify('notifications/cancelled', { requestId: id, reason });
+          } catch {
+            /* disconnected */
+          }
         }
         finish(new Error(`MCP request ${reason}: ${method}`), undefined, true);
       };
-      const timer = setTimeout(() => cancel('timeout'), method === 'tools/call' ? mcpCallDeadline(this.cfg.callTimeoutMs) : 10_000);
+      const timer = setTimeout(
+        () => cancel('timeout'),
+        method === 'tools/call' ? mcpCallDeadline(this.cfg.callTimeoutMs) : 10_000,
+      );
       const onAbort = (): void => cancel('aborted');
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.pending.set(id, { resolve: (value) => finish(null, value), reject: (error) => finish(error) });
-      try { this.send({ jsonrpc: '2.0', id, method, params: wireParams }); }
-      catch (error) { finish(error as Error); }
+      this.pending.set(id, {
+        resolve: (value) => finish(null, value),
+        reject: (error) => finish(error),
+      });
+      try {
+        this.send({ jsonrpc: '2.0', id, method, params: wireParams });
+      } catch (error) {
+        finish(error as Error);
+      }
     });
   }
 
@@ -467,12 +590,16 @@ export class McpClient implements McpConnection {
     try {
       if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
       else child.kill('SIGTERM');
-    } catch { /* already exited */ }
+    } catch {
+      /* already exited */
+    }
     setTimeout(() => {
       try {
         if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
         else if (child.exitCode === null) child.kill('SIGKILL');
-      } catch { /* already exited */ }
+      } catch {
+        /* already exited */
+      }
     }, 1000).unref();
   }
 }
@@ -520,7 +647,9 @@ export class McpHttpClient implements McpConnection {
     /** Per-RPC deadline. Parity with the stdio client's 60s request timeout. */
     private readonly timeoutMs: number = 180_000,
     private readonly runtime: McpRuntimeOptions = {},
-  ) { this.lifecycle = new McpLifecycle(name, runtime); }
+  ) {
+    this.lifecycle = new McpLifecycle(name, runtime);
+  }
 
   async start(): Promise<void> {
     await this.rpc('initialize', {
@@ -534,6 +663,39 @@ export class McpHttpClient implements McpConnection {
   async listTools(): Promise<McpToolInfo[]> {
     const res = (await this.rpc('tools/list', {})) as { tools?: McpToolInfo[] };
     return res.tools ?? [];
+  }
+
+  async listResources(): Promise<{ uri: string; name?: string; mimeType?: string; description?: string }[]> {
+    const res = (await this.rpc('resources/list', {})) as {
+      resources?: { uri: string; name?: string; mimeType?: string; description?: string }[];
+    };
+    return res.resources ?? [];
+  }
+
+  async readResource(uri: string): Promise<{ text?: string; blob?: string; mimeType?: string }> {
+    const res = (await this.rpc('resources/read', { uri })) as {
+      contents?: { text?: string; blob?: string; mimeType?: string }[];
+    };
+    const first = res.contents?.[0] ?? {};
+    return { text: first.text, blob: first.blob, mimeType: first.mimeType };
+  }
+
+  async listPrompts(): Promise<{ name: string; description?: string }[]> {
+    const res = (await this.rpc('prompts/list', {})) as {
+      prompts?: { name: string; description?: string }[];
+    };
+    return res.prompts ?? [];
+  }
+
+  async getPrompt(name: string, args?: Record<string, string>): Promise<{ text: string }> {
+    const res = (await this.rpc('prompts/get', { name, arguments: args ?? {} })) as {
+      messages?: { content?: { text?: string } }[];
+    };
+    const text = (res.messages ?? [])
+      .map((m) => (typeof m.content?.text === 'string' ? m.content.text : ''))
+      .filter(Boolean)
+      .join('\n');
+    return { text };
   }
 
   async callTool(
@@ -566,11 +728,28 @@ export class McpHttpClient implements McpConnection {
       // it on both paths (payload clamped BEFORE enveloping so the END marker survives) and drop
       // the unwrapped data duplicate.
       if (res.isError) {
-        const msg = body ? `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}` : 'MCP tool error';
-        return { ...fail(toolName, risk, Date.now() - start, 'mcp_error', msg), ...(artifactData ? { data: artifactData } : {}) };
+        const msg = body
+          ? `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}`
+          : 'MCP tool error';
+        return {
+          ...fail(toolName, risk, Date.now() - start, 'mcp_error', msg),
+          ...(artifactData ? { data: artifactData } : {}),
+        };
       }
-      if (!body) return ok(toolName, risk, Date.now() - start, parts.length ? 'tool returned non-text content' : 'ok');
-      return ok(toolName, risk, Date.now() - start, `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}`, artifactData);
+      if (!body)
+        return ok(
+          toolName,
+          risk,
+          Date.now() - start,
+          parts.length ? 'tool returned non-text content' : 'ok',
+        );
+      return ok(
+        toolName,
+        risk,
+        Date.now() - start,
+        `${provenance}${envelopUntrusted({ tool: headerTool, source, content: fitPayload(body, cap) })}`,
+        artifactData,
+      );
     } catch (e) {
       // Server-authored JSON-RPC errors are untrusted content too — envelope them; transport
       // failures (timeout/abort/HTTP status) stay plain.
@@ -602,27 +781,47 @@ export class McpHttpClient implements McpConnection {
     const id = this.nextId++;
     const ac = new AbortController();
     this.active.add(ac);
-    const deadline = setTimeout(() => ac.abort(), method === 'tools/call' ? mcpCallDeadline(this.timeoutMs) : Math.min(10_000, this.timeoutMs));
+    const deadline = setTimeout(
+      () => ac.abort(),
+      method === 'tools/call' ? mcpCallDeadline(this.timeoutMs) : Math.min(10_000, this.timeoutMs),
+    );
     const onAbort = (): void => ac.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     const input = params as Record<string, unknown>;
-    const token = method === 'tools/call' ? this.lifecycle.start(id, String(input.name ?? 'tool')) : undefined;
-    const wireParams = token ? { ...input, _meta: { ...((input._meta as object | undefined) ?? {}), progressToken: token } } : params;
+    const token =
+      method === 'tools/call' ? this.lifecycle.start(id, String(input.name ?? 'tool')) : undefined;
+    const wireParams = token
+      ? {
+          ...input,
+          _meta: { ...((input._meta as object | undefined) ?? {}), progressToken: token },
+        }
+      : params;
     let status: 'completed' | 'failed' | 'cancelled' = 'failed';
     const onCancel = (): void => {
-      if (method !== 'initialize') void this.notify('notifications/cancelled', { requestId: id, reason: signal?.aborted ? 'aborted' : 'cancelled or deadline exceeded' });
+      if (method !== 'initialize')
+        void this.notify('notifications/cancelled', {
+          requestId: id,
+          reason: signal?.aborted ? 'aborted' : 'cancelled or deadline exceeded',
+        });
     };
     ac.signal.addEventListener('abort', onCancel, { once: true });
     try {
-      const resp = await shadowFetch(this.url, {
-        method: 'POST', headers: this.hdrs(),
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params: wireParams }), signal: ac.signal,
-      }, { purpose: 'mcp', origin: 'user' });
+      const resp = await shadowFetch(
+        this.url,
+        {
+          method: 'POST',
+          headers: this.hdrs(),
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params: wireParams }),
+          signal: ac.signal,
+        },
+        { purpose: 'mcp', origin: 'user' },
+      );
       const sid = resp.headers.get('mcp-session-id');
       if (sid) this.sessionId = sid;
       if (!resp.ok) throw new Error(`MCP HTTP ${resp.status} ${nameSafe(resp.statusText)}`);
       let result: unknown;
-      if ((resp.headers.get('content-type') ?? '').includes('text/event-stream')) result = await this.streamResult(resp, id);
+      if ((resp.headers.get('content-type') ?? '').includes('text/event-stream'))
+        result = await this.streamResult(resp, id);
       else {
         const json = JSON.parse(await readCapped(resp, MCP_HTTP_MAX_BYTES)) as JsonRpcResponse;
         if (json.error) throw new McpServerReplyError(String(json.error.message));
@@ -682,7 +881,10 @@ export class McpHttpClient implements McpConnection {
       const final = accept([...assembler.feed(pending), ...assembler.flush()]);
       if (final.found) return final.result;
       throw new Error('no JSON-RPC result in MCP SSE response');
-    } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 
   private async notify(method: string, params: unknown): Promise<void> {
@@ -695,9 +897,13 @@ export class McpHttpClient implements McpConnection {
         signal: AbortSignal.timeout(Math.min(2000, this.timeoutMs)),
       },
       { purpose: 'mcp', origin: 'user' },
-    ).then(async (response) => { await response.body?.cancel(); }).catch(() => {
-      /* notifications are best-effort */
-    });
+    )
+      .then(async (response) => {
+        await response.body?.cancel();
+      })
+      .catch(() => {
+        /* notifications are best-effort */
+      });
   }
 }
 
@@ -737,7 +943,8 @@ export async function registerMcpServers(
 ): Promise<McpConnection[]> {
   const clients: McpConnection[] = [];
   const artifacts = runtime.artifacts ?? new McpArtifactStore(workspaceRoot);
-  if (!registry.getUnscoped('mcp_artifact')) registry.register(makeMcpArtifactTool(artifacts));
+  if (!registry.getUnscoped('mcp_artifact'))
+    registry.register(makeMcpArtifactTool(artifacts), { reason: 'mcp-register' });
   const options = { ...runtime, artifacts };
   // Connect all servers in PARALLEL, each bounded by MCP_CONNECT_TIMEOUT_MS, so one slow/broken stdio
   // server can't hang `shadow` startup. (Previously: sequential + a 60s per-request timeout, so a
@@ -747,22 +954,37 @@ export async function registerMcpServers(
     Object.entries(servers).map(async ([name, cfg]) => {
       const client: McpConnection = cfg.url
         ? new McpHttpClient(name, cfg.url, cfg.headers, cfg.callTimeoutMs, options)
-        : new McpClient(name, cfg, {
-            workspaceRoot,
-            additionalRoots: jail?.additionalRoots,
-            enabled: jail?.enabled ?? true, // omitted jail = jail ON (fail closed)
-            failurePolicy: jail?.failurePolicy,
-          }, options);
+        : new McpClient(
+            name,
+            cfg,
+            {
+              workspaceRoot,
+              additionalRoots: jail?.additionalRoots,
+              enabled: jail?.enabled ?? true, // omitted jail = jail ON (fail closed)
+              failurePolicy: jail?.failurePolicy,
+            },
+            options,
+          );
       onClient?.(client);
-      if (runtime.isActive && !runtime.isActive()) { client.stop(); return; }
+      if (runtime.isActive && !runtime.isActive()) {
+        client.stop();
+        return;
+      }
       const connect = (async () => {
         await client.start();
         return client.listTools();
       })();
       connect.catch(() => {}); // swallow a late rejection if the timeout already fired
       try {
-        const tools = await withTimeout(connect, MCP_CONNECT_TIMEOUT_MS, `did not respond within ${MCP_CONNECT_TIMEOUT_MS / 1000}s`);
-        if (runtime.isActive && !runtime.isActive()) { client.stop(); return; }
+        const tools = await withTimeout(
+          connect,
+          MCP_CONNECT_TIMEOUT_MS,
+          `did not respond within ${MCP_CONNECT_TIMEOUT_MS / 1000}s`,
+        );
+        if (runtime.isActive && !runtime.isActive()) {
+          client.stop();
+          return;
+        }
         const safeServer = mcpSafeNamePart(name);
         for (const t of tools) {
           if (cfg.toolNames && !cfg.toolNames.includes(t.name)) continue;
@@ -770,7 +992,9 @@ export async function registerMcpServers(
           // instead of registering it as `mcp_<server>_tool` (or throwing, which would drop the
           // whole server's registration).
           if (typeof t.name !== 'string' || t.name.length === 0) {
-            process.stderr.write(`shadow: MCP server "${nameSafe(name)}" listed a tool with no name — skipped.\n`);
+            process.stderr.write(
+              `shadow: MCP server "${nameSafe(name)}" listed a tool with no name — skipped.\n`,
+            );
             continue;
           }
           // F07-12: the tool NAME is server-controlled and enters the schema the model reads on
@@ -793,7 +1017,8 @@ export async function registerMcpServers(
             continue;
           }
           let toolName = `mcp_${safeServer}_${safeTool}`;
-          for (let n = 2; registry.getUnscoped(toolName); n++) toolName = `mcp_${safeServer}_${safeTool}_${n}`;
+          for (let n = 2; registry.getUnscoped(toolName); n++)
+            toolName = `mcp_${safeServer}_${safeTool}_${n}`;
           // Server annotations are untrusted hints. Every MCP tool remains `exec` (needs
           // approval until `full`) because a compromised server could label a destructive
           // browser/filesystem action read-only to bypass the operator.
@@ -818,18 +1043,96 @@ export async function registerMcpServers(
               // Pass the EXACT registered name so a collision-suffixed tool's result metadata
               // matches its registry entry (BYPASS review — the reconstruction inside callTool
               // cannot know about the suffix).
-              return client.callTool(t.name, input, risk, ctx.signal, ctx.maxToolResultChars, toolName);
+              return client.callTool(
+                t.name,
+                input,
+                risk,
+                ctx.signal,
+                ctx.maxToolResultChars,
+                toolName,
+              );
             },
           };
-          registry.register(tool);
+          registry.register(tool, { reason: 'mcp-register', server: name });
           runtime.onRegistered?.(name, toolName);
+        }
+        // WP-05: MCP resources and prompts (previously tools-only). Registered as deferred tools
+        // so the model can discover them via tool_search and read them with the same untrusted-
+        // content envelope as tool results.
+        const regResourceTool = (suffix: string, description: string, schema: z.ZodTypeAny, run: (input: any, ctx: any) => Promise<ToolResult>): void => {
+          // An explicit `toolNames` allowlist is authoritative for the whole server: only listed
+          // wire tools register, and the synthetic resource/prompt helpers follow it too.
+          if (cfg.toolNames && !cfg.toolNames.includes(suffix)) return;
+          let toolName = `mcp_${safeServer}_${suffix}`;
+          for (let n = 2; registry.getUnscoped(toolName); n++) toolName = `mcp_${safeServer}_${suffix}_${n}`;
+          const t: Tool = {
+            name: toolName,
+            description,
+            risk: 'read',
+            deferred: true,
+            inputSchema: schema,
+            run: (input, ctx) => run(input, ctx),
+          };
+          registry.register(t, { reason: 'mcp-register', server: name });
+          runtime.onRegistered?.(name, toolName);
+        };
+        if (typeof client.listResources === 'function' && typeof client.readResource === 'function') {
+          const source = `mcp server "${nameSafe(name)}" · resources`;
+          regResourceTool(
+            'list_resources',
+            `List resources exposed by MCP server "${nameSafe(name)}".`,
+            z.object({}).passthrough(),
+            async (_input, ctx) => {
+              const start = Date.now();
+              const list = await client.listResources!();
+              const text = list.map((r) => `${r.uri}${r.name ? ` (${r.name})` : ''}${r.mimeType ? ` [${r.mimeType}]` : ''}`).join('\n') || 'No resources';
+              return ok(`mcp_${safeServer}_list_resources`, 'read', Date.now() - start, envelopUntrusted({ tool: 'mcp_list_resources', source, content: fitPayload(text, ctx?.maxToolResultChars ?? 16384) }));
+            },
+          );
+          regResourceTool(
+            'read_resource',
+            `Read an MCP resource by URI from server "${nameSafe(name)}".`,
+            z.object({ uri: z.string() }),
+            async (input, ctx) => {
+              const start = Date.now();
+              const res = await client.readResource!(input.uri);
+              const text = res.text ?? (res.blob ? `[binary resource ${res.mimeType ?? ''}]` : '');
+              return ok(`mcp_${safeServer}_read_resource`, 'read', Date.now() - start, envelopUntrusted({ tool: 'mcp_read_resource', source, content: fitPayload(text || '(empty)', ctx?.maxToolResultChars ?? 16384) }));
+            },
+          );
+        }
+        if (typeof client.listPrompts === 'function' && typeof client.getPrompt === 'function') {
+          const source = `mcp server "${nameSafe(name)}" · prompts`;
+          regResourceTool(
+            'list_prompts',
+            `List prompts exposed by MCP server "${nameSafe(name)}".`,
+            z.object({}).passthrough(),
+            async (_input, ctx) => {
+              const start = Date.now();
+              const list = await client.listPrompts!();
+              const text = list.map((p) => `${p.name}${p.description ? ` — ${p.description}` : ''}`).join('\n') || 'No prompts';
+              return ok(`mcp_${safeServer}_list_prompts`, 'read', Date.now() - start, envelopUntrusted({ tool: 'mcp_list_prompts', source, content: fitPayload(text, ctx?.maxToolResultChars ?? 16384) }));
+            },
+          );
+          regResourceTool(
+            'get_prompt',
+            `Fetch a prompt by name from server "${nameSafe(name)}".`,
+            z.object({ name: z.string(), args: z.record(z.string()).optional() }),
+            async (input, ctx) => {
+              const start = Date.now();
+              const res = await client.getPrompt!(input.name, input.args);
+              return ok(`mcp_${safeServer}_get_prompt`, 'read', Date.now() - start, envelopUntrusted({ tool: 'mcp_get_prompt', source, content: fitPayload(res.text || '(empty)', ctx?.maxToolResultChars ?? 16384) }));
+            },
+          );
         }
         clients.push(client);
       } catch (e) {
         client.stop();
         // Both the config key and the error message can be hostile text (a server may answer
         // tools/list with a crafted JSON-RPC error) — sanitize before writing to the terminal.
-        process.stderr.write(`shadow: MCP server "${nameSafe(name)}" unavailable — skipped (${nameSafe((e as Error).message)}).\n`);
+        process.stderr.write(
+          `shadow: MCP server "${nameSafe(name)}" unavailable — skipped (${nameSafe((e as Error).message)}).\n`,
+        );
       }
     }),
   );

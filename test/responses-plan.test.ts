@@ -255,6 +255,23 @@ async function withPlanFetch(
   try { await work(); } finally { globalThis.fetch = original; restore(); }
 }
 
+test('disabled reasoning replay neither requests nor records unsolicited opaque plan items', async () => {
+  const opaque: ResponsesReasoningItem = {
+    id: 'rs_1', type: 'reasoning', status: 'completed', summary: [], encrypted_content: 'sealed-fixture',
+  };
+  await withPlanFetch(async (_url, init) => {
+    assert.equal(JSON.parse(String(init?.body)).include, undefined);
+    return new Response('data: ' + JSON.stringify(terminal([opaque, call()])) + '\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }, async () => {
+    const client = new ResponsesProvider({ model: req.model, chatgptPlan: true, reasoningRoundtrip: 'none' });
+    const events = await collect(client.send(req));
+    assert.equal(ofType(events, 'response_reasoning_item').length, 0);
+    assert.equal(ofType(events, 'tool_call').length, 1);
+  });
+});
+
 test('plan HTTP errors preserve code/status/request ID and never retry or rewrite request', async () => {
   let calls = 0;
   await withPlanFetch(async (url, init) => {

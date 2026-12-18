@@ -1,4 +1,19 @@
-import type { CompletionRequest, ContentBlock, Effort, ImageBlock, Message, Provider, ResponsesReasoningItem, StopReason, ToolCall, ToolUseBlock } from '../provider/provider.js';
+import { createHash } from 'node:crypto';
+import type {
+  CompletionRequest,
+  ContentBlock,
+  Effort,
+  ImageBlock,
+  Message,
+  OutputCapWireDiagnostic,
+  Provider,
+  ResponsesReasoningItem,
+  StopReason,
+  ToolCall,
+  ToolUseBlock,
+} from '../provider/provider.js';
+import type { OutputCapDiagnostic, RequestResourceRecord } from './resourceUsage.js';
+import { capabilityRecordsForToolResult } from './capabilityLeverage.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { ToolContext, ToolResult, ToolRisk } from '../tools/types.js';
 import { fail } from '../tools/types.js';
@@ -7,6 +22,7 @@ import { isAutonomyAtLeast, needsApproval, type AutonomyLevel } from '../safety/
 import { isBashReadOnly, commandReadsOutsideRoots } from '../safety/bashReadOnly.js';
 import { classifyToolCall } from '../safety/classifier.js';
 import { resolvePermissionRule, type PermissionRule } from '../safety/rules.js';
+import { policyHiddenTools } from '../safety/policy.js';
 import type { ShadowConfig } from '../config.js';
 import { runHooks, runHookPhase, combineHookContexts } from '../hooks/runner.js';
 import { diagnosticsNoteFor } from './diagnostics.js';
@@ -16,6 +32,8 @@ import type { SandboxMode } from '../safety/sandboxPolicy.js';
 import { getLspService, lspNoteFor } from './lsp/index.js';
 import type { LspServiceConfig } from './lsp/service.js';
 import { spillIfOversized, spillReclaimedBody } from './toolSpill.js';
+import { modelSettings } from './modelSettings.js';
+import { AlternatingGuard } from './alternatingGuard.js';
 import { isFallbackEligible, resolveFallbackEntry } from '../provider/fallback.js';
 import { looksLikeTokenOverflow } from '../provider/stream.js';
 import type { UserQuestion } from './approval.js';
@@ -52,15 +70,24 @@ import { scrubControlTokens, scrubForDisplay, sanitizeTerminalEscapes } from '..
 import { approvalText } from '../util/approvalText.js';
 import { envelopeSafeSlice } from '../safety/envelope.js';
 import { hasKnownReasoningMarker } from '../provider/openai.js';
-import { DEFAULT_EFFORT, effortDirective } from './effort.js';
+import { clampEffortToScale, DEFAULT_EFFORT, effortDirective } from './effort.js';
 import { factsSection, opsFeedSection } from './system.js';
 import { resolve as resolvePath, join, dirname, basename, relative, sep } from 'node:path';
 import { readFileSync, realpathSync } from 'node:fs';
 import { extractMarkdownPlan, normalizePlanWriteInput } from '../tools/planModeTools.js';
 import { GLOBAL_DIR } from '../state/globalStore.js';
-import { CompletionGuard, completionAwaitsUser, completionPrompt, type CompletionPolicy } from './completion.js';
+import {
+  CompletionGuard,
+  completionAwaitsUser,
+  completionPrompt,
+  type CompletionPolicy,
+} from './completion.js';
 import type { ProjectCheckStore, CheckSelection } from '../checks/store.js';
+import { sourceFingerprint } from '../checks/sourceFingerprint.js';
 import { projectChecksInputSchema } from '../tools/projectChecks.js';
+import { projectDurableContinuity } from './continuity.js';
+import type { CapabilityWindow, CapabilityProjection } from './capabilityWindow.js';
+import { deferredInvokeInputSchema } from '../tools/deferredInvoke.js';
 
 /**
  * Path equality for the config gate that survives respelling: a case-insensitive filesystem
@@ -107,6 +134,10 @@ export interface LoopDeps {
   repetitionPenalty?: number;
   /** Reasoning depth for adaptive-thinking models; ignored by providers without it. */
   effort?: Effort;
+  /** Optional declared effort vocabulary from the active preset's capabilities block. */
+  effortScale?: readonly Effort[];
+  /** Apply the current session defaults to an activated preset. */
+  settingsFor?: (provider: Provider, model: string, entry?: ModelEntry) => ReturnType<typeof modelSettings>;
   /** Anthropic prompt-cache TTL for the stable prefix (default 5m). */
   cacheTtl?: '5m' | '1h';
   /** Anthropic fast mode (premium low-latency); ignored by other providers. */
@@ -179,7 +210,10 @@ export interface LoopDeps {
   baseUrl?: string;
   selfHosted?: boolean;
   /** Activate a fallback's complete entry (provider, endpoint and credentials), not just its id. */
-  resolveFallback?: (entry: ModelEntry, signal?: AbortSignal) => Promise<{ provider: Provider; model: string }>;
+  resolveFallback?: (
+    entry: ModelEntry,
+    signal?: AbortSignal,
+  ) => Promise<{ provider: Provider; model: string }>;
   parallelTools?: boolean;
   streamShell?: boolean;
   now?: () => number;
@@ -205,8 +239,8 @@ export interface LoopDeps {
    * Loop guard v2 thresholds (optional): cumulative per-(tool,args) failure limits — the
    * NUDGE refuses the Nth identical failing call with an explicit redirect; the FATAL limit
    * stops the run when the model ignores that redirect (existing fatal_tool_error plumbing).
-   * 0/0 disables the guard. Absent = built-in defaults (4/8); SHADOW_LOOP_GUARD_MAX_FAILS
-   * overrides both for tests and live diagnostics.
+   * The built-in defaults are 4 and 6. Zero disables the corresponding stage.
+   * SHADOW_LOOP_GUARD_MAX_FAILS sets the nudge and puts a floor of 6 on the fatal limit.
    */
   loopGuard2?: { nudge: number; fatal: number };
   /**
@@ -256,9 +290,14 @@ export interface LoopDeps {
    * inside executeProjectCheck before the inner shell is admitted. It can only DENY —
    * an allow still faces the full Shadow safety pipeline. Absent = ordinary loop.
    */
-  opsGate?: (call: { name: string; input: unknown }) => { allow: true } | { allow: false; reason: string };
+  opsGate?: (call: {
+    name: string;
+    input: unknown;
+  }) => { allow: true } | { allow: false; reason: string };
   /** Bounded evidence-based correction, sharing this run's original budget (at most two). */
   completion?: CompletionPolicy;
+  /** Optional session-scoped PR 1D stable capability projection. Absence is legacy behavior. */
+  capabilityWindow?: CapabilityWindow;
 }
 
 export interface LoopResult {
@@ -266,6 +305,13 @@ export interface LoopResult {
   finalAnswer: string;
   /** Iteration accounting at stop time (used/max), so consumers can label partial coverage N/M. */
   iterations?: { used: number; max: number };
+}
+
+interface TurnError {
+  code: string;
+  message: string;
+  /** The local breaker fired before any visible output or tool activity. */
+  reasoningOnlyLoop?: true;
 }
 
 /** Bad-tool-call-JSON corrections fed back to the model before giving up (per run). */
@@ -286,14 +332,14 @@ const LOOP_GUARD_FATAL_LIMIT = 6;
  * The consecutive-identical guard above is evaded by interleaving: a model that runs
  * verify(fail) → grep → edit → verify(fail) → … never trips it, and the incident measured
  * 27 identical failing verify commands / 455 auto-continued turns in 34 minutes. This guard
- * counts CUMULATIVE failures of the SAME (tool, error-code, normalized-args) key across the
+ * counts CUMULATIVE failures of the SAME (tool, normalized-args) key across the
  * whole run — interleaving no longer resets it. The NUDGE denies the 4th failing attempt with
  * an explicit redirect (the model has 3 full error transcripts in context); FATAL denies the
- * 8th and stops the run (existing fatal_tool_error plumbing). Any success of that key clears
+ * 6th and stops the run (existing fatal_tool_error plumbing). Any success of that key clears
  * its record; a genuine user steer clears all records.
  */
 const RECURRING_FAIL_NUDGE_LIMIT = 4;
-const RECURRING_FAIL_FATAL_LIMIT = 8;
+const RECURRING_FAIL_FATAL_LIMIT = 6;
 /** Bound on distinct failing keys tracked (LRU-evict oldest); pathological arg-churn must not grow memory. */
 const RECURRING_FAIL_KEYS_MAX = 64;
 /**
@@ -326,23 +372,23 @@ const POLLING_READ_TOOLS: ReadonlySet<string> = new Set([
 ]);
 /**
  * Loop guard v2 residual risks, recorded where the next engineer will look:
- * - KEY MUTATION BYPASS: the key is (resolved tool name, JSON of args). A model that churns
- *   args (whitespace, key order — JSON.stringify is insertion-order sensitive) gets fresh
- *   keys. Accepted: the incident model repeated byte-identical commands 27×; back-to-back
- *   repeats remain covered by the v1 consecutive guard; budget/max_iterations backstops all.
+ * - Keys normalize aliases, object order and shell descriptions. Distinct command strings
+ *   and execution options intentionally remain distinct, even when their results coincide.
  * - PER-MESSAGE SCOPE: records live on the AgentLoop instance and a fresh loop is built per
  *   user message, so the attempt budget resets on each user turn — consistent with the
  *   steer-clears-all philosophy (the user is the authority on unattended runaways).
  * - PARALLEL ASYMMETRY (deliberate): identical FAILING siblings in one batch DO trip each
  *   other (the v1 guard's per-sibling exemption does not apply here) — that is the incident
- *   shape; a uniform failing batch terminates by its third occurrence.
+ *   shape. With the defaults, two batches of three identical failures reach the stop.
  * - WAIT-LOOP COST: a legitimate identical-args retry that legitimately needs ≥4 attempts
  *   (e.g. an external service that must come up) is refused at the nudge limit; the escape
  *   hatch is raising loopGuardNudge or varying args (backoff), which is the correct pattern.
  */
 /** Synthetic tool_result content for a tool_use orphaned by an interrupt (ESC/Ctrl-C). */
-const INTERRUPTED_RESULT = 'Tool execution was interrupted (ESC / Ctrl-C) before this call produced a result.';
-const STEERED_RESULT = 'Tool execution was skipped because the user sent a new message before this call started.';
+const INTERRUPTED_RESULT =
+  'Tool execution was interrupted (ESC / Ctrl-C) before this call produced a result.';
+const STEERED_RESULT =
+  'Tool execution was skipped because the user sent a new message before this call started.';
 /** Synthetic tool_result content for a call never enlisted because a budget ceiling was already crossed (F04-10). */
 const BUDGET_SKIPPED_RESULT =
   'Tool execution was skipped because the session budget (iterations, tokens, cost, or wall clock) was reached before this call started.';
@@ -354,6 +400,8 @@ export class AgentLoop {
   private repairAttempts = 0; // malformed-JSON tool-arg retries
   private toolUseRetries = 0; // distinct budget: tool_use signaled but no call parsed
   private consecutivePauseTurns = 0; // bounded pause_turn continuation guard
+  private readonly alternatingGuard = new AlternatingGuard();
+  private loopGuardFired = false;
   private lastCallSig: string | null = null; // loop guard: signature of the previous tool call
   private consecutiveRepeats = 0; // loop guard: how many times that signature ran back-to-back
   /**
@@ -373,7 +421,10 @@ export class AgentLoop {
   private lastBatchSig: string | null = null;
   private consecutiveBatchRepeats = 0;
   private lastBatchAllOk = false;
-  private readonly recurringNoopCalls = new Map<string, { sameOutCount: number; lastOut: string; denied: number }>();
+  private readonly recurringNoopCalls = new Map<
+    string,
+    { sameOutCount: number; lastOut: string; denied: number }
+  >();
   /**
    * Read-before-edit tracker. Session-scoped when the caller passes one (same reason as
    * `approvals`: a loop is built per user message, so a per-loop instance forgot every read from
@@ -383,6 +434,9 @@ export class AgentLoop {
   private readonly readTracker: ReadTracker;
   private readonly approvedPlanExitIds = new Set<string>();
   private fallbackUsed = false;
+  private providerAttemptSeq = 0;
+  private providerAttemptFallback = false;
+  private lastOutputCapDiagnostic: OutputCapDiagnostic | undefined;
   /**
    * F04-06: the healer runs on EVERY request build, but its duplicate-drop observation must be
    * reported once per assistant message, not once per turn. Keyed on the (immutable) message
@@ -600,17 +654,21 @@ export class AgentLoop {
     // Loop guard v2/v3: a genuine user steer is the authority on whether to keep trying — the
     // cumulative per-key failure and polling records are stale advice now. Clear them wholesale.
     this.recurringFailures.clear();
+    this.lastCallSig = null;
+    this.consecutiveRepeats = 0;
+    this.repairAttempts = 0;
+    this.toolUseRetries = 0;
     this.resetPollingLoopGuards();
     return true;
   }
 
   private resetPollingLoopGuards(): void {
+    this.alternatingGuard.reset();
     this.lastBatchSig = null;
     this.consecutiveBatchRepeats = 0;
     this.lastBatchAllOk = false;
     this.recurringNoopCalls.clear();
   }
-
 
   /**
    * Every approval goes through here so all four call sites get an id and an abort race for
@@ -621,9 +679,9 @@ export class AgentLoop {
     return settleWithAbort(this.deps.gate.request(full), this.modelSignal);
   }
 
-
   setAutonomy(level: AutonomyLevel): void {
     this.autonomy = level;
+    this.deps.capabilityWindow?.invalidate();
     this.deps.bus.emit({ type: 'autonomy', level });
   }
 
@@ -632,8 +690,10 @@ export class AgentLoop {
    * owns serialization/cancellation and must supply a unique call id. */
   async runToolCall(call: ToolCall): Promise<ToolResult> {
     const risk = this.deps.registry.get(call.name)?.risk ?? 'read';
-    if (this.preExecutionCancelled()) return fail(call.name, risk, 0, 'cancelled', 'Action interrupted.');
-    if (this.deps.budget.checkSpending(this.now())) return fail(call.name, risk, 0, 'budget_exhausted', 'Action budget exhausted.');
+    if (this.preExecutionCancelled())
+      return fail(call.name, risk, 0, 'cancelled', 'Action interrupted.');
+    if (this.deps.budget.checkSpending(this.now()))
+      return fail(call.name, risk, 0, 'budget_exhausted', 'Action budget exhausted.');
     let result: ToolResult | undefined;
     const unsubscribe = this.deps.bus.on((event) => {
       if (event.type === 'tool_end' && event.call.id === call.id) result = event.result;
@@ -642,9 +702,21 @@ export class AgentLoop {
       const outcome = await this.executeCall(call);
       if (result) return result;
       const block = outcome.block;
-      const summary = 'content' in block && typeof block.content === 'string' ? block.content : 'Action did not execute.';
-      return fail(call.name, risk, 0, this.deps.signal.aborted ? 'cancelled' : 'not_executed', summary, !outcome.isFatal);
-    } finally { unsubscribe(); }
+      const summary =
+        'content' in block && typeof block.content === 'string'
+          ? block.content
+          : 'Action did not execute.';
+      return fail(
+        call.name,
+        risk,
+        0,
+        this.deps.signal.aborted ? 'cancelled' : 'not_executed',
+        summary,
+        !outcome.isFatal,
+      );
+    } finally {
+      unsubscribe();
+    }
   }
 
   /**
@@ -657,14 +729,19 @@ export class AgentLoop {
   }
 
   /** Hot-swap the active model mid-session (used by the TUI `/model` picker). */
-  setProvider(provider: Provider, model: string): void {
+  setProvider(provider: Provider, model: string, entry?: ModelEntry): void {
+    this.alternatingGuard.reset();
     this.deps.provider = provider;
     this.deps.model = model;
+    Object.assign(this.deps, this.deps.settingsFor?.(provider, model, entry) ?? modelSettings(undefined, provider, model, entry));
+    this.deps.budget.setModel(model);
+    this.deps.capabilityWindow?.invalidate();
   }
 
   /** Update permission rules mid-session (used by `/permissions` edits). */
   setPermissionRules(rules: PermissionRule[]): void {
     this.deps.permissionRules = rules;
+    this.deps.capabilityWindow?.invalidate();
   }
 
   /**
@@ -673,7 +750,9 @@ export class AgentLoop {
    * persisted todo list is hidden when the model has no way to update it.
    */
   private controlStateBlocks(): string[] {
-    const capabilities = { has: (name: string): boolean => this.deps.registry.get(name) !== undefined };
+    const capabilities = {
+      has: (name: string): boolean => this.deps.registry.get(name) !== undefined,
+    };
     // NOTE: the iteration-budget counter is deliberately NOT here. controlStateBlocks() feeds BOTH
     // the live system prompt AND the durable compaction `continuity` snapshot (maybeCompact). A
     // per-turn counter baked into a summary would freeze a stale "12/30 left" as authoritative
@@ -682,6 +761,12 @@ export class AgentLoop {
       this.deps.planMode?.block(capabilities) ?? '',
       this.deps.mission?.block(capabilities) ?? '',
       capabilities.has('todo_write') ? (this.deps.todoList?.block() ?? '') : '',
+      projectDurableContinuity(this.deps.workspaceRoot, {
+        jobId: this.deps.currentWorkId,
+        sessionId: this.deps.sessionLog ? SessionLog.sessionIdFromPath(this.deps.sessionLog.path) : undefined,
+        autonomy: this.autonomy,
+        includeActiveJobs: !this.deps.currentWorkId,
+      }),
     ];
   }
 
@@ -742,7 +827,9 @@ export class AgentLoop {
       );
     }
     if (!this.deps.nestedAgent) {
-      const authBlock = renderEngagementAuthPromptBlock(readEngagementAuth(this.deps.workspaceRoot));
+      const authBlock = renderEngagementAuthPromptBlock(
+        readEngagementAuth(this.deps.workspaceRoot),
+      );
       if (authBlock) blocks.push(authBlock);
     }
     return blocks.join('\n\n');
@@ -756,6 +843,8 @@ export class AgentLoop {
     aggressiveKeep = false,
     /** The request's volatile tail (caching path) — counted so it cannot hide from the trigger. */
     volatileSuffix?: string,
+    /** Candidate PR 1D projection; compaction counting must match the next main request. */
+    capability?: CapabilityProjection,
   ): Promise<boolean> {
     // 11.6.0 information survival: persist a body BEFORE any reclaim tombstones it, so the
     // sentinel carries a read_file locator instead of pointing at the void. Context stays fs-free
@@ -765,39 +854,57 @@ export class AgentLoop {
       ? SessionLog.sessionIdFromPath(this.deps.sessionLog.path)
       : undefined;
     const spillBody = (toolName: string, toolCallId: string, body: string): string | null =>
-      spillReclaimedBody({ workspaceRoot: this.deps.workspaceRoot, sessionId: spillSessionId, toolName, toolCallId, body });
+      spillReclaimedBody({
+        workspaceRoot: this.deps.workspaceRoot,
+        sessionId: spillSessionId,
+        toolName,
+        toolCallId,
+        body,
+      });
     // P1B-02: cheap in-place reclamation FIRST — clear stale compactable tool_result bodies before
     // the (expensive) summarizer round-trip. Silent by design; if it frees enough, the summarizer
     // no-ops this turn. Wrapped so a microcompaction failure can never suppress the real fallback.
     try {
-      this.deps.context.microcompact(provider, spillBody);
+      if (this.deps.context.microcompact(provider, spillBody, model)) {
+        this.deps.capabilityWindow?.historyRewritten();
+      }
     } catch {
       /* best-effort optimization; summarization below remains the safety net */
     }
-    const result = await this.deps.context.maybeSummarize(provider, model, force, this.modelSignal, {
-      system,
-      volatileSuffix,
-      tools: this.deps.registry.toSchemas(),
-      temperature: this.deps.temperature,
-      spillBody,
-      continuity: [
-        this.deps.continuityState ?? '',
-        ...this.controlStateBlocks(),
-      ].filter((s) => s.trim()).join('\n\n'),
-      beforeCompact: () => {
-        if (this.deps.hooks?.pre_compact?.length) {
-          runHookPhase('pre_compact', this.deps.hooks.pre_compact, { workspaceRoot: this.deps.workspaceRoot });
-        }
+    const result = await this.deps.context.maybeSummarize(
+      provider,
+      model,
+      force,
+      this.modelSignal,
+      {
+        system,
+        volatileSuffix,
+        tools: capability?.toolSchemaProjection ?? this.deps.registry.toSchemas(),
+        temperature: this.deps.temperature,
+        spillBody,
+        continuity: [this.deps.continuityState ?? '', ...this.controlStateBlocks()]
+          .filter((s) => s.trim())
+          .join('\n\n'),
+        beforeCompact: () => {
+          if (this.deps.hooks?.pre_compact?.length) {
+            void runHookPhase('pre_compact', this.deps.hooks.pre_compact, {
+              workspaceRoot: this.deps.workspaceRoot,
+            });
+          }
+        },
+        aggressiveKeep,
       },
-      aggressiveKeep,
-    });
+    );
     if (result === 'summarized' || result === 'truncated') {
+      this.deps.capabilityWindow?.historyRewritten();
       this.deps.bus.emit({ type: 'compaction', trigger: 'auto', degraded: result === 'truncated' });
       // post_compact hooks assume a summary handoff just replaced old history — running them
       // after a degraded (tombstone-only) reclaim would fire them in a context that was never
       // rewritten, so they run only on a real summarization.
       if (result === 'summarized' && this.deps.hooks?.post_compact?.length) {
-        runHookPhase('post_compact', this.deps.hooks.post_compact, { workspaceRoot: this.deps.workspaceRoot });
+        await runHookPhase('post_compact', this.deps.hooks.post_compact, {
+          workspaceRoot: this.deps.workspaceRoot,
+        });
       }
     }
     // F04-11: compaction failure is VISIBLE. A degraded compaction gets a warning on the bus
@@ -811,7 +918,8 @@ export class AgentLoop {
     // both "the endpoint threw" and "we never called it" sent a user chasing a serve-side problem
     // that did not exist: swapping models appeared to fix it only because a larger budget moved
     // the tail guard off the boundary.
-    const failed = result === 'truncated' || result === 'failed' || result === 'failed-short-history';
+    const failed =
+      result === 'truncated' || result === 'failed' || result === 'failed-short-history';
     if (failed && this.deps.context.consumeDegradedReport()) {
       const reason = this.deps.context.takeFailureReason();
       const report =
@@ -829,7 +937,12 @@ export class AgentLoop {
                 title: 'Compaction failed',
                 body: `The context summarizer was called and did not deliver${reason ? ` (${reason})` : ''}, and no local reclamation was possible — context is still over budget. The next request may fail.`,
               };
-      this.deps.bus.emit({ type: 'finding', severity: 'warn', title: report.title, body: report.body });
+      this.deps.bus.emit({
+        type: 'finding',
+        severity: 'warn',
+        title: report.title,
+        body: report.body,
+      });
       this.deps.sessionLog?.record({ kind: 'compaction_degraded', mode: result });
     }
     return result === 'summarized' || result === 'truncated';
@@ -850,8 +963,12 @@ export class AgentLoop {
     const unsubscribe = this.deps.bus.on((event) => {
       this.completionGuard?.observe(event);
     });
-    try { return await this.runWithCompletion(); }
-    finally { unsubscribe(); this.completionGuard = undefined; }
+    try {
+      return await this.runWithCompletion();
+    } finally {
+      unsubscribe();
+      this.completionGuard = undefined;
+    }
   }
 
   private async runWithCompletion(): Promise<LoopResult> {
@@ -859,6 +976,8 @@ export class AgentLoop {
     let finalAnswer = '';
     let emptyResponseAttempts = 0;
     let emptyNudgeSent = false;
+    let reasoningRetryUsed = false;
+    let pendingRetry: { provider: Provider; model: string; signal: AbortSignal } | undefined;
 
     // Plan 3.1 — fresh per-turn LSP note budget (session cap persists inside the service).
     // Resolves/creates the cached service; no server spawns until a relevant file is written.
@@ -889,7 +1008,10 @@ export class AgentLoop {
           const snap = budget.snapshot(this.now());
           const axis = stop === 'budget' ? budget.spendingAxis(this.now()) : undefined;
           const elapsedMin = Math.round(snap.elapsedSec / 60);
-          const elapsedText = elapsedMin >= 60 ? `${Math.floor(elapsedMin / 60)}h ${elapsedMin % 60}m` : `${Math.round(snap.elapsedSec)}s`;
+          const elapsedText =
+            elapsedMin >= 60
+              ? `${Math.floor(elapsedMin / 60)}h ${elapsedMin % 60}m`
+              : `${Math.round(snap.elapsedSec)}s`;
           const detail =
             stop === 'max_iterations'
               ? `Reached iteration ceiling (${snap.iterations}/${budget.iterationLimit}). Pass --long-horizon or --max-iterations 0 for long runs.`
@@ -901,7 +1023,10 @@ export class AgentLoop {
           bus.emit({
             type: 'finding',
             severity: 'warn',
-            title: stop === 'max_iterations' ? 'Iteration limit reached' : `Budget ceiling reached (${axis ?? 'budget'})`,
+            title:
+              stop === 'max_iterations'
+                ? 'Iteration limit reached'
+                : `Budget ceiling reached (${axis ?? 'budget'})`,
             body: detail,
           });
         }
@@ -933,7 +1058,11 @@ export class AgentLoop {
         const sideDoorExit = this.deps.planMode?.consumeUnapprovedExit() ?? null;
         if (sideDoorExit && this.deps.mission?.snapshot().phase === 'planning') {
           try {
-            this.deps.mission.onPlanApproved({ title: sideDoorExit.title, path: sideDoorExit.path, tasks: sideDoorExit.tasks });
+            this.deps.mission.onPlanApproved({
+              title: sideDoorExit.title,
+              path: sideDoorExit.path,
+              tasks: sideDoorExit.tasks,
+            });
           } catch {
             /* mission continuity is best-effort; the turn proceeds regardless */
           }
@@ -958,42 +1087,77 @@ export class AgentLoop {
       } catch {
         /* a broken ops store must not kill the turn; the feed returns when it heals */
       }
-      // Prompt-caching adapters (declaration-driven — Provider.promptCaching, never name-matched)
-      // keep system + persisted history as a cache-stable prefix and deliver the volatile suffix
-      // at the message tail. On those, ALL volatile per-turn state (facts, effort, plan/mission/
-      // todo, iteration budget) travels in the tail so a todo_write or memory write never busts
-      // the cached prefix. Non-caching adapters keep today's all-in-system placement — exactly
-      // ONE channel carries each block per request (they fold the suffix into system themselves).
-      const caching = this.deps.provider.promptCaching === true;
-      // Rebuild the system prompt each turn: base profile + the live effort directive
-      // (model-agnostic — see agent/effort.ts) + plan/todo blocks. Joined with blank
-      // lines so sections never glue together; empties are dropped. The facts section sits
-      // right after the styled base — byte-identical to the pre-11.6.0 baked placement.
-      const sys = (
-        caching
-          ? [this.deps.system, this.runtimeContext()]
-          : [this.deps.system, facts, opsFeed, effortDirective(this.effort), ...this.controlStateBlocks(), this.runtimeContext()]
-      )
-        .filter((s) => s && s.trim())
-        .join('\n\n');
-      // Volatile per-turn state, delivered at the MESSAGE TAIL by caching adapters so it stays
-      // OUT of the cached prefix and out of compaction continuity (see renderIterationBudgetBlock).
-      // Caching path: facts index + effort + control blocks (plan/mission/todo), then the budget
-      // counter LAST. Non-caching path: those live in the system above; the tail carries only the
-      // budget counter. Emits NOTHING when every component is empty (unlimited loop, no live state).
-      // Hoisted above the compaction check so its size is COUNTED (integration-review adj2): the
-      // tail is real request payload — a large plan/todo/facts tail must not hide from the trigger.
-      const volatileSuffix = (
-        caching
-          ? [facts, opsFeed, effortDirective(this.effort), ...this.controlStateBlocks(), this.renderIterationBudgetBlock()]
-          : [this.renderIterationBudgetBlock()]
-      )
-        .filter((s) => s && s.trim())
-        .join('\n\n') || undefined;
+      // Prepare stable and volatile request state atomically. Legacy keeps the existing provider-
+      // dependent placement byte-for-byte. Frozen mode captures only the base system + tool schema
+      // projection and moves every live/security/control surface into the trailing suffix; adapters
+      // without caching fold that suffix AFTER the stable system, preserving its bytes.
+      const renderRequestState = (): {
+        sys: string;
+        volatileSuffix?: string;
+        capability?: CapabilityProjection;
+      } => {
+        const capability = this.deps.capabilityWindow?.prepare({
+          provider: this.deps.provider.name,
+          model: this.deps.model,
+          stableSystem: this.deps.system,
+        });
+        const caching = this.deps.provider.promptCaching === true;
+        const effectiveEffort = clampEffortToScale(this.effort, this.deps.effortScale);
+        const inPlanMode = this.deps.planMode?.active === true;
+        const sys = capability
+          ? capability.stableSystemProjection
+          : (caching
+              ? [this.deps.system, this.runtimeContext()]
+              : [
+                  this.deps.system,
+                  facts,
+                  opsFeed,
+                  effortDirective(effectiveEffort, { planMode: inPlanMode }),
+                  ...this.controlStateBlocks(),
+                  this.runtimeContext(),
+                ]
+            )
+              .filter((s) => s && s.trim())
+              .join('\n\n');
+        const volatileSuffix = capability
+          ? [
+              facts,
+              opsFeed,
+              effortDirective(effectiveEffort, { planMode: inPlanMode }),
+              ...this.controlStateBlocks(),
+              this.runtimeContext(),
+              this.renderIterationBudgetBlock(),
+              ...capability.trailingNotices,
+            ]
+              .filter((s) => s && s.trim())
+              .join('\n\n') || undefined
+          : (caching
+              ? [
+                  facts,
+                  opsFeed,
+                  effortDirective(effectiveEffort, { planMode: inPlanMode }),
+                  ...this.controlStateBlocks(),
+                  this.renderIterationBudgetBlock(),
+                ]
+              : [this.renderIterationBudgetBlock()]
+            )
+              .filter((s) => s && s.trim())
+              .join('\n\n') || undefined;
+        return { sys, volatileSuffix, capability };
+      };
+      const preflight = renderRequestState();
       // Check immediately before EVERY provider request. Doing this only after tool execution made
       // text-only sessions skip proactive compaction and depend on a server overflow to recover.
       try {
-        await this.maybeCompact(this.deps.provider, this.deps.model, sys, false, false, volatileSuffix);
+        await this.maybeCompact(
+          this.deps.provider,
+          this.deps.model,
+          preflight.sys,
+          false,
+          false,
+          preflight.volatileSuffix,
+          preflight.capability,
+        );
       } catch (err) {
         // Compaction is an optimization; a failed summary must not tear down the turn. But the
         // failure itself must be VISIBLE (F04-11): the estimator/harvest/trim paths can throw on
@@ -1016,29 +1180,56 @@ export class AgentLoop {
       if (this.steerRequested && !this.absorbSteerAtBoundary()) {
         return this.stop('interrupted', finalAnswer);
       }
-      const req: CompletionRequest = {
-        model: this.deps.model,
-        system: sys,
-        systemVolatileSuffix: volatileSuffix,
-        // Defense-in-depth: an already-corrupt history (e.g. a snapshot taken mid-
-        // interrupt by an older build) can end on an assistant tool_use with no
-        // matching tool_result — which 400s every request. Heal it before sending.
-        messages: this.healDanglingToolUses(context.requestMessages()),
-        tools: this.deps.registry.toSchemas(),
-        maxOutputTokens: this.deps.maxOutputTokens,
-        temperature: this.deps.temperature,
-        topP: this.deps.topP,
-        presencePenalty: this.deps.presencePenalty,
-        repetitionPenalty: this.deps.repetitionPenalty,
-        effort: this.effort,
-        cacheTtl: this.deps.cacheTtl,
-        fastMode: this.deps.fastMode,
-        // Hard interrupts and user steering both cancel MODEL work. Tools continue to receive
-        // only deps.signal so a steering prompt cannot orphan a side effect in the background.
-        signal: this.modelSignal,
+      // A real history rewrite invalidates the candidate generation. Re-prepare AFTER compaction so
+      // the main request refreshes exactly once, then remains stable until the next hard boundary.
+      const makeRequest = (): CompletionRequest => {
+        const requestState = renderRequestState();
+        return {
+          model: this.deps.model,
+          system: requestState.sys,
+          systemVolatileSuffix: requestState.volatileSuffix,
+          // Defense-in-depth: an already-corrupt history (e.g. a snapshot taken mid-
+          // interrupt by an older build) can end on an assistant tool_use with no
+          // matching tool_result — which 400s every request. Heal it before sending.
+          messages: this.healDanglingToolUses(context.requestMessages()),
+          ...(() => {
+            if (requestState.capability) {
+              return {
+                tools: this.withoutHiddenTools(requestState.capability.toolSchemaProjection),
+                registryRevision: requestState.capability.registryRevision,
+              };
+            }
+            const projection = this.deps.registry.schemasWithRevision();
+            return { tools: this.withoutHiddenTools(projection.schemas), registryRevision: projection.revision };
+          })(),
+          maxOutputTokens: this.deps.maxOutputTokens,
+          temperature: this.deps.temperature,
+          topP: this.deps.topP,
+          presencePenalty: this.deps.presencePenalty,
+          repetitionPenalty: this.deps.repetitionPenalty,
+          effort: clampEffortToScale(this.effort, this.deps.effortScale),
+          cacheTtl: this.deps.cacheTtl,
+          fastMode: this.deps.fastMode,
+          // Hard interrupts and user steering both cancel MODEL work. Tools continue to receive
+          // only deps.signal so a steering prompt cannot orphan a side effect in the background.
+          signal: this.modelSignal,
+        };
       };
 
-      const turn = await this.runProviderTurnWithFallback(this.deps.provider, req);
+      // A thinking-only loop gets at most one new generation per run. Re-enter
+      // through the regular budget, pause, steering and spend checks above.
+      // Keep the intervention off disk and out of future requests. Do not
+      // silently send the recovery request to a fallback or a switched model.
+      const retry = pendingRetry;
+      pendingRetry = undefined;
+      const recovering = retry && !retry.signal.aborted;
+      if (recovering && (retry.provider !== this.deps.provider || retry.model !== this.deps.model)) {
+        bus.emit({ type: 'error', message: 'Reasoning retry cancelled because the model changed.' });
+        return this.stop('provider_error', finalAnswer);
+      }
+      const turn = recovering
+        ? await this.retryReasoningOnce(retry.provider, makeRequest())
+        : await this.runProviderTurnWithFallback(makeRequest);
       budget.tick();
       this.guard?.recordStep();
 
@@ -1048,6 +1239,23 @@ export class AgentLoop {
       const providerFailed = turn.providerError !== undefined;
       const turnInterrupted = this.modelSignal.aborted;
       const turnIncomplete = providerFailed || turnInterrupted;
+      if (turn.providerError?.reasoningOnlyLoop && !turnInterrupted) {
+        if (
+          !reasoningRetryUsed && !budget.check(this.now()) &&
+          !turn.text && !turn.toolCalls.length && !turn.badCalls.length && !turn.stopReason
+        ) {
+          reasoningRetryUsed = true;
+          pendingRetry = { provider: this.deps.provider, model: this.deps.model, signal: this.modelSignal };
+          bus.emit({
+            type: 'finding',
+            severity: 'warn',
+            title: 'Reasoning loop stopped',
+            body: 'The model repeated its plan before answering. Retrying once on the same model.',
+          });
+          continue;
+        }
+        this.emitProviderError(turn.providerError);
+      }
 
       // Recover tool calls a weaker model emitted as TEXT (e.g. <tool_call>{…}</tool_call>,
       // call:NAME{…}, {"tool_calls":[…]}) instead of via the native channel — only when the
@@ -1057,17 +1265,18 @@ export class AgentLoop {
       // !badJsonMsg guard is intentionally absent here — a clean TEXT call must still be
       // recovered even when a *separate* native attempt was malformed; `toolCalls.length===0`
       // already prevents double-executing a real native call.
-      if (!turnIncomplete && turn.toolCalls.length === 0) {
+      const cleanFinish = turn.stopReason === 'end_turn' || turn.stopReason === 'tool_use';
+      if (!turnIncomplete && cleanFinish && turn.toolCalls.length === 0) {
         const isKnown = (n: string): boolean => this.deps.registry.get(n) !== undefined;
         const toCalls = (calls: { name: string; input: unknown }[]): ToolCall[] =>
           calls.map((c, i) => ({ id: `txt_${this.now()}_${i}`, name: c.name, input: c.input }));
         const fromText = turn.text ? sniffToolCalls(turn.text, isKnown) : null;
+        // A model may discuss a possible call in reasoning, discard it, and give its answer.
+        // Only look for a stranded call on a completed turn with no visible reply.
         const fromThinking =
-          fromText && fromText.calls.length > 0
-            ? null
-            : turn.thinkingText
-              ? sniffToolCalls(turn.thinkingText, isKnown)
-              : null;
+          !turn.text.trim() && turn.thinkingText
+            ? sniffToolCalls(turn.thinkingText, isKnown)
+            : null;
         if (fromText && fromText.calls.length > 0) {
           turn.toolCalls = toCalls(fromText.calls);
           turn.text = fromText.cleaned;
@@ -1086,7 +1295,9 @@ export class AgentLoop {
           // straight through (NOT via the JSON repair ladder, which would mangle the markers).
           const patch = extractPatchBlock(turn.text);
           if (patch) {
-            turn.toolCalls = [{ id: `txt_${this.now()}_patch`, name: 'apply_patch', input: { patch: patch.patch } }];
+            turn.toolCalls = [
+              { id: `txt_${this.now()}_patch`, name: 'apply_patch', input: { patch: patch.patch } },
+            ];
             turn.text = patch.cleaned;
           }
         }
@@ -1121,6 +1332,10 @@ export class AgentLoop {
         turn.text.trim().length === 0;
       if (cleanEmptyEndTurn) {
         emptyResponseAttempts += 1;
+        if (recovering) {
+          bus.emit({ type: 'error', message: 'The reasoning retry produced no answer or tool call.' });
+          return this.stop('provider_error', finalAnswer);
+        }
         if (emptyResponseAttempts < MAX_EMPTY_RESPONSE_ATTEMPTS) {
           // Corrective nudge: give the model honest guidance instead of silently re-asking the
           // unchanged prompt. Sent ONCE per recovery sequence so the message history stays clean
@@ -1133,7 +1348,8 @@ export class AgentLoop {
               content: [
                 {
                   type: 'text',
-                  text: 'Your previous response was empty — no text and no tool call. ' +
+                  text:
+                    'Your previous response was empty — no text and no tool call. ' +
                     'Please respond to the task now with an actual answer or a tool call.',
                 },
               ],
@@ -1141,7 +1357,12 @@ export class AgentLoop {
           }
           // Bounded backoff before the re-request; first retry waits, second waits a little longer.
           const delayMs = EMPTY_RESPONSE_BACKOFF_MS[emptyResponseAttempts - 1] ?? 0;
-          bus.emit({ type: 'retry', attempt: emptyResponseAttempts, delayMs, reason: 'empty response' });
+          bus.emit({
+            type: 'retry',
+            attempt: emptyResponseAttempts,
+            delayMs,
+            reason: 'empty response',
+          });
           await this.delay(delayMs);
           continue;
         }
@@ -1179,16 +1400,31 @@ export class AgentLoop {
           // Stamp the producing model so a later /model switch drops these (their
           // signatures / encrypted blobs are only valid for the model that issued them).
           if ('redactedData' in tb) {
-            assistantBlocks.push({ type: 'redacted_thinking', data: tb.redactedData, model: this.deps.model });
+            assistantBlocks.push({
+              type: 'redacted_thinking',
+              data: tb.redactedData,
+              model: this.deps.model,
+            });
           } else if (tb.signature) {
-            assistantBlocks.push({ type: 'thinking', thinking: tb.thinking, signature: tb.signature, model: this.deps.model });
+            assistantBlocks.push({
+              type: 'thinking',
+              thinking: tb.thinking,
+              signature: tb.signature,
+              model: this.deps.model,
+            });
           }
         }
       }
       if (turn.text) assistantBlocks.push({ type: 'text', text: turn.text });
       if (!turnIncomplete) {
         for (const c of turn.toolCalls) {
-          assistantBlocks.push({ type: 'tool_use', id: c.id, name: c.name, input: c.input, ...(c.signature ? { signature: c.signature } : {}) });
+          assistantBlocks.push({
+            type: 'tool_use',
+            id: c.id,
+            name: c.name,
+            input: c.input,
+            ...(c.signature ? { signature: c.signature } : {}),
+          });
         }
       }
       if (assistantBlocks.length) {
@@ -1196,10 +1432,16 @@ export class AgentLoop {
         if (turnIncomplete) {
           assistantMessage.interrupted = true;
         } else if (turn.providerReasoning) {
-          assistantMessage.providerReasoning = { ...turn.providerReasoning, model: this.deps.model };
+          assistantMessage.providerReasoning = {
+            ...turn.providerReasoning,
+            model: this.deps.model,
+          };
         }
         if (!turnIncomplete && turn.responsesReasoning?.length) {
-          assistantMessage.responsesReasoning = { model: this.deps.model, items: turn.responsesReasoning };
+          assistantMessage.responsesReasoning = {
+            model: this.deps.model,
+            items: turn.responsesReasoning,
+          };
         }
         context.append(assistantMessage);
         if (!turnIncomplete && turn.thinkingText.trim()) {
@@ -1249,6 +1491,73 @@ export class AgentLoop {
       // deliberately excluded and must never reach executeCall.
       if (providerFailed) return this.stop('provider_error', finalAnswer);
 
+      // A syntactically complete slot can still be one part of a truncated batch.
+      // Pair every committed call without dispatching ANY sibling, including calls
+      // with optional arguments that would otherwise run with their defaults.
+      if (turn.toolCalls.length && (turn.stopReason === 'max_tokens' || turn.stopReason === 'refusal')) {
+        const retry = turn.stopReason === 'max_tokens' && this.repairAttempts < MAX_REPAIR_ATTEMPTS;
+        const reason = turn.stopReason === 'refusal'
+          ? 'Tool batch not executed because the provider refused the request.'
+          : 'Tool batch not executed because the response hit the output token limit.' +
+            (retry ? ' Reissue complete calls in a smaller batch.' : '');
+        const results = turn.toolCalls.map((call) => {
+          bus.emit({ type: 'tool_denied', call, reason });
+          return this.resultBlock(call.id, false, reason);
+        });
+        context.append({ role: 'user', synthetic: true, content: results });
+        this.deps.sessionLog?.recordSnapshot?.(context, this.toolTurn);
+        if (this.deps.signal.aborted) return this.stop('interrupted', finalAnswer);
+        if (this.steerRequested) {
+          if (this.absorbSteerAtBoundary()) continue;
+          return this.stop('interrupted', finalAnswer);
+        }
+        if (retry) {
+          bus.emit({
+            type: 'retry',
+            attempt: ++this.repairAttempts,
+            delayMs: 0,
+            reason: 'tool batch truncated at output token limit',
+          });
+          continue;
+        }
+      }
+
+      // A max_tokens stop belongs to THIS provider turn. `finalAnswer` deliberately retains
+      // useful visible progress across tool turns so a later budget/interrupt can report it,
+      // but reusing that cumulative value here turns an earlier "let me inspect..." narration
+      // into the final answer when a reasoning-only turn spends its whole cap thinking. That
+      // also hides the empty stop from headless exit handling. Keep prior progress in history,
+      // while reporting only visible text from the turn that actually hit the cap.
+      // A malformed-only native response has no parsed slots to pair. Keep its
+      // existing bounded JSON correction path when there was no visible answer.
+      const malformedOnly = turn.badCalls.length > 0 && !turn.text.trim() && turn.toolCalls.length === 0;
+      if (turn.stopReason === 'max_tokens' && !malformedOnly) {
+        const currentTurnAnswer = turn.text;
+        if (!currentTurnAnswer.trim()) {
+          const d = this.lastOutputCapDiagnostic;
+          const detail = d
+            ? ` (model=${d.model}; configured cap=${d.configuredOutputCap}; wire cap=${d.wireOutputCap ?? 'unknown'}; source=${d.capSource}; output=${d.outputTokens ?? 'unknown'}${d.reasoningTokens !== undefined ? `, reasoning=${d.reasoningTokens}` : ''}). `
+            : ' ';
+          bus.emit({
+            type: 'error',
+            message: `Model hit the output-token cap before producing an answer${detail}Raise --max-output-tokens only if the endpoint supports a larger cap, lower reasoning effort, or shorten the request.`,
+          });
+        }
+        return this.stop('max_tokens', currentTurnAnswer);
+      }
+
+      // A refusal ends the turn, but not the way `end_turn` does: the endpoint declined to
+      // produce the answer. Surface it as such so the user is not left staring at an empty
+      // reply that looks like a normal finish — and so a retry/correction path can react.
+      if (turn.stopReason === 'refusal') {
+        if (!finalAnswer.trim()) {
+          finalAnswer =
+            'The model declined to continue this turn (provider stop reason: refusal). ' +
+            'No answer was produced.';
+        }
+        return this.stop('refusal', finalAnswer);
+      }
+
       // No tools requested. Either the task is done, OR the model TRIED to call a
       // tool but its JSON was unrepairable — in which case feed the error back and
       // let it retry (the load-bearing local-model fix) rather than stop silently.
@@ -1269,12 +1578,11 @@ export class AgentLoop {
               content: [
                 {
                   type: 'text',
-                  text:
-                    turn.namelessCall
-                      ? `Your previous message tried to call a tool, but its tool name was omitted ` +
-                        `(${turn.badJsonMsg}). Re-send the tool call WITH the tool name.`
-                      : `Your previous message tried to call a tool, but its arguments were not valid JSON ` +
-                        `(${turn.badJsonMsg}). Re-send the tool call with valid JSON arguments and nothing else.`,
+                  text: turn.namelessCall
+                    ? `Your previous message tried to call a tool, but its tool name was omitted ` +
+                      `(${turn.badJsonMsg}). Re-send the tool call WITH the tool name.`
+                    : `Your previous message tried to call a tool, but its arguments were not valid JSON ` +
+                      `(${turn.badJsonMsg}). Re-send the tool call with valid JSON arguments and nothing else.`,
                 },
               ],
             });
@@ -1289,29 +1597,25 @@ export class AgentLoop {
         if (turn.stopReason === 'tool_use') {
           if (this.toolUseRetries < MAX_REPAIR_ATTEMPTS) {
             this.toolUseRetries += 1;
-            bus.emit({ type: 'retry', attempt: this.toolUseRetries, delayMs: 0, reason: 'tool call signaled but none parsed' });
+            bus.emit({
+              type: 'retry',
+              attempt: this.toolUseRetries,
+              delayMs: 0,
+              reason: 'tool call signaled but none parsed',
+            });
             context.append({
               role: 'user',
               synthetic: true,
-              content: [{ type: 'text', text: 'You indicated a tool call but none was received. Re-send it using the function-calling format.' }],
+              content: [
+                {
+                  type: 'text',
+                  text: 'You indicated a tool call but none was received. Re-send it using the function-calling format.',
+                },
+              ],
             });
             continue;
           }
           return this.stop('fatal_tool_error', finalAnswer);
-        }
-
-        // A max_tokens stop belongs to THIS provider turn. `finalAnswer` deliberately retains
-        // useful visible progress across tool turns so a later budget/interrupt can report it,
-        // but reusing that cumulative value here turns an earlier "let me inspect..." narration
-        // into the final answer when a reasoning-only turn spends its whole cap thinking. That
-        // also hides the empty stop from headless exit handling. Keep prior progress in history,
-        // while reporting only visible text from the turn that actually hit the cap.
-        if (turn.stopReason === 'max_tokens') {
-          const currentTurnAnswer = turn.text;
-          if (!currentTurnAnswer.trim()) {
-            bus.emit({ type: 'error', message: 'Model hit the output-token cap before producing an answer — raise --max-output-tokens (reasoning models need headroom).' });
-          }
-          return this.stop('max_tokens', currentTurnAnswer);
         }
 
         // A paused long turn (server `pause_turn`): the partial assistant turn is
@@ -1323,18 +1627,11 @@ export class AgentLoop {
           return this.stop('pause_turn', finalAnswer);
         }
         this.consecutivePauseTurns = 0;
-        // A refusal ends the turn, but not the way `end_turn` does: the endpoint declined to
-        // produce the answer. Surface it as such so the user is not left staring at an empty
-        // reply that looks like a normal finish — and so a retry/correction path can react.
-        if (turn.stopReason === 'refusal') {
-          if (!finalAnswer.trim()) {
-            finalAnswer =
-              'The model declined to continue this turn (provider stop reason: refusal). ' +
-              'No answer was produced.';
-          }
-          return this.stop('refusal', finalAnswer);
-        }
-        if ((turn.stopReason ?? 'end_turn') === 'end_turn' && this.requestCompletionCorrection(finalAnswer)) continue;
+        if (
+          (turn.stopReason ?? 'end_turn') === 'end_turn' &&
+          (await this.requestCompletionCorrection(finalAnswer))
+        )
+          continue;
         // The wall-clock ceiling binds even on a clean end_turn: if the deadline passed DURING
         // this turn (a slow final provider call), the run exceeded its time budget — report a
         // budget stop with the text as partial coverage instead of claiming an on-time success.
@@ -1345,10 +1642,12 @@ export class AgentLoop {
       // Execute tool calls (parallel when configured); collect results into one user turn.
       // Forward progress: reset malformed-call counters only when the turn was clean (not mixed
       // valid + malformed calls, which would otherwise keep resetting repairAttempts forever).
-      if (!turn.badJsonMsg) this.repairAttempts = 0;
+      if (turn.badCalls.length === 0) this.repairAttempts = 0;
       this.toolUseRetries = 0;
       this.consecutivePauseTurns = 0;
       bus.emit({ type: 'mode', mode: 'acting' });
+      this.loopGuardFired = false;
+      let singleExecution: { result: ToolResult; body: string } | undefined;
       const resultBlocks: ContentBlock[] = [];
       // Images a tool (view_image) loaded this turn — appended AFTER all tool_result blocks
       // so the user turn stays "tool_results first" (Anthropic's ordering rule), then images.
@@ -1366,10 +1665,12 @@ export class AgentLoop {
           // synthetic result so the model sees WHY they did not run. checkSpending (not check):
           // the iteration cap bounds provider turns, not the tools of the final turn.
           if (this.deps.budget.checkSpending(this.now())) {
-            for (const rest of calls.slice(i)) blocks.push(this.resultBlock(rest.id, false, BUDGET_SKIPPED_RESULT));
+            for (const rest of calls.slice(i))
+              blocks.push(this.resultBlock(rest.id, false, BUDGET_SKIPPED_RESULT));
             return { blocks, fatal: false };
           }
-          const { block, isFatal, images } = await this.executeCall(call);
+          const { block, isFatal, images, executed } = await this.executeCall(call);
+          if (calls.length === 1) singleExecution = executed;
           blocks.push(block);
           if (images) turnImages.push(...images);
           if (isFatal) return { blocks, fatal: true };
@@ -1398,13 +1699,9 @@ export class AgentLoop {
                   ? 'Shadow stopped this repeated-batch loop; stop polling and report status or choose a different approach on the next user turn.'
                   : 'Do NOT repeat the same polling batch. If waiting on background agents, end your turn to receive task-notifications, or take a genuinely different action.');
               for (const call of turn.toolCalls) {
-                bus.emit({
-                  type: 'tool_denied',
-                  call,
-                  reason: isFatalBatch
+                this.denyLoopCall(call, isFatalBatch
                     ? 'repeated identical tool batch persisted after loop guard v3'
-                    : 'repeated identical tool batch (loop guard v3)',
-                });
+                    : 'repeated identical tool batch (loop guard v3)');
                 resultBlocks.push(this.resultBlock(call.id, false, msg));
               }
               if (isFatalBatch) fatal = true;
@@ -1462,19 +1759,31 @@ export class AgentLoop {
         const parts = turn.toolCalls.map((call) => {
           const decision = admit.then(() => this.decideAdmission());
           const part = decision.then(
-            (verdict): Promise<{ block: ContentBlock; isFatal: boolean; images?: ImageBlock[]; sig?: string }> | { block: ContentBlock; isFatal: boolean; images?: ImageBlock[]; sig?: string } => {
+            (
+              verdict,
+            ):
+              | Promise<{
+                  block: ContentBlock;
+                  isFatal: boolean;
+                  images?: ImageBlock[];
+                  sig?: string;
+                }>
+              | { block: ContentBlock; isFatal: boolean; images?: ImageBlock[]; sig?: string } => {
               if (verdict === 'cancelled') return this.cancelledCall(call);
               if (verdict === 'budget') {
-                return { block: this.resultBlock(call.id, false, BUDGET_SKIPPED_RESULT), isFatal: false };
+                return {
+                  block: this.resultBlock(call.id, false, BUDGET_SKIPPED_RESULT),
+                  isFatal: false,
+                };
               }
               // Freeze the guard at its pre-batch state for each sibling (see above).
               this.lastCallSig = guardSig;
               this.consecutiveRepeats = guardRepeats;
               // Tag the result with this call's guard signature (executeCall canonicalizes
               // call.name first) so the post-batch step can advance the cross-turn counter.
-              return this.executeCall(call).then((r) => ({
-                ...r,
-                sig: `${call.name}:${safeJson(call.input) ?? ''}`,
+              return this.executeCall(call).then(({ block, isFatal, images }) => ({
+                block, isFatal, images,
+                sig: this.canonicalCallSig(call),
               }));
             },
           );
@@ -1485,8 +1794,14 @@ export class AgentLoop {
           // A rejecting part must never kill the turn: settle it into a synthetic failed block
           // so every tool_use stays paired and the post-batch guard step below still runs.
           return part.catch(
-            (err): { block: ContentBlock; isFatal: boolean; images?: ImageBlock[]; sig?: string } => ({
-              block: this.resultBlock(call.id, false, `Tool dispatch failed: ${(err as Error)?.message ?? err}`),
+            (
+              err,
+            ): { block: ContentBlock; isFatal: boolean; images?: ImageBlock[]; sig?: string } => ({
+              block: this.resultBlock(
+                call.id,
+                false,
+                `Tool dispatch failed: ${(err as Error)?.message ?? err}`,
+              ),
               isFatal: true,
             }),
           );
@@ -1494,7 +1809,9 @@ export class AgentLoop {
         const resolved = await Promise.all(parts);
         // Advance the cross-turn guard by ONE step from the signatures actually admitted
         // (admission order = array order; see the snapshot comment above).
-        const ranSigs = resolved.map((p) => p.sig).filter((s): s is string => typeof s === 'string');
+        const ranSigs = resolved
+          .map((p) => p.sig)
+          .filter((s): s is string => typeof s === 'string');
         if (ranSigs.length > 0) {
           const last = ranSigs[ranSigs.length - 1]!;
           const uniform = ranSigs.every((s) => s === last);
@@ -1523,17 +1840,25 @@ export class AgentLoop {
         ),
       );
       // Track whether every call in this mixed batch succeeded (failing batches belong to v2).
-      if (!batchDenied && currentBatchSig !== null && resultBlocks.length === turn.toolCalls.length) {
+      if (
+        !batchDenied &&
+        currentBatchSig !== null &&
+        resultBlocks.length === turn.toolCalls.length
+      ) {
         this.lastBatchAllOk = resultBlocks.every((b) => b.type === 'tool_result' && b.ok === true);
       }
       // A mixed turn (some calls ran, some had malformed JSON) silently dropped the bad
       // ones — tell the model so it can resend them, alongside the good calls' results.
-      if (turn.badCalls.length > 0) {
+      const needsRepair = turn.badCalls.length > 0 && !fatal && !this.steerRequested;
+      if (needsRepair && this.repairAttempts >= MAX_REPAIR_ATTEMPTS) {
+        fatal = true;
+      } else if (needsRepair) {
+        this.repairAttempts += 1;
         resultBlocks.push({
           type: 'text',
           text:
             `Note: ${turn.badCalls.length} tool call(s) in your last message could not be run ` +
-            `(${turn.badCalls.join('; ')}). Re-send those calls correctly.`,
+            `(${turn.badCalls.join('; ')}). Re-send those calls correctly. Do not repeat calls that already succeeded.`,
         });
       }
       // Drain completed background sub-agent notifications at this paired tool-result boundary
@@ -1548,9 +1873,45 @@ export class AgentLoop {
         this.consecutiveRepeats = 0;
         this.resetPollingLoopGuards();
       }
+      // Compare only completed single-call turns. Preserve every original result
+      // and put the intervention after the pairs, so it is visible on all wires.
+      const onlyCall = turn.toolCalls.length === 1 ? turn.toolCalls[0] : undefined;
+      if (
+        !onlyCall || fatal || needsRepair || this.steerRequested || this.deps.signal.aborted ||
+        midTurnNotifications.length || !(this.recurringFailNudgeLimit || this.recurringFailFatalLimit)
+      ) {
+        this.alternatingGuard.reset();
+      } else {
+        const cycle = this.alternatingGuard.observe({
+          call: onlyCall,
+          result: singleExecution?.result,
+          deniedByGuard: this.loopGuardFired,
+          signature: this.canonicalCallSig(onlyCall),
+          output: singleExecution?.body ?? '',
+          readOnly: this.isPollingNoopCandidate(onlyCall),
+          nudge: this.recurringFailNudgeLimit,
+          fatal: this.recurringFailFatalLimit,
+        });
+        if (cycle) {
+          this.loopGuardFired = true;
+          fatal = cycle.fatal;
+          bus.emit({
+            type: 'finding',
+            title: 'Alternating tool loop',
+            body: cycle.message,
+            severity: fatal ? 'error' : 'warn',
+          });
+          resultBlocks.push({ type: 'text', text: cycle.message });
+        }
+      }
       // Images loaded by view_image ride the same user turn, after the tool_result blocks.
       if (turnImages.length > 0) resultBlocks.push(...turnImages);
-      context.append({ role: 'user', content: resultBlocks });
+      context.append({
+        role: 'user',
+        synthetic: true,
+        content: resultBlocks,
+        ...(this.loopGuardFired ? { loopGuard: true } : {}),
+      });
       // Snapshot AFTER the results are paired. The only recordSnapshot call used to run before
       // tools executed, so the newest snapshot ended on an unpaired tool_use for every stop
       // reason that isn't a clean finish — max_iterations, budget ceiling, fatal tool error,
@@ -1583,14 +1944,43 @@ export class AgentLoop {
 
       const stop2 = budget.check(this.now());
       if (stop2) return this.stop(stop2, finalAnswer);
-
+      if (needsRepair && this.repairAttempts > 0) {
+        bus.emit({
+          type: 'retry',
+          attempt: this.repairAttempts,
+          delayMs: 0,
+          reason: 'malformed calls in tool batch',
+        });
+      }
     }
+  }
+
+  private retryReasoningOnce(provider: Provider, request: CompletionRequest) {
+    const note: Message = {
+      role: 'user',
+      synthetic: true,
+      loopGuard: true,
+      content: [{
+        type: 'text',
+        text: 'The previous response repeated a plan without producing an answer. ' +
+          'Use the existing results. Do not restate the plan or repeat completed work. ' +
+          'Answer concisely or explain the blocker.',
+      }],
+    };
+    return this.runProviderTurn(provider, { ...request, messages: [...request.messages, note] }, 'repetition_loop');
+  }
+
+  private emitProviderError(error: TurnError): void {
+    // A provider error may echo request data or carry terminal escapes.
+    this.deps.bus.emit({
+      type: 'error',
+      message: redactString(sanitizeTerminalEscapes(`${error.code}: ${error.message}`, false)),
+    });
   }
 
   /** Try the active model; on context overflow force-compact once; else fallback-eligible swap. */
   private async runProviderTurnWithFallback(
-    provider: Provider,
-    req: CompletionRequest,
+    makeRequest: () => CompletionRequest,
   ): Promise<{
     text: string;
     toolCalls: ToolCall[];
@@ -1602,16 +1992,47 @@ export class AgentLoop {
     badJsonMsg?: string;
     badCalls: string[];
     namelessCall: boolean;
-    providerError?: { code: string; message: string };
+    providerError?: TurnError;
   }> {
     let model = this.deps.model;
-    let activeProvider = provider;
+    let activeProvider = this.deps.provider;
+    let req = makeRequest();
+    const tryFallback = async (code: string, message: string): Promise<boolean> => {
+      if (activeProvider.allowAutomaticFallback === false || req.signal?.aborted || this.fallbackUsed ||
+          !isFallbackEligible(code, message, parseHttpStatus(code))) return false;
+      const entries = this.deps.models ?? [];
+      const fb = resolveFallbackEntry(model, entries, this.deps.fallbackModel, {
+        provider: activeProvider.name,
+        baseUrl: activeProvider.baseUrl ?? this.deps.baseUrl,
+        selfHosted: activeProvider.selfHosted ?? this.deps.selfHosted,
+        selection: activeProvider.selection,
+      });
+      if (!fb || fb.model === model ||
+          (!this.deps.resolveFallback && !canReuseProviderForFallback(model, fb, entries))) return false;
+      const activated = this.deps.resolveFallback
+        ? await this.deps.resolveFallback(fb, req.signal)
+        : { provider: activeProvider, model: fb.model };
+      if (req.signal?.aborted) return false;
+      this.fallbackUsed = true;
+      this.providerAttemptFallback = true;
+      const from = model;
+      model = activated.model;
+      activeProvider = activated.provider;
+      this.setProvider(activeProvider, model, fb);
+      // The first retry already needs the destination's sampling, effort directive,
+      // prompt caching placement, and registry projection.
+      req = makeRequest();
+      this.deps.bus.emit({ type: 'model_fallback', from, to: model, reason: message });
+      return true;
+    };
     // F08-06: rung counter for the reactive overflow ladder (was a single-shot boolean).
     let overflowRung = 0;
     const interruptedTurn = () => ({
       text: '',
       toolCalls: [] as ToolCall[],
-      thinkingBlocks: [] as Array<{ thinking: string; signature: string } | { redactedData: string }>,
+      thinkingBlocks: [] as Array<
+        { thinking: string; signature: string } | { redactedData: string }
+      >,
       thinkingText: '',
       badCalls: [] as string[],
       namelessCall: false,
@@ -1627,9 +2048,16 @@ export class AgentLoop {
         ? SessionLog.sessionIdFromPath(this.deps.sessionLog.path)
         : undefined;
       const spillBody = (toolName: string, toolCallId: string, body: string): string | null =>
-        spillReclaimedBody({ workspaceRoot: this.deps.workspaceRoot, sessionId: spillSessionId, toolName, toolCallId, body });
+        spillReclaimedBody({
+          workspaceRoot: this.deps.workspaceRoot,
+          sessionId: spillSessionId,
+          toolName,
+          toolCallId,
+          body,
+        });
       const stripped = this.deps.context.stripImageBlocks();
       const shrank = this.deps.context.shrinkForOverflow(spillBody);
+      if (stripped > 0 || shrank) this.deps.capabilityWindow?.historyRewritten();
       let recompacted = false;
       try {
         recompacted = await this.maybeCompact(activeProvider, model, this.deps.system, true, true);
@@ -1645,24 +2073,40 @@ export class AgentLoop {
               shrank ? 'shrunk kept tail' : '',
             ]
               .filter(Boolean)
-              .join(', ')} (re-compact threw: ${(recompactErr as Error)?.message ?? recompactErr}) — retrying with reclaimed context`,
+              .join(
+                ', ',
+              )} (re-compact threw: ${(recompactErr as Error)?.message ?? recompactErr}) — retrying with reclaimed context`,
           };
         }
         throw recompactErr;
       }
       return {
         recovered: stripped > 0 || shrank || recompacted,
-        why: `context overflow — ${[
-          stripped > 0 ? `stripped ${stripped} image block(s)` : '',
-          shrank ? 'shrunk kept tail' : '',
-          recompacted ? 're-compacted with a shorter tail' : '',
-        ]
-          .filter(Boolean)
-          .join(', ') || 'no further reclamation possible'} — retrying`,
+        why: `context overflow — ${
+          [
+            stripped > 0 ? `stripped ${stripped} image block(s)` : '',
+            shrank ? 'shrunk kept tail' : '',
+            recompacted ? 're-compacted with a shorter tail' : '',
+          ]
+            .filter(Boolean)
+            .join(', ') || 'no further reclamation possible'
+        } — retrying`,
       };
     };
     for (let attempt = 0; attempt < 4; attempt++) {
       if (req.signal?.aborted) return interruptedTurn();
+      // A fallback or overflow/history rewrite is a hard capability boundary. Refresh the frozen
+      // projection before the retry; soft MCP changes alone leave the existing generation intact.
+      const retryCapability = this.deps.capabilityWindow?.prepare({
+        provider: activeProvider.name,
+        model,
+        stableSystem: this.deps.system,
+      });
+      if (retryCapability) {
+        req.system = retryCapability.stableSystemProjection;
+        req.tools = retryCapability.toolSchemaProjection;
+        req.registryRevision = retryCapability.registryRevision;
+      }
       try {
         // Always send LIVE context (after a compact retry it shrinks), still healing any
         // dangling tool_use pairs so a corrupt snapshot can't 400 the retry.
@@ -1687,7 +2131,13 @@ export class AgentLoop {
         // that consumed attempt 0 buys a 4th request INSIDE the loop so the rung-2-reclaimed
         // context is actually sent (fresh messages, healing, and overflow handling all intact —
         // the old after-loop fall-through re-sent the pre-ladder req.messages instead).
-        if (activeProvider.allowAutomaticFallback !== false && err && !turn.text && turn.toolCalls.length === 0 && looksLikeTokenOverflow(err.message)) {
+        if (
+          activeProvider.allowAutomaticFallback !== false &&
+          err &&
+          !turn.text &&
+          turn.toolCalls.length === 0 &&
+          looksLikeTokenOverflow(err.message)
+        ) {
           let recovered = false;
           let why = '';
           const warnLadderThrow = (ladderErr: unknown): void => {
@@ -1743,83 +2193,23 @@ export class AgentLoop {
                 'kept-tail shrinking. In the TUI: /clear the session or /rewind to an earlier turn. In ' +
                 'headless or web runs: start a fresh session, or switch to a model with a larger window.',
             });
-            this.deps.sessionLog?.record({ kind: 'compaction_degraded', mode: 'overflow_irrecoverable' });
+            this.deps.sessionLog?.record({
+              kind: 'compaction_degraded',
+              mode: 'overflow_irrecoverable',
+            });
             turn.providerError = { code: 'context_overflow', message: err.message };
           }
         }
-        if (
-          attempt === 0 &&
-          activeProvider.allowAutomaticFallback !== false &&
-          err &&
-          !turn.text &&
-          turn.toolCalls.length === 0 &&
-          // An error frame / truncated stream still emits done('end_turn'); allow fallback there
-          // too (it only fires when `err` is set + the turn is empty anyway).
-          (!turn.stopReason || turn.stopReason === 'end_turn') &&
-          !turn.badJsonMsg &&
-          isFallbackEligible(err.code, err.message, parseHttpStatus(err.code))
-        ) {
-          const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, {
-            provider: activeProvider.name,
-            baseUrl: activeProvider.baseUrl ?? this.deps.baseUrl,
-            selfHosted: activeProvider.selfHosted ?? this.deps.selfHosted,
-          });
-          if (
-            !req.signal?.aborted &&
-            !this.fallbackUsed &&
-            fb &&
-            fb.model !== model &&
-            (this.deps.resolveFallback || canReuseProviderForFallback(model, fb, this.deps.models ?? []))
-          ) {
-            const activated = this.deps.resolveFallback
-              ? await this.deps.resolveFallback(fb, req.signal)
-              : { provider: activeProvider, model: fb.model };
-            if (req.signal?.aborted) return turn;
-            this.fallbackUsed = true;
-            const from = model;
-            model = activated.model;
-            activeProvider = activated.provider;
-            this.deps.provider = activeProvider;
-            this.deps.model = model;
-            this.deps.budget.setModel(model);
-            this.deps.bus.emit({ type: 'model_fallback', from, to: model, reason: err.message });
-            continue;
-          }
-        }
+        if (attempt === 0 && err && !turn.text && !turn.toolCalls.length && !turn.badJsonMsg &&
+            (!turn.stopReason || turn.stopReason === 'end_turn') &&
+            await tryFallback(err.code, err.message)) continue;
         return turn;
       } catch (err) {
         if (req.signal?.aborted) return interruptedTurn();
         const e = err as Error;
         const code = e.message.split(':')[0]?.trim() ?? 'error';
-        const fb = resolveFallbackEntry(model, this.deps.models ?? [], this.deps.fallbackModel, {
-            provider: activeProvider.name,
-            baseUrl: activeProvider.baseUrl ?? this.deps.baseUrl,
-            selfHosted: activeProvider.selfHosted ?? this.deps.selfHosted,
-          });
-        if (
-          attempt === 0 &&
-          activeProvider.allowAutomaticFallback !== false &&
-          !req.signal?.aborted &&
-          !this.fallbackUsed &&
-          fb &&
-          fb.model !== model &&
-          (this.deps.resolveFallback || canReuseProviderForFallback(model, fb, this.deps.models ?? [])) &&
-          isFallbackEligible(code, e.message, parseHttpStatus(code))
-        ) {
-          const activated = this.deps.resolveFallback
-            ? await this.deps.resolveFallback(fb, req.signal)
-            : { provider: activeProvider, model: fb.model };
-          if (req.signal?.aborted) return interruptedTurn();
-          this.fallbackUsed = true;
-          const from = model;
-          model = activated.model;
-          activeProvider = activated.provider;
-          this.deps.provider = activeProvider;
-          this.deps.model = model;
-          this.deps.budget.setModel(model);
-          this.deps.bus.emit({ type: 'model_fallback', from, to: model, reason: e.message });
-          continue;
-        }
+        if (attempt === 0 && await tryFallback(code, e.message)) continue;
+        if (req.signal?.aborted) return interruptedTurn();
         throw err;
       }
     }
@@ -1839,6 +2229,7 @@ export class AgentLoop {
   private async runProviderTurn(
     provider: Provider,
     req: CompletionRequest,
+    retryReason?: 'repetition_loop',
   ): Promise<{
     text: string;
     toolCalls: ToolCall[];
@@ -1850,12 +2241,19 @@ export class AgentLoop {
     badJsonMsg?: string;
     badCalls: string[];
     namelessCall: boolean;
-    providerError?: { code: string; message: string };
+    providerError?: TurnError;
   }> {
     const t0 = this.now();
+    this.lastOutputCapDiagnostic = undefined;
+    const logicalTurnId = `turn_${this.turnIndex}`;
+    const requestAttemptId = `${logicalTurnId}_provider_${++this.providerAttemptSeq}`;
+    const purpose = this.providerAttemptFallback ? 'fallback' as const : 'main' as const;
+    this.providerAttemptFallback = false;
     let text = '';
     const toolCalls: ToolCall[] = [];
-    const thinkingBlocks: Array<{ thinking: string; signature: string } | { redactedData: string }> = [];
+    const thinkingBlocks: Array<
+      { thinking: string; signature: string } | { redactedData: string }
+    > = [];
     let thinkingText = '';
     let providerReasoning: { text: string; field: 'reasoning_content' | 'reasoning' } | undefined;
     const responsesReasoning: ResponsesReasoningItem[] = [];
@@ -1863,27 +2261,49 @@ export class AgentLoop {
     let badJsonMsg: string | undefined;
     let namelessCall = false;
     const badCalls: string[] = [];
-    let providerError: { code: string; message: string } | undefined;
+    let providerError: TurnError | undefined;
+    let sawToolOrMixedOutput = false;
     // Web-console metrics: time to the first visible token (text OR thinking — whichever the
     // model leads with), and the raw per-request usage so the `usage` event can carry this
     // iteration's numbers alongside the turn-cumulative Budget snapshot.
     let ttftMs: number | undefined;
     let iterUsage:
-      | { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }
+      | {
+          inputTokens: number;
+          outputTokens: number;
+          cacheReadTokens?: number;
+          cacheWriteTokens?: number;
+          reasoningTokens?: number;
+        }
       | undefined;
+    let outputCap: OutputCapWireDiagnostic | undefined;
 
     try {
-      this.deps.context.captureRequestMetadata({ system: req.system, tools: req.tools, messages: req.messages, model: req.model, provider: provider.name });
+      this.deps.context.captureRequestMetadata({
+        system: req.system,
+        systemVolatileSuffix: req.systemVolatileSuffix,
+        tools: req.tools,
+        messages: req.messages,
+        model: req.model,
+        provider: provider.name,
+        registryRevision: req.registryRevision,
+      });
       for await (const ev of provider.send(req)) {
         if (req.signal?.aborted) break; // hard interrupt or user steering — stop consuming now
         switch (ev.type) {
+          case 'output_cap_diagnostic':
+            outputCap = ev.data;
+            break;
           case 'diagnostic':
             // Completed main-request diagnostics follow the existing bus→session-log path.
             // SubagentBus intentionally does not forward debug, nor is abort logging promised.
             this.deps.bus.emit({
               type: 'debug',
               code: ev.code,
-              message: JSON.stringify({ ...ev.data, requestedMaxOutputTokens: req.maxOutputTokens }),
+              message: JSON.stringify({
+                ...ev.data,
+                requestedMaxOutputTokens: req.maxOutputTokens,
+              }),
             });
             break;
           case 'notice':
@@ -1903,6 +2323,7 @@ export class AgentLoop {
             this.deps.bus.emit({ type: 'text', delta: ev.delta });
             break;
           case 'thinking':
+            if (ev.mixedOutput) sawToolOrMixedOutput = true;
             if (ttftMs === undefined) ttftMs = this.now() - t0;
             thinkingText += ev.delta;
             this.deps.bus.emit({ type: 'thinking', delta: ev.delta });
@@ -1940,6 +2361,7 @@ export class AgentLoop {
               outputTokens: ev.outputTokens,
               cacheReadTokens: ev.cacheReadTokens,
               cacheWriteTokens: ev.cacheWriteTokens,
+              reasoningTokens: ev.reasoningTokens,
             };
             const snap = this.deps.budget.snapshot(this.now());
             // Feed the guardrail its WINDOW cost increment (session cost is cumulative).
@@ -1949,7 +2371,7 @@ export class AgentLoop {
               this.lastGuardCostUsd = snap.costUSD;
             }
             const pct =
-              this.deps.context.estimateTokens(provider) / Math.max(1, this.deps.context.budget());
+              this.deps.context.estimateTokens(provider, req.model) / Math.max(1, this.deps.context.budget());
             this.deps.bus.emit({
               type: 'usage',
               inputTokens: snap.inputTokens,
@@ -1971,18 +2393,22 @@ export class AgentLoop {
             break;
           }
           case 'error':
-            // Sanitize then redact: a provider error body can echo the request (incl. the key) AND
-            // carry raw terminal escapes (a gateway reflecting a URL, or hostile server bytes).
-            // This bus event is the SINGLE render source for provider errors (headless + TUI both
-            // print it verbatim), so sanitizing here at the emit site covers every renderer.
-            this.deps.bus.emit({
-              type: 'error',
-              message: redactString(sanitizeTerminalEscapes(`${ev.code}: ${ev.message}`, false)),
-            });
+            // Defer ONLY this local detection until runWithCompletion can check
+            // the charged budget. A provider-supplied error code is insufficient.
+            if (
+              ev.code === 'repetition_loop' && ev.recoverable && ev.loopChannel === 'thinking' &&
+              !sawToolOrMixedOutput && !providerError && !text && !toolCalls.length &&
+              !badCalls.length && !stopReason && provider.allowAutomaticFallback !== false &&
+              provider === this.deps.provider && req.model === this.deps.model
+            ) {
+              providerError = { code: ev.code, message: ev.message, reasoningOnlyLoop: true };
+              break;
+            }
+            this.emitProviderError(ev);
             if (ev.code === 'bad_tool_json' || ev.code === 'nameless_tool_call') {
-              badJsonMsg = ev.message;
+              badJsonMsg = ev.message || ev.code;
               if (ev.code === 'nameless_tool_call') namelessCall = true;
-              badCalls.push(ev.message); // every recoverable tool-call error, so a mixed turn can feed them all back
+              badCalls.push(badJsonMsg); // every recoverable tool-call error, so a mixed turn can feed them all back
             } else providerError = { code: ev.code, message: ev.message };
             // The bus 'error' event above is the SINGLE user-facing render for provider errors.
             // We deliberately do NOT throw here (it used to double-render: the TUI runOne catch
@@ -1996,7 +2422,8 @@ export class AgentLoop {
             stopReason = ev.stopReason;
             break;
           case 'tool_call_partial':
-            break; // surfaced to the HUD in M3; ignored here
+            sawToolOrMixedOutput = true;
+            break;
         }
       }
     } catch (err) {
@@ -2006,11 +2433,79 @@ export class AgentLoop {
     } finally {
       this.deps.bus.emit({ type: 'latency', ms: this.now() - t0 });
     }
-    return { text, toolCalls, thinkingBlocks, thinkingText, providerReasoning, responsesReasoning, stopReason, badJsonMsg, badCalls, namelessCall, providerError };
+    // Coverage is deliberately conservative until every transport/auxiliary attempt is instrumented.
+    // A final usage frame proves this provider call's usage, not the whole request topology.
+    const coverage = iterUsage ? 'partial' as const : 'unknown' as const;
+    const record: RequestResourceRecord = {
+      logicalTurnId,
+      requestAttemptId,
+      attemptId: this.deps.currentWorkId,
+      purpose,
+      attemptNumber: this.providerAttemptSeq,
+      isRetry: purpose === 'fallback' || Boolean(retryReason ?? outputCap?.retryReason),
+      retryReason: retryReason ?? outputCap?.retryReason,
+      provider: provider.name,
+      model: req.model,
+      configuredOutputCap: req.maxOutputTokens,
+      wireOutputCap: outputCap?.wireOutputCap,
+      capSource: outputCap?.capSource ?? 'unknown',
+      uncachedInputTokens: iterUsage?.inputTokens,
+      cacheReadTokens: iterUsage?.cacheReadTokens,
+      cacheWriteTokens: iterUsage?.cacheWriteTokens,
+      outputTokens: iterUsage?.outputTokens,
+      reasoningTokens: iterUsage?.reasoningTokens,
+      wallMs: Math.max(0, this.now() - t0),
+      ttftMs,
+      costConfidence: 'unknown',
+      coverage,
+    };
+    this.deps.bus.emit({ type: 'resource_usage', record });
+    if (stopReason === 'max_tokens') {
+      const diagnostic: OutputCapDiagnostic = {
+        logicalTurnId,
+        requestAttemptId,
+        attemptNumber: this.providerAttemptSeq,
+        provider: provider.name,
+        model: req.model,
+        configuredOutputCap: req.maxOutputTokens,
+        wireOutputCap: outputCap?.wireOutputCap,
+        wireField: outputCap?.wireField,
+        capSource: outputCap?.capSource ?? 'unknown',
+        capProvenance: outputCap?.capProvenance,
+        retryReason: outputCap?.retryReason,
+        finishReason: 'max_tokens',
+        outputTokens: iterUsage?.outputTokens,
+        reasoningTokens: iterUsage?.reasoningTokens,
+        visibleAnswerChars: text.length,
+        usageCoverage: coverage,
+      };
+      this.lastOutputCapDiagnostic = diagnostic;
+      this.deps.bus.emit({ type: 'output_cap', diagnostic });
+    }
+    return {
+      text,
+      toolCalls,
+      thinkingBlocks,
+      thinkingText,
+      providerReasoning,
+      responsesReasoning,
+      stopReason,
+      badJsonMsg,
+      badCalls,
+      namelessCall,
+      providerError,
+    };
   }
 
   /** Gate, validate, and run one tool call; return its result block. */
-  private async executeCall(call: ToolCall): Promise<{ block: ContentBlock; isFatal: boolean; images?: ImageBlock[] }> {
+  private async executeCall(
+    call: ToolCall,
+  ): Promise<{
+    block: ContentBlock;
+    isFatal: boolean;
+    images?: ImageBlock[];
+    executed?: { result: ToolResult; body: string };
+  }> {
     const { registry, bus } = this.deps;
     if (this.deps.pauseGate) {
       const pausedMs = await this.deps.pauseGate.wait(this.deps.signal);
@@ -2027,7 +2522,7 @@ export class AgentLoop {
       // a token furnace on a fresh serve. Count with the same signature state; the 3rd
       // consecutive identical strike is non-recoverable and stops the run, naming the tools
       // that actually exist so the transcript shows exactly what the model could have called.
-      const unknownSig = `${call.name}:${safeJson(call.input) ?? ''}`;
+      const unknownSig = this.canonicalCallSig(call);
       if (unknownSig === this.lastCallSig) {
         this.consecutiveRepeats += 1;
       } else {
@@ -2035,8 +2530,11 @@ export class AgentLoop {
         this.consecutiveRepeats = 1;
       }
       if (this.consecutiveRepeats >= LOOP_GUARD_LIMIT) {
-        bus.emit({ type: 'tool_denied', call, reason: 'repeated identical unknown-tool call (loop guard)' });
-        const available = registry.list().map((t) => t.name).join(', ');
+        this.denyLoopCall(call, 'repeated identical unknown-tool call (loop guard)');
+        const available = registry
+          .list()
+          .map((t) => t.name)
+          .join(', ');
         const result: ToolResult = {
           ok: false,
           summary: `unknown tool: ${call.name}`,
@@ -2050,7 +2548,10 @@ export class AgentLoop {
           meta: { tool: call.name, durationMs: 0, risk: 'read' },
         };
         this.emitToolEnd(call, result);
-        return { block: this.resultBlock(call.id, false, this.serialize(result, call.name, call.id)), isFatal: true };
+        return {
+          block: this.resultBlock(call.id, false, this.serialize(result, call.name, call.id)),
+          isFatal: true,
+        };
       }
       const result: ToolResult = {
         ok: false,
@@ -2059,7 +2560,10 @@ export class AgentLoop {
         meta: { tool: call.name, durationMs: 0, risk: 'read' },
       };
       this.emitToolEnd(call, result);
-      return { block: this.resultBlock(call.id, false, this.serialize(result, call.name, call.id)), isFatal: false };
+      return {
+        block: this.resultBlock(call.id, false, this.serialize(result, call.name, call.id)),
+        isFatal: false,
+      };
     }
 
     // Canonicalize the call name to the RESOLVED tool (registry.get maps aliases like
@@ -2067,6 +2571,50 @@ export class AgentLoop {
     // rules, the gate, schema validation, and history — must key on the real tool, not the
     // alias, or a `bash`/`shell` call would slip past the run_shell guards.
     call.name = tool.name;
+
+    // PR 1C narrow schema-in-result bridge. The envelope performs no target execution itself: a
+    // canonical inner ToolCall re-enters THIS direct model-call admission path, preserving target
+    // validation, policy, approval, hooks, cancellation, sandbox/context, redaction and audit.
+    // One-level recursion is structural — deferred_invoke can never target itself, directly or via
+    // an alias — and only tools still marked deferred in the LIVE registry are eligible.
+    if (call.name === 'deferred_invoke') {
+      const envelope = deferredInvokeInputSchema.safeParse(call.input);
+      if (!envelope.success) {
+        return this.invalidInput(call, tool.risk, formatZodError(call.name, envelope.error));
+      }
+      const normalizedTarget = normalizeForeignTool({
+        name: envelope.data.name,
+        input: envelope.data.input,
+      });
+      const target = registry.get(normalizedTarget.name);
+      if (normalizedTarget.name === 'deferred_invoke' || target?.name === 'deferred_invoke') {
+        return this.invalidInput(
+          call,
+          tool.risk,
+          'deferred_invoke cannot target itself or another invocation envelope.',
+        );
+      }
+      if (target && !target.deferred) {
+        return this.invalidInput(
+          call,
+          tool.risk,
+          `deferred_invoke target is not a deferred tool: ${target.name}`,
+        );
+      }
+      const innerCall: ToolCall = {
+        id: `${call.id}:deferred`,
+        name: normalizedTarget.name,
+        input: normalizedTarget.input,
+      };
+      const outcome = await this.executeCall(innerCall);
+      return {
+        ...outcome,
+        block:
+          outcome.block.type === 'tool_result'
+            ? this.resultBlock(call.id, outcome.block.ok, outcome.block.content)
+            : outcome.block,
+      };
+    }
 
     // Ops worker policy gate (§4b): consulted on the CANONICAL name, before permissions,
     // classifier, and the approval gate. Only subtracts — an allow here still faces every
@@ -2080,7 +2628,11 @@ export class AgentLoop {
         bus.emit({ type: 'tool_denied', call, reason: verdict.reason });
         this.recordOpsDenial(call, verdict.reason);
         return {
-          block: this.resultBlock(call.id, false, `Blocked by the ops engagement policy: ${verdict.reason} Stay inside the engagement scope and your archetype's tool plan, or finish_intent with outcome blocked and report what is missing.`),
+          block: this.resultBlock(
+            call.id,
+            false,
+            `Blocked by the ops engagement policy: ${verdict.reason} Stay inside the engagement scope and your archetype's tool plan, or finish_intent with outcome blocked and report what is missing.`,
+          ),
           isFatal: false,
         };
       }
@@ -2091,7 +2643,10 @@ export class AgentLoop {
     // Count only CONSECUTIVE identical calls — any different tool call in between
     // resets the counter, so a legitimate edit→test→edit cycle is never tripped.
     const sig = this.canonicalCallSig(call);
-    const delegatedCheck = call.name === 'project_checks' && this.deps.checks && (call.input as { action?: string })?.action === 'run';
+    const delegatedCheck =
+      call.name === 'project_checks' &&
+      this.deps.checks &&
+      (call.input as { action?: string })?.action === 'run';
     // A check wrapper must not reset the consecutive-command guard between identical shell
     // executions. The inner run_shell owns this count and all execution admission checks.
     if (delegatedCheck) {
@@ -2104,22 +2659,18 @@ export class AgentLoop {
     }
     if (!delegatedCheck && this.consecutiveRepeats >= LOOP_GUARD_LIMIT) {
       const fatal = this.consecutiveRepeats >= LOOP_GUARD_FATAL_LIMIT;
-      bus.emit({
-        type: 'tool_denied',
-        call,
-        reason: fatal
+      this.denyLoopCall(call, fatal
           ? 'repeated identical call persisted after loop guard'
-          : 'repeated identical call (loop guard)',
-      });
+          : 'repeated identical call (loop guard)');
       return {
         block: this.resultBlock(
           call.id,
           false,
           `You have called ${call.name} with these exact arguments ${this.consecutiveRepeats} times in a row ` +
-          `with no other action between. ` +
-          (fatal
-            ? 'Shadow stopped this repeated-call loop; report the missing evidence or choose a different approach on the next user turn.'
-            : 'Take a different action, or stop if the task is complete.'),
+            `with no other action between. ` +
+            (fatal
+              ? 'Shadow stopped this repeated-call loop; report the missing evidence or choose a different approach on the next user turn.'
+              : 'Take a different action, or stop if the task is complete.'),
         ),
         isFatal: fatal,
       };
@@ -2130,7 +2681,7 @@ export class AgentLoop {
     // 27 identical failing verify commands without ever tripping it. This check counts
     // CUMULATIVE failures of the same (tool, args) key across the run. The denial happens
     // BEFORE execution so the failing call cannot burn wall-clock, tokens, or disk state a
-    // fourth (NUDGE) or eighth (FATAL) time; the model still holds the three full error
+    // fourth (NUDGE) or sixth (FATAL) time. The model still holds the three full error
     // transcripts of the earlier attempts in context, which is the material it needs to
     // change strategy.
     if (!delegatedCheck && (this.recurringFailNudgeLimit > 0 || this.recurringFailFatalLimit > 0)) {
@@ -2145,11 +2696,7 @@ export class AgentLoop {
         const attempts = rec.fails + rec.denied + 1;
         const fatalLimit = this.recurringFailFatalLimit;
         if (fatalLimit > 0 && attempts >= fatalLimit) {
-          bus.emit({
-            type: 'tool_denied',
-            call,
-            reason: `repeated failing call persisted after loop guard v2 (${attempts} attempts)`,
-          });
+          this.denyLoopCall(call, `repeated failing call persisted after loop guard v2 (${attempts} attempts)`);
           return {
             block: this.resultBlock(
               call.id,
@@ -2168,11 +2715,7 @@ export class AgentLoop {
           // 64-key cap cannot evict it mid-escalation and silently reset the counters.
           this.recurringFailures.delete(key);
           this.recurringFailures.set(key, rec);
-          bus.emit({
-            type: 'tool_denied',
-            call,
-            reason: `repeated failing call (loop guard v2, ${rec.fails} failures)`,
-          });
+          this.denyLoopCall(call, `repeated failing call (loop guard v2, ${rec.fails} failures)`);
           return {
             block: this.resultBlock(
               call.id,
@@ -2197,11 +2740,7 @@ export class AgentLoop {
       if (noopRec && noopRec.sameOutCount >= RECURRING_NOOP_NUDGE_LIMIT - 1) {
         const attempts = noopRec.sameOutCount + noopRec.denied + 1;
         if (attempts >= RECURRING_NOOP_FATAL_LIMIT) {
-          bus.emit({
-            type: 'tool_denied',
-            call,
-            reason: `repeated unchanged read/poll persisted after loop guard v3 (${attempts} attempts)`,
-          });
+          this.denyLoopCall(call, `repeated unchanged read/poll persisted after loop guard v3 (${attempts} attempts)`);
           return {
             block: this.resultBlock(
               call.id,
@@ -2216,11 +2755,7 @@ export class AgentLoop {
         noopRec.denied += 1;
         this.recurringNoopCalls.delete(noopKey);
         this.recurringNoopCalls.set(noopKey, noopRec);
-        bus.emit({
-          type: 'tool_denied',
-          call,
-          reason: `repeated unchanged read/poll (loop guard v3, ${noopRec.sameOutCount} identical results)`,
-        });
+        this.denyLoopCall(call, `repeated unchanged read/poll (loop guard v3, ${noopRec.sameOutCount} identical results)`);
         return {
           block: this.resultBlock(
             call.id,
@@ -2240,8 +2775,12 @@ export class AgentLoop {
     if (call.name === 'enter_plan_mode') {
       const parsed = tool.inputSchema.safeParse(call.input) as
         | { success: true; data: { reason: string } }
-        | { success: false; error: { issues: Array<{ path: (string | number)[]; message: string }> } };
-      if (!parsed.success) return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
+        | {
+            success: false;
+            error: { issues: Array<{ path: (string | number)[]; message: string }> };
+          };
+      if (!parsed.success)
+        return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
       if (this.deps.planMode?.active) {
         bus.emit({ type: 'tool_start', call, risk: tool.risk });
         const result: ToolResult = {
@@ -2251,7 +2790,10 @@ export class AgentLoop {
           meta: { tool: call.name, durationMs: 0, risk: tool.risk },
         };
         this.emitToolEnd(call, result);
-        return { block: this.resultBlock(call.id, true, this.serialize(result, call.name, call.id)), isFatal: false };
+        return {
+          block: this.resultBlock(call.id, true, this.serialize(result, call.name, call.id)),
+          isFatal: false,
+        };
       }
       const decision = await this.requestApproval({
         kind: 'plan_enter',
@@ -2264,7 +2806,11 @@ export class AgentLoop {
       if (decision === 'deny') {
         bus.emit({ type: 'tool_denied', call, reason: 'plan enter denied by user' });
         return {
-          block: this.resultBlock(call.id, false, 'Plan mode entry was denied. Continue without planning or revise the request.'),
+          block: this.resultBlock(
+            call.id,
+            false,
+            'Plan mode entry was denied. Continue without planning or revise the request.',
+          ),
           isFatal: false,
         };
       }
@@ -2277,13 +2823,17 @@ export class AgentLoop {
         meta: { tool: call.name, durationMs: 0, risk: tool.risk },
       };
       this.emitToolEnd(call, result);
-      return { block: this.resultBlock(call.id, true, this.serialize(result, call.name, call.id)), isFatal: false };
+      return {
+        block: this.resultBlock(call.id, true, this.serialize(result, call.name, call.id)),
+        isFatal: false,
+      };
     }
 
     // ask_user_question — answers collected via the approval gate.
     if (call.name === 'ask_user_question') {
       const parsed = askUserInputSchema.safeParse(call.input);
-      if (!parsed.success) return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
+      if (!parsed.success)
+        return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
       const decision = await this.requestApproval({
         kind: 'user_question',
         call,
@@ -2296,23 +2846,44 @@ export class AgentLoop {
       if (decision === 'deny') {
         bus.emit({ type: 'tool_denied', call, reason: 'user declined to answer' });
         return {
-          block: this.resultBlock(call.id, false, 'User declined to answer. Choose another approach without requiring user input.'),
+          block: this.resultBlock(
+            call.id,
+            false,
+            'User declined to answer. Choose another approach without requiring user input.',
+          ),
           isFatal: false,
         };
       }
-      const answers =
-        typeof decision === 'object' && 'answers' in decision
-          ? decision.answers
-          : parsed.data.questions.map((q) => ({
-              question: q.question,
-              selected: q.options[0] ? [q.options[0].label] : [],
-            }));
+      const structuredAnswer =
+        typeof decision === 'object' && decision !== null && 'answers' in decision;
+      const answers = structuredAnswer
+        ? decision.answers
+        : parsed.data.questions.map((q) => ({
+            question: q.question,
+            selected: q.options[0] ? [q.options[0].label] : [],
+          }));
+      // A gate that auto-selects (--yolo headless, ACP v0) or one that returned a non-answer
+      // decision is NOT a human answering. Carry that provenance to both the UI and the model
+      // so the model cannot report an unconfirmed choice as "the user confirmed".
+      const autoSelected = structuredAnswer ? decision.autoSelected === true : true;
       bus.emit({ type: 'tool_start', call, risk: tool.risk });
-      const body = JSON.stringify({ answers });
+      const body = JSON.stringify(
+        autoSelected
+          ? {
+              answers,
+              autoSelected: true,
+              note:
+                'No human answered these questions. Each question\'s first/recommended option was ' +
+                'auto-selected; treat these as defaults, not as user confirmation.',
+            }
+          : { answers },
+      );
       const result: ToolResult = {
         ok: true,
-        summary: 'User answered structured questions.',
-        data: { answers },
+        summary: autoSelected
+          ? 'Questions auto-answered with the first option (no human confirmation).'
+          : 'User answered structured questions.',
+        data: { answers, ...(autoSelected ? { autoSelected: true } : {}) },
         meta: { tool: call.name, durationMs: 0, risk: tool.risk },
       };
       this.emitToolEnd(call, result);
@@ -2339,7 +2910,11 @@ export class AgentLoop {
       const reason = `permission rule denied: ${call.name}`;
       bus.emit({ type: 'tool_denied', call, reason });
       return {
-        block: this.resultBlock(call.id, false, 'Blocked by a configured permission rule. Choose another approach.'),
+        block: this.resultBlock(
+          call.id,
+          false,
+          'Blocked by a configured permission rule. Choose another approach.',
+        ),
         isFatal: false,
       };
     }
@@ -2381,7 +2956,8 @@ export class AgentLoop {
     // OpenAI-compat fallback emits positional ids (`call_0`) when a server omits them — so a
     // run_shell in the NEXT response would otherwise inherit an approved plan-exit's id and skip
     // the ENTIRE gate, denylist suppression included. Only the exit call may match its approval.
-    const planExitApproved = call.name === 'exit_plan_mode' && this.approvedPlanExitIds.has(call.id);
+    const planExitApproved =
+      call.name === 'exit_plan_mode' && this.approvedPlanExitIds.has(call.id);
     const planReadLikeAllowed = this.deps.planMode?.active === true && isPlanModeReadLikeCall(call);
     const ruleAllow = ruleAction === 'allow';
     const ruleAsk = ruleAction === 'ask';
@@ -2500,7 +3076,11 @@ export class AgentLoop {
       } else if (decision === 'deny') {
         bus.emit({ type: 'tool_denied', call, reason: 'denied by user' });
         return {
-          block: this.resultBlock(call.id, false, 'Tool call denied by the user. Choose another approach.'),
+          block: this.resultBlock(
+            call.id,
+            false,
+            'Tool call denied by the user. Choose another approach.',
+          ),
           isFatal: false,
         };
       }
@@ -2508,7 +3088,8 @@ export class AgentLoop {
 
     // Validate input (normalize common model aliases on plan_write / exit_plan_mode first so
     // plan mode never deadlocks on `content`/`plan`/`steps` or object-shaped task lists).
-    const fallbackPlanTitle = this.deps.mission?.snapshot().mission || this.deps.planMode?.snapshot().title || 'Plan';
+    const fallbackPlanTitle =
+      this.deps.mission?.snapshot().mission || this.deps.planMode?.snapshot().title || 'Plan';
     const normalizedInput =
       call.name === 'plan_write'
         ? normalizePlanWriteInput(call.input, fallbackPlanTitle)
@@ -2524,14 +3105,15 @@ export class AgentLoop {
             }
           : call.input;
     const parsed = tool.inputSchema.safeParse(normalizedInput);
-    if (!parsed.success) return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
+    if (!parsed.success)
+      return this.invalidInput(call, tool.risk, formatZodError(call.name, parsed.error));
 
     const hooks = this.deps.hooks;
     // F08-09: `context` returned by exit-0 pre/post_tool_use hooks is folded into the tool result
     // the model sees (control-stripped + clamped by the runner — hook stdout is untrusted input).
     let hookNote: string | undefined;
     if (hooks?.pre_tool_use?.length) {
-      const pre = runHooks('pre_tool_use', hooks.pre_tool_use, {
+      const pre = await runHooks('pre_tool_use', hooks.pre_tool_use, {
         tool: call.name,
         input: parsed.data,
         workspaceRoot: this.deps.workspaceRoot,
@@ -2539,7 +3121,11 @@ export class AgentLoop {
       if (!pre.ok) {
         bus.emit({ type: 'tool_denied', call, reason: pre.message ?? 'pre_tool_use hook denied' });
         return {
-          block: this.resultBlock(call.id, false, pre.message ?? 'pre_tool_use hook denied this call.'),
+          block: this.resultBlock(
+            call.id,
+            false,
+            pre.message ?? 'pre_tool_use hook denied this call.',
+          ),
           isFatal: false,
         };
       }
@@ -2553,8 +3139,10 @@ export class AgentLoop {
     // and another agent may finish a check while this call is running. Keeping this on dispatch
     // also covers native actions and background sub-agents after the lead turn has stopped.
     // Managed check shells are exact host-created objects, so running check B preserves A.
-    const invalidatesChecks = !this.deps.dryRun && (tool.risk === 'write' || tool.risk === 'exec')
-      && !this.projectCheckShellCalls.has(call);
+    const invalidatesChecks =
+      !this.deps.dryRun &&
+      (tool.risk === 'write' || tool.risk === 'exec') &&
+      !this.projectCheckShellCalls.has(call);
     if (invalidatesChecks) this.deps.checks?.invalidate();
     bus.emit({ type: 'tool_start', call, risk: tool.risk });
     const sessionLog = this.deps.sessionLog;
@@ -2572,6 +3160,7 @@ export class AgentLoop {
       // loop's own budget when absent (a top-level loop IS the root). Background sub-agents roll
       // their spend up here so it reaches a living budget even if intermediate ancestors finished.
       rootBudget: this.deps.rootBudget ?? this.deps.budget,
+      toolExecutor: (innerCall) => this.runToolCall(innerCall),
       signal: this.deps.signal,
       // Steer-scoped: tools that hold the turn open (a sync sub-agent) yield when the user sends a
       // new message, rather than blocking the conversation until they finish.
@@ -2612,9 +3201,13 @@ export class AgentLoop {
       //
       // The tool keeps running in the background — we cannot kill code we do not control — so its
       // promise is given a no-op catch to avoid an unhandled rejection after we have moved on.
-      result = call.name === 'project_checks' && this.deps.checks && projectChecksInputSchema.safeParse(parsed.data).success && (parsed.data as { action: string }).action === 'run'
-        ? await this.executeProjectCheck(call)
-        : await raceAbort(tool.run(parsed.data, ctx), ctx.signal, call.name);
+      result =
+        call.name === 'project_checks' &&
+        this.deps.checks &&
+        projectChecksInputSchema.safeParse(parsed.data).success &&
+        (parsed.data as { action: string }).action === 'run'
+          ? await this.executeProjectCheck(call)
+          : await raceAbort(tool.run(parsed.data, ctx), ctx.signal, call.name);
     } catch (err) {
       result = {
         ok: false,
@@ -2625,7 +3218,7 @@ export class AgentLoop {
     }
 
     if (hooks?.post_tool_use?.length) {
-      const post = runHooks('post_tool_use', hooks.post_tool_use, {
+      const post = await runHooks('post_tool_use', hooks.post_tool_use, {
         tool: call.name,
         input: parsed.data,
         output: this.serialize(result, call.name, call.id),
@@ -2669,13 +3262,19 @@ export class AgentLoop {
     if (invalidatesChecks) this.deps.checks?.invalidate();
     // If the model wrote/edited a plans/*.md file directly during plan mode (instead of calling
     // plan_write), record it onto PlanModeState so exit_plan_mode shows it and seeds mission tasks.
-    if (result.ok && !this.deps.dryRun && this.deps.planMode?.active && isPlanFileWriteCall(call, this.deps.workspaceRoot)) {
+    if (
+      result.ok &&
+      !this.deps.dryRun &&
+      this.deps.planMode?.active &&
+      isPlanFileWriteCall(call, this.deps.workspaceRoot)
+    ) {
       const rawPath = (call.input as { path?: unknown } | undefined)?.path;
       if (typeof rawPath === 'string' && rawPath.trim()) {
         const absPath = resolvePath(this.deps.workspaceRoot, rawPath.trim());
         try {
           const content = readFileSync(absPath, 'utf8').slice(0, 65_536);
-          const fallback = this.deps.mission?.snapshot().mission || basename(absPath, '.md') || 'Plan';
+          const fallback =
+            this.deps.mission?.snapshot().mission || basename(absPath, '.md') || 'Plan';
           const extracted = extractMarkdownPlan(content, fallback);
           this.deps.planMode.recordPlan(extracted.title, absPath, extracted.tasks);
         } catch {
@@ -2685,13 +3284,25 @@ export class AgentLoop {
     }
     this.emitToolEnd(call, result);
 
-    const serialized = this.serialize(result, call.name, call.id);
-    this.recordPollingNoop(call, result, serialized);
+    // Spill locators contain the call ID. Compare the complete body before adding a locator
+    // so equal results match and a change outside the visible preview still counts as progress.
+    const body = this.resultBody(result);
+    this.recordPollingNoop(call, result, body);
+    const serialized = this.limitResult(body, call.name, call.id);
     const isFatal = !result.ok && result.error?.recoverable === false;
-    return { block: this.resultBlock(call.id, result.ok, serialized), isFatal, images: result.images };
+    return {
+      block: this.resultBlock(call.id, result.ok, serialized),
+      executed: { result, body },
+      isFatal,
+      images: result.images,
+    };
   }
 
-  private invalidInput(call: ToolCall, risk: ToolRisk, msg: string): { block: ContentBlock; isFatal: boolean } {
+  private invalidInput(
+    call: ToolCall,
+    risk: ToolRisk,
+    msg: string,
+  ): { block: ContentBlock; isFatal: boolean } {
     const result: ToolResult = {
       ok: false,
       summary: msg,
@@ -2699,7 +3310,10 @@ export class AgentLoop {
       meta: { tool: call.name, durationMs: 0, risk },
     };
     this.emitToolEnd(call, result);
-    return { block: this.resultBlock(call.id, false, this.serialize(result, call.name, call.id)), isFatal: false };
+    return {
+      block: this.resultBlock(call.id, false, this.serialize(result, call.name, call.id)),
+      isFatal: false,
+    };
   }
 
   private preExecutionCancelled(): boolean {
@@ -2734,8 +3348,19 @@ export class AgentLoop {
     return new Promise((resolve) => setTimeout(resolve, 0));
   }
 
+  /** Only runtime loop interventions cut optional reasoning. An ordinary
+   * failure, policy denial or user refusal must not discard model state. */
+  private denyLoopCall(call: ToolCall, reason: string): void {
+    this.loopGuardFired = true;
+    this.deps.bus.emit({ type: 'tool_denied', call, reason });
+  }
+
   private emitToolEnd(call: ToolCall, result: ToolResult): void {
     this.deps.bus.emit({ type: 'tool_end', call, result });
+    const tool = this.deps.registry.get(call.name);
+    for (const record of capabilityRecordsForToolResult(call, result, tool, this.deps.currentWorkId)) {
+      this.deps.bus.emit({ type: 'capability_leverage', record });
+    }
     this.emitFindings(result, call);
     this.recordRecurringFailure(call, result);
   }
@@ -2757,7 +3382,10 @@ export class AgentLoop {
     rec.fails += 1;
     // LRU bound: evict the least-recently-updated entry when the cap is hit so pathological
     // arg-churn cannot grow memory without limit. The victim's count is lost, not others'.
-    if (this.recurringFailures.size >= this.recurringFailuresMax && !this.recurringFailures.has(key)) {
+    if (
+      this.recurringFailures.size >= this.recurringFailuresMax &&
+      !this.recurringFailures.has(key)
+    ) {
       const oldestKey = this.recurringFailures.keys().next().value;
       if (oldestKey !== undefined && oldestKey !== key) this.recurringFailures.delete(oldestKey);
     }
@@ -2766,20 +3394,28 @@ export class AgentLoop {
     this.recurringFailures.set(key, rec);
   }
 
-  /** Canonical (tool, sorted-args) signature used by batch and read/poll loop guards. */
+  /** Shared by sequential and parallel dispatch, failure tracking and unchanged reads. */
   private canonicalCallSig(call: ToolCall): string {
     const normalized = normalizeForeignTool({ name: call.name, input: call.input });
     const resolvedName = this.deps.registry.get(normalized.name)?.name ?? normalized.name;
-    return `${resolvedName}:${canonicalJson(normalized.input) ?? ''}`;
+    let input = normalized.input;
+    if (resolvedName === 'run_shell' && input && typeof input === 'object' && !Array.isArray(input)) {
+      // Description is display text. Preserve it on the call for the UI and audit history.
+      const execution = { ...(input as Record<string, unknown>) };
+      delete execution.description;
+      input = execution;
+    }
+    return `${resolvedName}:${canonicalJson(input) ?? ''}`;
   }
 
   /** True only for strictly read-only inspection calls (pure read tools or read-only shell commands). */
   private isPollingNoopCandidate(call: ToolCall): boolean {
     if (POLLING_READ_TOOLS.has(call.name)) return true;
     if (call.name === 'run_shell') {
-      const cmd = typeof (call.input as { command?: unknown })?.command === 'string'
-        ? (call.input as { command: string }).command
-        : '';
+      const cmd =
+        typeof (call.input as { command?: unknown })?.command === 'string'
+          ? (call.input as { command: string }).command
+          : '';
       return cmd.length > 0 && isBashReadOnly(cmd);
     }
     return false;
@@ -2796,14 +3432,20 @@ export class AgentLoop {
       return;
     }
     const key = this.canonicalCallSig(call);
-    const normalizedOut = normalizeVolatilePollingOutput(serializedOut);
+    // Bound the cache even when a tool's full output is much larger than the context cap.
+    const normalizedOut = createHash('sha256')
+      .update(normalizeVolatilePollingOutput(serializedOut))
+      .digest('hex');
     const rec = this.recurringNoopCalls.get(key);
     if (rec && rec.lastOut === normalizedOut) {
       rec.sameOutCount += 1;
       this.recurringNoopCalls.delete(key);
       this.recurringNoopCalls.set(key, rec);
     } else {
-      if (this.recurringNoopCalls.size >= this.recurringFailuresMax && !this.recurringNoopCalls.has(key)) {
+      if (
+        this.recurringNoopCalls.size >= this.recurringFailuresMax &&
+        !this.recurringNoopCalls.has(key)
+      ) {
         const oldestKey = this.recurringNoopCalls.keys().next().value;
         if (oldestKey !== undefined && oldestKey !== key) this.recurringNoopCalls.delete(oldestKey);
       }
@@ -2824,38 +3466,62 @@ export class AgentLoop {
     // meta is required by the ToolResult type, but runtime-registered (plugin/adapter) tools
     // sit outside TS's sight — a missing meta must not throw here, outside the tool try/catch.
     for (const f of result.meta?.findings ?? []) {
-      this.deps.bus.emit({ type: 'finding', title: f.title, body: f.body, severity: f.severity,
-        toolCallId: call.id, toolName: call.name });
+      this.deps.bus.emit({
+        type: 'finding',
+        title: f.title,
+        body: f.body,
+        severity: f.severity,
+        toolCallId: call.id,
+        toolName: call.name,
+      });
     }
   }
 
-  private async checkPlanMode(call: ToolCall, risk: ToolRisk): Promise<{ block: ContentBlock; isFatal: boolean } | null> {
+  private async checkPlanMode(
+    call: ToolCall,
+    risk: ToolRisk,
+  ): Promise<{ block: ContentBlock; isFatal: boolean } | null> {
     const planMode = this.deps.planMode;
     if (!planMode?.active) return null;
 
-    if (call.name === 'plan_write' || isPlanModeReadLikeCall(call) || isPlanFileWriteCall(call, this.deps.workspaceRoot)) {
+    if (
+      call.name === 'plan_write' ||
+      isPlanModeReadLikeCall(call) ||
+      isPlanFileWriteCall(call, this.deps.workspaceRoot)
+    ) {
       return null;
     }
 
     if (call.name === 'exit_plan_mode') {
       const snap = planMode.snapshot();
-      const rawIn = call.input && typeof call.input === 'object' ? (call.input as Record<string, unknown>) : {};
-      const inlineSummary = typeof rawIn.summary === 'string' && rawIn.summary.trim() ? rawIn.summary.trim() : '';
-      const inlineTitle = typeof rawIn.title === 'string' && rawIn.title.trim() ? rawIn.title.trim() : '';
+      const rawIn =
+        call.input && typeof call.input === 'object' ? (call.input as Record<string, unknown>) : {};
+      const inlineSummary =
+        typeof rawIn.summary === 'string' && rawIn.summary.trim() ? rawIn.summary.trim() : '';
+      const inlineTitle =
+        typeof rawIn.title === 'string' && rawIn.title.trim() ? rawIn.title.trim() : '';
       const planTitle = snap.title || inlineTitle || this.deps.mission?.snapshot().mission || '';
       const relPath = snap.path ? relative(this.deps.workspaceRoot, snap.path) || snap.path : '';
-      const tasks = snap.tasks?.length ? snap.tasks : normalizePlanWriteInput(rawIn, planTitle || 'Plan').tasks;
+      const tasks = snap.tasks?.length
+        ? snap.tasks
+        : normalizePlanWriteInput(rawIn, planTitle || 'Plan').tasks;
       const previewParts: string[] = [];
       if (planTitle) previewParts.push(planTitle);
       if (relPath) previewParts.push(`(${relPath})`);
       if (inlineSummary && inlineSummary !== planTitle) previewParts.push(`— ${inlineSummary}`);
       if (tasks?.length) {
-        const shown = tasks.slice(0, 3).map((t, i) => `${i + 1}. ${t}`).join('; ');
-        previewParts.push(`— ${tasks.length} task${tasks.length === 1 ? '' : 's'}: ${shown}${tasks.length > 3 ? '; …' : ''}`);
+        const shown = tasks
+          .slice(0, 3)
+          .map((t, i) => `${i + 1}. ${t}`)
+          .join('; ');
+        previewParts.push(
+          `— ${tasks.length} task${tasks.length === 1 ? '' : 's'}: ${shown}${tasks.length > 3 ? '; …' : ''}`,
+        );
       }
-      const planPreview = previewParts.length > 0
-        ? approvalText(previewParts.join(' '))
-        : 'Exit plan mode and enable implementation tools';
+      const planPreview =
+        previewParts.length > 0
+          ? approvalText(previewParts.join(' '))
+          : 'Exit plan mode and enable implementation tools';
       const decision = await this.requestApproval({
         kind: 'plan_exit',
         call,
@@ -2873,7 +3539,11 @@ export class AgentLoop {
       if (decision === 'deny') {
         this.deps.bus.emit({ type: 'tool_denied', call, reason: 'plan mode exit denied by user' });
         return {
-          block: this.resultBlock(call.id, false, 'Plan mode exit was denied. Continue exploring or revise the plan.'),
+          block: this.resultBlock(
+            call.id,
+            false,
+            'Plan mode exit was denied. Continue exploring or revise the plan.',
+          ),
           isFatal: false,
         };
       }
@@ -2897,7 +3567,9 @@ export class AgentLoop {
     if (!this.deps.mission) return;
     try {
       const plan = this.deps.planMode?.snapshot();
-      const extra = exitInput ? normalizePlanWriteInput(exitInput, plan?.title || 'Plan') : undefined;
+      const extra = exitInput
+        ? normalizePlanWriteInput(exitInput, plan?.title || 'Plan')
+        : undefined;
       const tasks = plan?.tasks?.length ? plan.tasks : extra?.tasks;
       const title = plan?.title || (extra?.title !== 'Plan' ? extra?.title : undefined);
       if (plan || tasks?.length || title) {
@@ -2909,11 +3581,19 @@ export class AgentLoop {
   }
 
   private serialize(result: ToolResult, toolName = 'tool', toolCallId = 'call'): string {
+    return this.limitResult(this.resultBody(result), toolName, toolCallId);
+  }
+
+  private resultBody(result: ToolResult): string {
     let body = result.summary;
     if (result.data !== undefined && !result.summaryOnly) {
       const json = safeJson(result.data);
       if (json) body += `\n${json}`;
     }
+    return body;
+  }
+
+  private limitResult(body: string, toolName: string, toolCallId: string): string {
     const max = this.deps.maxToolResultChars;
     if (body.length > max) {
       // Spill the full body to a private session file and hand the model a locator, so oversized
@@ -2925,7 +3605,9 @@ export class AgentLoop {
         toolCallId,
         workspaceRoot: this.deps.workspaceRoot,
         // 11.6.0: session-scoped spill dir (derived like the ToolContext checkpoint id).
-        sessionId: this.deps.sessionLog ? SessionLog.sessionIdFromPath(this.deps.sessionLog.path) : undefined,
+        sessionId: this.deps.sessionLog
+          ? SessionLog.sessionIdFromPath(this.deps.sessionLog.path)
+          : undefined,
         // Keep the preview envelope-safe: a head that ends mid-`<<<UNTRUSTED_CONTENT_BEGIN>>>`
         // would make following text look trusted.
         slice: envelopeSafeSlice,
@@ -2957,13 +3639,31 @@ export class AgentLoop {
       try {
         const run = g.activeRun();
         if (!run) return;
-        const intent = g.listNodes(run.id, { kind: 'intent', state: 'running' }).find((n) => (n as { ownerJob?: string }).ownerJob === workId);
+        const intent = g
+          .listNodes(run.id, { kind: 'intent', state: 'running' })
+          .find((n) => (n as { ownerJob?: string }).ownerJob === workId);
         if (!intent) return;
         const note = `tool denied by ops policy: ${call.name} — ${reason}`.slice(0, 2000);
         try {
-          g.addNode({ runId: run.id, kind: 'hint', payload: { note, tool: call.name, jobId: workId }, origin: 'policy', anchors: [intent.id] });
+          g.addNode({
+            runId: run.id,
+            kind: 'hint',
+            payload: { note, tool: call.name, jobId: workId },
+            origin: 'policy',
+            anchors: [intent.id],
+          });
         } catch {
-          g.addNode({ runId: run.id, kind: 'hint', payload: { note: `tool denied by ops policy: ${call.name} (reason withheld by payload gate)`, tool: call.name, jobId: workId }, origin: 'policy', anchors: [intent.id] });
+          g.addNode({
+            runId: run.id,
+            kind: 'hint',
+            payload: {
+              note: `tool denied by ops policy: ${call.name} (reason withheld by payload gate)`,
+              tool: call.name,
+              jobId: workId,
+            },
+            origin: 'policy',
+            anchors: [intent.id],
+          });
         }
       } finally {
         g.close();
@@ -3046,14 +3746,21 @@ export class AgentLoop {
         }
       }
       const orphans = uses.filter((b) => !satisfied.has(b.id));
-      const observedOrder = next && next.role === 'user' && Array.isArray(next.content)
-        ? next.content
-            .filter((b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result' && useIds.has(b.toolCallId))
-            .map((b) => b.toolCallId)
-        : [];
-      const expectedObservedOrder = uses.filter((use) => satisfied.has(use.id)).map((use) => use.id);
+      const observedOrder =
+        next && next.role === 'user' && Array.isArray(next.content)
+          ? next.content
+              .filter(
+                (b): b is Extract<ContentBlock, { type: 'tool_result' }> =>
+                  b.type === 'tool_result' && useIds.has(b.toolCallId),
+              )
+              .map((b) => b.toolCallId)
+          : [];
+      const expectedObservedOrder = uses
+        .filter((use) => satisfied.has(use.id))
+        .map((use) => use.id);
       const orderWrong = observedOrder.some((id, index) => id !== expectedObservedOrder[index]);
-      if (orphans.length === 0 && !orderWrong && observedOrder.length === matchingResults.size) continue;
+      if (orphans.length === 0 && !orderWrong && observedOrder.length === matchingResults.size)
+        continue;
       out = out ?? [...messages];
       // Index into the COPY: each splice shifts everything after it, so recompute from the copy's
       // own contents rather than trusting `i` to still line up.
@@ -3064,7 +3771,8 @@ export class AgentLoop {
         // existing output to the wrong call. Rebuild the matching prefix in tool_use order,
         // synthesizing gaps, then preserve unrelated results/images/text exactly once afterward.
         const ordered = uses.map(
-          (use) => matchingResults.get(use.id) ?? this.resultBlock(use.id, false, INTERRUPTED_RESULT),
+          (use) =>
+            matchingResults.get(use.id) ?? this.resultBlock(use.id, false, INTERRUPTED_RESULT),
         );
         const remainder = next.content.filter(
           (block) => block.type !== 'tool_result' || !useIds.has(block.toolCallId),
@@ -3144,7 +3852,8 @@ export class AgentLoop {
     const canonical = tool.name;
     const preview = previewOf({ ...call, name: canonical, input: normalized.input });
     // The denylist does not bend for anything, so check it before the session-approval shortcut.
-    if (this.deps.forceConfirm?.({ ...call, name: canonical, input: normalized.input }, tool.risk)) return true;
+    if (this.deps.forceConfirm?.({ ...call, name: canonical, input: normalized.input }, tool.risk))
+      return true;
     // F07-01 (P1A-01): a write/edit touching the safety config always prompts, like the denylist.
     if (
       writeTouchesConfigFile(canonical, call.input, [
@@ -3165,12 +3874,30 @@ export class AgentLoop {
     if (unconfinedEscalation) return true;
     if (needsApproval(tool.risk, this.autonomy)) return true;
     // A permission rule may demand confirmation regardless of level.
-    const rule = resolvePermissionRule({ ...call, name: canonical, input: normalized.input }, preview, this.deps.permissionRules ?? []);
+    const rule = resolvePermissionRule(
+      { ...call, name: canonical, input: normalized.input },
+      preview,
+      this.deps.permissionRules ?? [],
+    );
     if (rule === 'ask') return true;
     // The classifier can only RAISE the bar, and it runs on every non-read call when enabled — so
     // any such call must be treated as potentially prompting.
     if (this.deps.autoClassifier && tool.risk !== 'read') return true;
     return false;
+  }
+
+  /** Tools a blanket `deny` rule hides from the model's schema (WP-03). */
+  private policyHiddenSet(): Set<string> {
+    const rules = this.deps.permissionRules;
+    if (!rules || rules.length === 0) return new Set();
+    return policyHiddenTools(rules, { autonomy: this.autonomy });
+  }
+
+  /** Filter a tool schema list by policy-hidden tools, preserving order and identity when empty. */
+  private withoutHiddenTools<T extends { name: string }>(schemas: T[]): T[] {
+    const hidden = this.policyHiddenSet();
+    if (hidden.size === 0) return schemas;
+    return schemas.filter((s) => !hidden.has(s.name));
   }
 
   private stop(reason: StopReasonExt, finalAnswer: string): LoopResult {
@@ -3179,7 +3906,7 @@ export class AgentLoop {
 
     // Hook: stop (fires for main and sub-agents)
     if (!this.stopHooksEvaluated && this.deps.hooks?.stop?.length) {
-      runHookPhase('stop', this.deps.hooks.stop, {
+      void runHookPhase('stop', this.deps.hooks.stop, {
         workspaceRoot: this.deps.workspaceRoot,
         extra: { reason, finalAnswer: finalAnswer?.slice(0, 200) },
       });
@@ -3195,75 +3922,172 @@ export class AgentLoop {
     const parsed = projectChecksInputSchema.parse(call.input);
     const store = this.deps.checks!;
     let profile;
-    try { profile = store.resolve(parsed.id!); }
-    catch (error) { return fail('project_checks', 'exec', 0, 'invalid_profiles', (error as Error).message); }
-    if (this.deps.budget.checkSpending(this.now())) return fail('project_checks', 'exec', 0, 'budget_exhausted', 'Check budget exhausted before execution.');
+    try {
+      profile = store.resolve(parsed.id!);
+    } catch (error) {
+      return fail('project_checks', 'exec', 0, 'invalid_profiles', (error as Error).message);
+    }
+    if (this.deps.budget.checkSpending(this.now()))
+      return fail(
+        'project_checks',
+        'exec',
+        0,
+        'budget_exhausted',
+        'Check budget exhausted before execution.',
+      );
     const innerId = `${call.id}:check`;
     this.completionGuard?.markCheckCall(innerId);
     // A successful explicit run selects its check for this task without erasing others.
-    store.select([...new Set([...store.snapshot().filter((item) => item.selected).map((item) => item.profile.id), profile.id])]);
-    const innerCall: ToolCall = { id: innerId, name: 'run_shell', input: store.shellInput(profile) };
+    store.select([
+      ...new Set([
+        ...store
+          .snapshot()
+          .filter((item) => item.selected)
+          .map((item) => item.profile.id),
+        profile.id,
+      ]),
+    ]);
+    const innerCall: ToolCall = {
+      id: innerId,
+      name: 'run_shell',
+      input: store.shellInput(profile),
+    };
     // Second ops enforcement point (§4b): the inner shell is harness-created and bypasses
     // the outer gate, so the profile binding is re-checked HERE before it is admitted.
     if (this.deps.opsGate) {
-      const verdict = this.deps.opsGate({ name: 'project_checks', input: { action: 'run', id: profile.id } });
+      const verdict = this.deps.opsGate({
+        name: 'project_checks',
+        input: { action: 'run', id: profile.id },
+      });
       if (!verdict.allow) {
         this.deps.bus.emit({ type: 'tool_denied', call, reason: verdict.reason });
         this.recordOpsDenial(call, verdict.reason);
-        return fail('project_checks', 'exec', 0, 'denied', `Blocked by the ops engagement policy: ${verdict.reason}`);
+        return fail(
+          'project_checks',
+          'exec',
+          0,
+          'denied',
+          `Blocked by the ops engagement policy: ${verdict.reason}`,
+        );
       }
     }
     this.projectCheckShellCalls.add(innerCall);
     let result: ToolResult;
-    try { result = await this.runToolCall(innerCall); }
-    finally { this.projectCheckShellCalls.delete(innerCall); }
     try {
-      const record = store.record(profile, result, this.deps.dryRun);
-      return { ...result, summary: `${profile.title}: ${record.status}. ${result.summary}`, data: { check: record }, meta: { ...result.meta, tool: 'project_checks', risk: 'exec' } };
+      result = await this.runToolCall(innerCall);
+    } finally {
+      this.projectCheckShellCalls.delete(innerCall);
+    }
+    try {
+      const record = store.record(profile, result, this.deps.dryRun, sourceFingerprint(this.deps.workspaceRoot));
+      return {
+        ...result,
+        summary: `${profile.title}: ${record.status}. ${result.summary}`,
+        data: { check: record },
+        meta: { ...result.meta, tool: 'project_checks', risk: 'exec' },
+      };
     } catch (error) {
       // Do not repeat a command because recording its result failed. Preserve its outcome and
       // make the evidence persistence failure visible in the same paired tool result.
-      return { ...result, summary: `${result.summary}\nCheck evidence could not be saved: ${(error as Error).message}. Do not rerun solely to save evidence.`, meta: { ...result.meta, tool: 'project_checks', risk: 'exec' } };
+      return {
+        ...result,
+        summary: `${result.summary}\nCheck evidence could not be saved: ${(error as Error).message}. Do not rerun solely to save evidence.`,
+        meta: { ...result.meta, tool: 'project_checks', risk: 'exec' },
+      };
     }
   }
 
-  private requestCompletionCorrection(finalAnswer: string): boolean {
+  private async requestCompletionCorrection(finalAnswer: string): Promise<boolean> {
     const guard = this.completionGuard;
-    if (!guard || guard.maxRetries === 0 || guard.blocked || this.deps.planMode?.active || completionAwaitsUser(finalAnswer)
-      || this.preExecutionCancelled() || this.deps.budget.check(this.now())) return false;
+    if (
+      !guard ||
+      guard.maxRetries === 0 ||
+      guard.blocked ||
+      this.deps.planMode?.active ||
+      completionAwaitsUser(finalAnswer) ||
+      this.preExecutionCancelled() ||
+      this.deps.budget.check(this.now())
+    )
+      return false;
     let checks: CheckSelection[] = [];
-    try { checks = this.deps.checks?.snapshot() ?? []; }
-    catch (error) {
-      this.deps.bus.emit({ type: 'finding', severity: 'warn', title: 'Completion unverified', body: `Cannot inspect project checks: ${(error as Error).message}` });
+    try {
+      checks = this.deps.checks?.snapshot() ?? [];
+    } catch (error) {
+      this.deps.bus.emit({
+        type: 'finding',
+        severity: 'warn',
+        title: 'Completion unverified',
+        body: `Cannot inspect project checks: ${(error as Error).message}`,
+      });
       return false;
     }
-    const reasons = guard.reasons({ todos: this.deps.todoList?.snapshot(), mission: this.deps.mission?.snapshot(), checks,
-      canUpdateTodos: Boolean(this.deps.registry.get('todo_write')), canUpdateMission: Boolean(this.deps.registry.get('mission_update')),
-      canRunChecks: Boolean(this.deps.registry.get('project_checks') && this.deps.registry.get('run_shell')) });
+    const reasons = guard.reasons({
+      todos: this.deps.todoList?.snapshot(),
+      mission: this.deps.mission?.snapshot(),
+      checks,
+      canUpdateTodos: Boolean(this.deps.registry.get('todo_write')),
+      canUpdateMission: Boolean(this.deps.registry.get('mission_update')),
+      canRunChecks: Boolean(
+        this.deps.registry.get('project_checks') && this.deps.registry.get('run_shell'),
+      ),
+    });
     if (this.deps.hooks?.stop?.length) {
       this.stopHooksEvaluated = true;
-      const hook = runHookPhase('stop', this.deps.hooks.stop, {
+      const hook = await runHookPhase('stop', this.deps.hooks.stop, {
         workspaceRoot: this.deps.workspaceRoot,
-        extra: { reason: 'end_turn', finalAnswer: finalAnswer.slice(0, 200), continuationAttempt: guard.attempts, maxContinuationAttempts: guard.maxRetries },
+        extra: {
+          reason: 'end_turn',
+          finalAnswer: finalAnswer.slice(0, 200),
+          continuationAttempt: guard.attempts,
+          maxContinuationAttempts: guard.maxRetries,
+        },
       });
       if (!hook.ok && !hook.veto) {
-        this.deps.bus.emit({ type: 'finding', severity: 'warn', title: 'Completion hook failed', body: hook.message ?? 'The stop hook failed; no corrective model request was made.' });
+        this.deps.bus.emit({
+          type: 'finding',
+          severity: 'warn',
+          title: 'Completion hook failed',
+          body: hook.message ?? 'The stop hook failed; no corrective model request was made.',
+        });
         return false;
       }
-      if (hook.veto) reasons.push(`Stop hook requested correction: ${hook.message ?? 'Completion was blocked.'}`);
+      if (hook.veto)
+        reasons.push(
+          `Stop hook requested correction: ${hook.message ?? 'Completion was blocked.'}`,
+        );
     }
     if (reasons.length === 0) return false;
     if (guard.attempts >= guard.maxRetries) {
-      this.deps.bus.emit({ type: 'finding', severity: 'warn', title: 'Completion remains unverified', body: `Stopped after ${guard.maxRetries} corrective turns. ${reasons.join(' ')}` });
+      this.deps.bus.emit({
+        type: 'finding',
+        severity: 'warn',
+        title: 'Completion remains unverified',
+        body: `Stopped after ${guard.maxRetries} corrective turns. ${reasons.join(' ')}`,
+      });
       return false;
     }
     // Hook execution can consume time. Do not request another turn once a shared ceiling ends.
     if (this.preExecutionCancelled() || this.deps.budget.check(this.now())) return false;
     guard.attempts += 1;
     this.stopHooksEvaluated = false;
-    this.deps.bus.emit({ type: 'retry', attempt: guard.attempts, delayMs: 0, reason: `completion check: ${reasons.join(' ')}` });
-    this.deps.sessionLog?.record({ kind: 'completion_correction', attempt: guard.attempts, reasons });
-    this.deps.context.append({ role: 'user', synthetic: true, content: [{ type: 'text', text: completionPrompt(reasons, guard.attempts, guard.maxRetries) }] });
+    this.deps.bus.emit({
+      type: 'retry',
+      attempt: guard.attempts,
+      delayMs: 0,
+      reason: `completion check: ${reasons.join(' ')}`,
+    });
+    this.deps.sessionLog?.record({
+      kind: 'completion_correction',
+      attempt: guard.attempts,
+      reasons,
+    });
+    this.deps.context.append({
+      role: 'user',
+      synthetic: true,
+      content: [
+        { type: 'text', text: completionPrompt(reasons, guard.attempts, guard.maxRetries) },
+      ],
+    });
     return true;
   }
 
@@ -3325,8 +4149,14 @@ export class AgentLoop {
           question,
           header: 'Budget reached',
           options: [
-            { label: BUDGET_STOP_LABEL, description: 'End the run gracefully; everything so far is kept.' },
-            { label: BUDGET_CONTINUE_LABEL, description: 'Grant one more allowance window (same limits) and keep going.' },
+            {
+              label: BUDGET_STOP_LABEL,
+              description: 'End the run gracefully; everything so far is kept.',
+            },
+            {
+              label: BUDGET_CONTINUE_LABEL,
+              description: 'Grant one more allowance window (same limits) and keep going.',
+            },
           ],
         },
       ],
@@ -3411,11 +4241,21 @@ export function touchesConfigFile(call: ToolCall, roots?: readonly string[]): bo
  * sites (dispatch gating and mayNeedPermissionPrompt) funnel through here, so the config gate
  * cannot be routed around by tool choice — at auto-edit those tools are otherwise auto-approved.
  */
-const CONFIG_GATE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'multi_edit', 'apply_patch', 'patch_bytes']);
+const CONFIG_GATE_WRITE_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'multi_edit',
+  'apply_patch',
+  'patch_bytes',
+]);
 const PATCH_HEADER_PATH = /^\*\*\*\s+(?:Add|Update|Delete) File:[ \t]*(.+?)[ \t]*$/gm;
 const PATCH_MOVE_TO_PATH = /^\*\*\*\s+Move to:[ \t]*(.+?)[ \t]*$/gm;
 
-export function writeTouchesConfigFile(name: string, input: unknown, roots?: readonly string[]): boolean {
+export function writeTouchesConfigFile(
+  name: string,
+  input: unknown,
+  roots?: readonly string[],
+): boolean {
   if (!input || typeof input !== 'object') return false;
   // A restore can replace a whole tree, including safety configuration hidden beneath its
   // root. Always gate restores rather than trusting a mutable manifest or a preflight walk.
@@ -3480,7 +4320,10 @@ export function previewOf(call: ToolCall): string {
 function rawPreviewOf(call: ToolCall): string {
   const input = call.input as Record<string, unknown> | undefined;
   if (input && typeof input === 'object') {
-    const desc = typeof input.description === 'string' && input.description.trim() ? input.description.trim() : '';
+    const desc =
+      typeof input.description === 'string' && input.description.trim()
+        ? input.description.trim()
+        : '';
     const tail = desc ? ` — ${desc}` : '';
     if (typeof input.command === 'string') return `$ ${collapseForPreview(input.command)}${tail}`;
     for (const key of OPERATIVE_KEYS) {
@@ -3518,7 +4361,11 @@ function collapseForPreview(s: string): string {
  * way (the orphaned tool_use still gets a synthetic tool_result, which is what keeps the next
  * request from 400ing).
  */
-function raceAbort(p: Promise<ToolResult>, signal: AbortSignal | undefined, toolName: string): Promise<ToolResult> {
+function raceAbort(
+  p: Promise<ToolResult>,
+  signal: AbortSignal | undefined,
+  toolName: string,
+): Promise<ToolResult> {
   if (!signal) return p;
   const interrupted = (): ToolResult => ({
     ok: false,
@@ -3556,7 +4403,11 @@ function parseHttpStatus(code: string): number | undefined {
 
 /** Reusing one provider object is safe only when the destination entry has the same connection
  * identity. Cross-provider/base URL/credential fallbacks require the production resolver. */
-function canReuseProviderForFallback(currentModel: string, next: ModelEntry, entries: ModelEntry[]): boolean {
+function canReuseProviderForFallback(
+  currentModel: string,
+  next: ModelEntry,
+  entries: ModelEntry[],
+): boolean {
   const current = entries.find((entry) => entry.model === currentModel);
   if (!current || current.provider !== next.provider) return false;
   const clean = (value: string | undefined): string => (value ?? '').replace(/\/+$/, '');
@@ -3568,8 +4419,13 @@ function canReuseProviderForFallback(currentModel: string, next: ModelEntry, ent
   );
 }
 
-function formatZodError(tool: string, error: { issues: Array<{ path: (string | number)[]; message: string }> }): string {
-  const detail = error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+function formatZodError(
+  tool: string,
+  error: { issues: Array<{ path: (string | number)[]; message: string }> },
+): string {
+  const detail = error.issues
+    .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+    .join('; ');
   return `invalid input for ${tool}: ${detail}`;
 }
 

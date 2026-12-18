@@ -1,7 +1,7 @@
 import type { z } from 'zod';
 import type { ReadTracker } from './readTracker.js';
 import type { DiffLine } from '../util/diff.js';
-import type { ImageBlock } from '../provider/provider.js';
+import type { ImageBlock, ToolCall } from '../provider/provider.js';
 import type { Budget } from '../agent/budget.js';
 import type { FormatterConfig, FormatterExec } from '../agent/formatter.js';
 
@@ -112,6 +112,9 @@ export interface ToolContext {
    *  the root budget stays alive for the whole turn/run, so the spend still reaches a living
    *  ceiling check. Threaded down through the sub-loop deps and re-stamped by every loop. */
   rootBudget?: Budget;
+  /** Host-owned execution bridge for programmatic/deferred tools. Calls still traverse the full
+   * loop policy path; generated code never calls tool.run directly. */
+  toolExecutor?: (call: ToolCall) => Promise<ToolResult>;
 }
 
 export interface Tool<I = unknown, O = unknown> {

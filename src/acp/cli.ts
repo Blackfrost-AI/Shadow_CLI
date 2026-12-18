@@ -11,6 +11,10 @@
  * a clear error). Stdin can therefore stay exclusively the RPC wire.
  */
 import { loadConfig } from '../config.js';
+import { loadEndpointRegistry } from '../endpoints/store.js';
+import { acpModelChoices, refreshAcpModels } from './modelCatalog.js';
+import { GLOBAL_DIR } from '../state/globalStore.js';
+import { runWithAcpHistory } from './history.js';
 import { INSTALL_DIR } from '../installDir.js';
 import { readVersion } from '../version.js';
 import { ensureVaultReady } from '../auth/unlock.js';
@@ -28,12 +32,18 @@ import {
 } from './protocol.js';
 
 const ACP_HELP = [
-  'Usage: shadow acp [--add-project <path>]...',
+  'Usage: shadow acp [--manual] [--probe | --add-project <path>...]',
+  '       shadow acp --manual --flake [--probe]',
+  '       shadow acp --refresh-models <preset>',
   '',
   'Speaks ACP (Agent Client Protocol) over stdin/stdout for ACP-capable editors (Zed).',
   'JSON-RPC 2.0, one message per line; all diagnostics go to stderr.',
   '',
   'Options:',
+  '  --manual              start new and resumed sessions in Manual mode.',
+  '  --flake               isolated text drafting only. Requires --manual and a trusted project.',
+  '  --probe               expose model and mode settings only, without opening a project.',
+  '  --refresh-models <preset>  cache models from one saved API endpoint and exit with JSON.',
   '  --add-project <path>  add a directory to the project allowlist (repeatable, idempotent).',
   '                        Sessions may only be created inside allowlisted directories.',
   '  -h, --help            show this help',
@@ -45,16 +55,31 @@ const ACP_HELP = [
 export interface AcpArgs {
   addProjects: string[];
   help: boolean;
+  manual?: boolean;
+  flake?: boolean;
+  probe?: boolean;
+  refreshModels?: string;
 }
 
 /** Parse `shadow acp [--add-project <path>]...`. Unknown flags throw (typos must be loud). */
 export function parseAcpArgs(argv: string[]): AcpArgs {
   const addProjects: string[] = [];
+  const options: Pick<AcpArgs, 'manual' | 'probe' | 'refreshModels' | 'flake'> = {};
   let help = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === '-h' || a === '--help') {
       help = true;
+    } else if (a === '--manual') {
+      options.manual = true;
+    } else if (a === '--flake') {
+      options.flake = true;
+    } else if (a === '--probe') {
+      options.probe = true;
+    } else if (a === '--refresh-models' || a.startsWith('--refresh-models=')) {
+      const label = a === '--refresh-models' ? argv[++i] : a.slice('--refresh-models='.length);
+      if (!label?.trim() || options.refreshModels) throw new Error('--refresh-models needs one <preset>');
+      options.refreshModels = label;
     } else if (a === '--add-project') {
       const v = argv[++i];
       if (!v) throw new Error('--add-project needs a <path>');
@@ -65,7 +90,14 @@ export function parseAcpArgs(argv: string[]): AcpArgs {
       throw new Error(`unknown argument: ${a}`);
     }
   }
-  return { addProjects, help };
+  if (argv.includes('--flake') && (!options.flake || !options.manual || options.refreshModels || addProjects.length)) {
+    throw new Error('Use shadow acp --manual --flake on its own. Trust the project separately.');
+  }
+  if (options.probe && addProjects.length) throw new Error('--probe cannot add projects');
+  if (options.refreshModels && (options.probe || options.manual || addProjects.length)) {
+    throw new Error('--refresh-models must be used on its own');
+  }
+  return { addProjects, help, ...options };
 }
 
 export async function runAcp(argv: string[]): Promise<void> {
@@ -83,6 +115,19 @@ export async function runAcp(argv: string[]): Promise<void> {
     return;
   }
 
+  if (args.refreshModels) {
+    try {
+      const cfg = loadConfig(GLOBAL_DIR, {});
+      const result = await refreshAcpModels(cfg.trustedGlobalModelPresets ?? [], args.refreshModels);
+      process.stdout.write(JSON.stringify(result) + '\n');
+      if (!result.ok) process.exitCode = 1;
+    } catch {
+      process.stdout.write(JSON.stringify({ ok: false, error: 'Could not load Shadow model presets.' }) + '\n');
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   for (const raw of args.addProjects) {
     try {
       const entry = addProject(raw);
@@ -93,21 +138,12 @@ export async function runAcp(argv: string[]): Promise<void> {
     }
   }
 
-  const vaultReady = await ensureVaultReady((s) => process.stderr.write(s));
-  if (!vaultReady) {
-    process.stderr.write(
-      'Vault is locked — set SHADOW_VAULT_PASSWORD (or unlock once from a terminal so the keychain caches the key);\n' +
-        'session builds that need credentials will fail until then.\n',
-    );
-  }
-
-  const bootConfig = loadConfig(process.cwd(), {});
   const version = readVersion();
 
   // Peer ↔ server reference each other; both are fully constructed before stdin is wired, so
   // nothing can arrive before the closures below resolve. `server` starts null only to break
   // the construction cycle — it is bound before any input can arrive.
-  let server: AcpServer | null = null;
+  let server: Pick<AcpServer, 'handleRequest' | 'handleNotification' | 'close'> | null = null;
   const peer = new RpcPeer(
     (line) => process.stdout.write(line),
     {
@@ -115,26 +151,12 @@ export async function runAcp(argv: string[]): Promise<void> {
       notification: (method, params) => server!.handleNotification(method, params),
     },
   );
-  const registry = createSessionRegistry({
-    builder: makeAgentBuilder({ bootConfig, installDir: INSTALL_DIR }),
-    // The turn's approval gate bridges to the EDITOR (session/request_permission) instead of
-    // denying everything — see AcpPermissionGate. Same fail-closed floor.
-    runTurn: makeTurnRunner(undefined, (s) => server!.gateFor(s)),
-    runCompaction: makeCompactionRunner(undefined, (s) => server!.gateFor(s)),
-  });
-  server = createAcpServer({
-    registry,
-    version,
-    notify: (method, params) => peer.notify(method, params),
-    askPermission: async (params, signal) => {
-      try {
-        const result = await peer.request(M_SESSION_REQUEST_PERMISSION, params, signal ? { signal } : undefined);
-        return result as RequestPermissionResult;
-      } catch {
-        return undefined; // abort, editor error, or shutdown — the gate fail-closes on undefined
-      }
-    },
-  });
+  if (args.flake) {
+    const { createFlakeServer } = await import('./flake.js');
+    server = createFlakeServer({ version, probe: args.probe, notify: (method, params) => peer.notify(method, params) });
+  } else {
+    server = await createStandardServer(args, version, peer);
+  }
 
   process.stderr.write(`${AGENT_NAME} ${version} — ACP agent ready (protocol v${ACP_PROTOCOL_VERSION}); diagnostics on stderr\n`);
 
@@ -172,4 +194,56 @@ export async function runAcp(argv: string[]): Promise<void> {
     process.on('SIGINT', () => shutdown('SIGINT'));
     process.on('SIGTERM', () => shutdown('SIGTERM'));
   });
+}
+
+async function createStandardServer(args: AcpArgs, version: string, peer: RpcPeer): Promise<AcpServer> {
+  const vaultReady = args.probe || await ensureVaultReady((s) => process.stderr.write(s));
+  if (!vaultReady) {
+    process.stderr.write(
+      'Vault is locked — set SHADOW_VAULT_PASSWORD (or unlock once from a terminal so the keychain caches the key);\n' +
+        'session builds that need credentials will fail until then.\n',
+    );
+  }
+
+  const cfg = loadConfig(args.probe ? GLOBAL_DIR : process.cwd(), {});
+  const presets = cfg.trustedGlobalModelPresets ?? [];
+  const observations = loadEndpointRegistry().observations;
+  const readCatalog = () => acpModelChoices(presets, { cached: true, observations });
+  const catalog = readCatalog();
+  const bootConfig = { ...cfg, models: catalog.map(choice => choice.entry) };
+  // A user-triggered refresh can supply new model IDs while this process is running.
+  // Only derive routes from the original global snapshot; keep already selected
+  // routes available to sessions whose agent has not been built yet.
+  const reloadCatalog = () => {
+    const fresh = readCatalog();
+    for (const { entry } of fresh) {
+      if (!bootConfig.models.some(m => m.label === entry.label)) bootConfig.models.push(entry);
+    }
+    return fresh;
+  };
+  const registry = createSessionRegistry({
+    builder: makeAgentBuilder({ bootConfig, installDir: INSTALL_DIR }),
+    // The turn's approval gate bridges to the EDITOR (session/request_permission) instead of
+    // denying everything — see AcpPermissionGate. Same fail-closed floor.
+    runTurn: runWithAcpHistory(makeTurnRunner(undefined, (s) => server.gateFor(s))),
+    runCompaction: makeCompactionRunner(undefined, (s) => server.gateFor(s)),
+  });
+  const server: AcpServer = createAcpServer({
+    registry,
+    version,
+    bootConfig,
+    catalog, reloadCatalog,
+    probe: args.probe,
+    initialMode: args.manual ? 'manual' : 'auto-edit',
+    notify: (method, params) => peer.notify(method, params),
+    askPermission: async (params, signal) => {
+      try {
+        const result = await peer.request(M_SESSION_REQUEST_PERMISSION, params, signal ? { signal } : undefined);
+        return result as RequestPermissionResult;
+      } catch {
+        return undefined; // abort, editor error, or shutdown — the gate fail-closes on undefined
+      }
+    },
+  });
+  return server;
 }

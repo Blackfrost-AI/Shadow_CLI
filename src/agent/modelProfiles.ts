@@ -1,3 +1,5 @@
+import { modelEffortScale } from './modelSettings.js';
+import { clampEffortToScale } from './effort.js';
 import { Context } from './context.js';
 import { ModelSwitcher } from '../app/modelSwitch.js';
 import type { ModelEntry, ShadowConfig } from '../config.js';
@@ -52,6 +54,7 @@ export class ModelProfileResolver {
   currentSelection(): string | undefined {
     const current = this.options.current();
     const entries = this.options.cfg.models.filter((entry) => !entry.disabled);
+    if (current.provider.selection) return current.provider.selection.label;
     const named = entries.find((entry) => entry.label === this.options.cfg.lastModel && entry.provider === current.provider.name);
     if (named) return named.label;
     const matches = entries.filter((entry) => entry.model === current.model && entry.provider === current.provider.name);
@@ -62,10 +65,10 @@ export class ModelProfileResolver {
     options.signal?.throwIfAborted();
     const entry = findRoleProfile(this.options.cfg.models, reference);
     const source = this.options.cfg;
-    const effort = options.effort ?? source.effort;
+    const requested = options.effort ?? source.effort;
     const scale = entry.capabilities?.effortScale;
-    if (effort && scale?.length && !scale.includes(effort)) {
-      throw new Error(`Profile "${entry.label}" supports effort ${scale.join(', ')}; requested ${effort}.`);
+    if (options.effort && scale?.length && !scale.includes(options.effort)) {
+      throw new Error(`Profile "${entry.label}" supports effort ${scale.join(', ')}; requested ${options.effort}.`);
     }
     // buildProvider has the credential/endpoint binding, subscription, capability and local
     // server contracts. Give it isolated mutable policy so resolving a role cannot switch the lead.
@@ -85,6 +88,8 @@ export class ModelProfileResolver {
     const built = await switcher.buildProvider(entry, { applyPolicy: () => !options.signal?.aborted });
     options.signal?.throwIfAborted();
     if (!built.ok) throw new Error(built.error);
+    const effortScale = modelEffortScale(built.client, built.model, entry);
+    const effort = requested && clampEffortToScale(requested, effortScale);
     const policy = context.policy();
     const maxOutputTokens = Math.min(cfg.maxOutputTokens, entry.capabilities?.maxOutputTokens ?? cfg.maxOutputTokens);
     let endpoint = built.baseUrl;
@@ -94,7 +99,7 @@ export class ModelProfileResolver {
     }
     const capabilities = entry.capabilities;
     const fingerprint = 'profile-v1:' + createHash('sha256').update(JSON.stringify({
-      provider: built.provider, model: built.model, endpoint, effort,
+      provider: built.provider, model: built.model, endpoint, effort, selection: built.client.selection,
       capabilities: capabilities ? { reasoning: capabilities.reasoning, reasoningField: capabilities.reasoningField,
         effortScale: capabilities.effortScale, maxOutputTokens: capabilities.maxOutputTokens, vision: capabilities.vision,
         preserveThinking: capabilities.preserveThinking,

@@ -89,6 +89,8 @@ export class SseAssembler {
       if (value.startsWith(' ')) value = value.slice(1);
       this.acc.push(value);
       this.accBytes += value.length + 1;
+      // Gateways can hold the socket open after the sentinel, even without a blank separator.
+      if (value.trim() === '[DONE]') return this.dispatch();
       // Eager dispatch: ship the moment the accumulation is one complete JSON document.
       if (this.acc.length <= EAGER_MAX_PARTS && this.accBytes <= EAGER_MAX_BYTES) {
         if (parses(this.acc.join('\n'))) return this.dispatch();

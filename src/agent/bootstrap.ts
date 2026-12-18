@@ -16,7 +16,7 @@ import { assertAccountPresetCompatible, resolveActiveModelPreset } from '../conf
 import { resolveAutoModel } from '../local/autoEndpoint.js';
 import { vaultExists } from '../auth/vault.js';
 import { vaultUnlocked } from '../state/globalStore.js';
-import { createProvider, entryStreamContract, type ProviderOptions } from '../provider/index.js';
+import { createProvider, discoverLocalThinking, entryStreamContract, type ProviderOptions } from '../provider/index.js';
 import { capabilityTargetFromProviderOptions, type CapabilityTarget } from '../doctor/capabilityRecords.js';
 import { ToolRegistry } from '../tools/registry.js';
 import { BgRegistry } from '../tools/bgShell.js';
@@ -39,8 +39,11 @@ import {
   makeSkillManageTool,
   makeRepositoryContextTool,
   makeToolSearch,
+  makeDeferredInvokeTool,
+  makeRunCodeTool,
   registerBuiltinTools,
 } from '../tools/index.js';
+import { CapabilityWindow } from './capabilityWindow.js';
 import { registerMcpServers } from '../mcp/client.js';
 import { configuredContextWindow, detectServerContextWindow, mlxOfflineReady } from '../gguf.js';
 import { discoverSkills, skillsIndexBlock, type SkillEntry } from '../skills/loader.js';
@@ -231,6 +234,8 @@ export interface AgentSession {
   opsRuntime: OpsRuntime;
   /** Refcounted per-call graph handles — the /ops UI path shares the tools' pool. */
   opsDeps: OpsToolDeps;
+  /** Opt-in session-lifetime PR 1D projection; undefined preserves legacy request behavior. */
+  capabilityWindow?: CapabilityWindow;
 }
 
 /**
@@ -779,7 +784,7 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     extraHeaders: local ? undefined : providerCred.extraHeaders,
     wire: local ? undefined : providerCred.wire,
     selfHosted: startSelfHosted,
-    reasoningRoundtrip: cfg.reasoningRoundtrip,
+    reasoningRoundtrip: activeModelEntry?.reasoningRoundtrip ?? cfg.reasoningRoundtrip,
     ...(importedSubForRefresh
       ? {
           refreshApiKey: async (signal?: AbortSignal) => {
@@ -793,7 +798,8 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
         }
       : {}),
   };
-  const provider = createProvider(providerOptions);
+  await discoverLocalThinking(providerOptions, activeModelEntry);
+  const provider = createProvider(providerOptions, activeModelEntry);
   const capabilityTarget = capabilityTargetFromProviderOptions(providerOptions, cfg.activeProfile);
 
   const registry = new ToolRegistry();
@@ -877,7 +883,13 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   // Late-bound by name at call time; hosts without it (web/ACP) fail closed at dispatch.
   registry.register(makeOpsDispatchTool(opsDeps, () => registry.get('agent')));
   registry.setDenied(harness.tools.remove);
-  registry.register(makeToolSearch(registry));
+  // Frozen declarations require the non-promoting discovery mode; otherwise legacy reveal would
+  // silently reintroduce the exact tools[] mutation the window is meant to prevent.
+  const toolSearchMode =
+    cfg.capabilityWindow === 'frozen' ? 'schema-in-result' : cfg.toolSearchMode;
+  if (toolSearchMode === 'schema-in-result') registry.register(makeDeferredInvokeTool());
+  registry.register(makeToolSearch(registry, { mode: toolSearchMode }));
+  if (cfg.ptcReadOnly) registry.register(makeRunCodeTool());
 
   // Runtime readiness is host-specific. The terminal registers agent/jobs/collaboration later;
   // web has a deliberately smaller native surface and connects MCP before finalizing. Keep the
@@ -915,6 +927,10 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   };
   const systemForStyle = (style: OutputStyle): string => buildStyledSystem(baseSystem, style);
   const system = systemForStyle(activeStyle);
+  const capabilityWindow =
+    cfg.capabilityWindow === 'frozen'
+      ? new CapabilityWindow({ registry, stableSystem: system })
+      : undefined;
 
   // Ops trigger feed + HUD (§7/§9). Capability-gated exactly like facts: if ops_graph was
   // removed by the harness, the feed must not instruct the lead to call a missing tool.
@@ -1102,17 +1118,6 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
       triggerRatio: triggerRatioForBudget(budget, baseContextPolicy.triggerRatio),
       keepLastTurns: keepLastTurnsForBudget(budget, baseContextPolicy.keepLastTurns),
     };
-    // All awaited construction/probing is complete. Keep activation atomic: an obsolete turn may
-    // have warmed a local server, but it must not switch the live model, config, or context policy.
-    signal?.throwIfAborted();
-    context.setPolicy(policy, true);
-    cfg.provider = nextProvider;
-    cfg.connection = entry.connection;
-    cfg.model = entry.model;
-    cfg.baseUrl = baseUrl;
-    cfg.contextBudget = policy.contextBudget;
-    cfg.summarizeTriggerRatio = policy.triggerRatio;
-    cfg.keepLastTurns = policy.keepLastTurns;
     const nextOptions: ProviderOptions = {
       // P1A-04 knobs + P1A-06 capability block (F10-01 shared helper — see entryStreamContract).
       ...entryStreamContract(entry, cfg.stream),
@@ -1125,9 +1130,21 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
       extraHeaders: local ? undefined : entryCred.extraHeaders,
       wire: local ? undefined : entryCred.wire,
       selfHosted: entry.selfHosted,
-      reasoningRoundtrip: cfg.reasoningRoundtrip,
+      reasoningRoundtrip: entry.reasoningRoundtrip ?? cfg.reasoningRoundtrip,
     };
-    const next = createProvider(nextOptions);
+    await discoverLocalThinking(nextOptions, entry, signal);
+    const next = createProvider(nextOptions, entry);
+    // All awaited construction/probing is complete. Keep activation atomic: an obsolete turn may
+    // have warmed a local server, but it must not switch the live model, config, or context policy.
+    signal?.throwIfAborted();
+    context.setPolicy(policy, true);
+    cfg.provider = nextProvider;
+    cfg.connection = entry.connection;
+    cfg.model = entry.model;
+    cfg.baseUrl = baseUrl;
+    cfg.contextBudget = policy.contextBudget;
+    cfg.summarizeTriggerRatio = policy.triggerRatio;
+    cfg.keepLastTurns = policy.keepLastTurns;
     // The WIRE model is what callers must propagate to sub-agents and the loop, while
     // `cfg.model` stays the entry's identity (see AgentSession.wireModel).
     return { provider: next, model: wireModel, capabilityTarget: capabilityTargetFromProviderOptions(nextOptions, cfg.activeProfile) };
@@ -1170,5 +1187,6 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     activateModel,
     opsRuntime,
     opsDeps,
+    capabilityWindow,
   };
 }

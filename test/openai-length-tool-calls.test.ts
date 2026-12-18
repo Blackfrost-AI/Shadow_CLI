@@ -55,13 +55,13 @@ function fixture(turns: string[][]) {
   const parsedTurns: ProviderEvent[][] = [];
   const events: LoopEvent[] = [];
   const registry = new ToolRegistry();
-  const counter: Tool<{ label: string }> = {
+  const counter: Tool<{ label?: string }> = {
     name: 'fixture_counter',
     description: 'Record a label in memory; no external side effects.',
     risk: 'read',
-    inputSchema: z.object({ label: z.string() }),
+    inputSchema: z.object({ label: z.string().optional() }),
     async run(input) {
-      runs.push(input.label);
+      runs.push(input.label ?? 'DEFAULT');
       return ok('fixture_counter', 'read', 0, `Recorded ${input.label}.`);
     },
   };
@@ -103,7 +103,7 @@ function fixture(turns: string[][]) {
     contextBudget: 1_000_000,
     sleep: async () => {},
   }, 'full');
-  return { loop, runs, requests, parsedTurns, events };
+  return { loop, runs, requests, parsedTurns, events, context };
 }
 
 function resultIds(messages: Message[]): string[] {
@@ -118,21 +118,29 @@ function texts(messages: Message[]): string[] {
   ));
 }
 
-test('a complete native call with finish_reason length executes once and continues', async () => {
+function deniedIds(messages: Message[]): string[] {
+  return messages.flatMap((message) => message.content.flatMap((block) =>
+    block.type === 'tool_result' && !block.ok ? [block.toolCallId] : [],
+  ));
+}
+
+test('a complete native call on a capped turn is paired and only its clean reissue runs', async () => {
   const f = fixture([
     toolTurn([call('complete', 0, JSON.stringify({ label: 'complete' }))]),
+    toolTurn([call('reissue', 0, JSON.stringify({ label: 'complete' }))], 'tool_calls'),
     answerTurn,
   ]);
   const result = await f.loop.run();
 
   assert.equal(f.parsedTurns[0]!.find((event) => event.type === 'done')?.stopReason, 'max_tokens');
-  assert.deepEqual(f.runs, ['complete'], 'length must not discard a complete native call');
-  assert.equal(f.events.filter((event) => event.type === 'tool_start').length, 1);
+  assert.deepEqual(f.runs, ['complete']);
+  assert.deepEqual(f.events.filter((e) => e.type === 'tool_start').map((e) => e.call.id), ['reissue']);
   assert.equal(f.events.filter((event) => event.type === 'tool_end').length, 1);
-  assert.equal(f.events.some((event) => event.type === 'retry'), false);
-  assert.deepEqual(resultIds(f.requests[1]!), ['complete'], 'the next request includes the tool result');
+  assert.equal(f.events.filter((event) => event.type === 'retry').length, 1);
+  assert.deepEqual(deniedIds(f.requests[1]!), ['complete']);
+  assert.deepEqual(resultIds(f.requests[2]!), ['complete', 'reissue']);
   assert.equal(result.stopReason, 'end_turn');
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
 });
 
 test('truncated native arguments with length are rejected and the corrected call runs once', async () => {
@@ -159,7 +167,7 @@ test('truncated native arguments with length are rejected and the corrected call
   assert.equal(f.requests.length, 3);
 });
 
-test('a length turn with complete and truncated calls runs the complete call and reports the missing sibling', async () => {
+test('a capped mixed batch withholds complete siblings until a clean turn', async () => {
   const f = fixture([
     toolTurn([
       call('complete', 0, JSON.stringify({ label: 'complete' })),
@@ -171,16 +179,35 @@ test('a length turn with complete and truncated calls runs the complete call and
   const result = await f.loop.run();
 
   assert.equal(f.parsedTurns[0]!.find((event) => event.type === 'done')?.stopReason, 'max_tokens');
-  assert.deepEqual(f.runs, ['complete', 'corrected'], 'valid work runs once; only the missing call is resent');
-  assert.deepEqual(resultIds(f.requests[1]!), ['complete']);
-  assert.ok(texts(f.requests[1]!).some((text) => text.includes('1 tool call(s) in your last message could not be run')));
+  assert.deepEqual(f.runs, ['corrected']);
+  assert.deepEqual(deniedIds(f.requests[1]!), ['complete']);
   assert.deepEqual(resultIds(f.requests[2]!), ['complete', 'corrected']);
   assert.deepEqual(
     f.events.filter((event) => event.type === 'tool_start').map((event) => event.call.id),
-    ['complete', 'corrected'],
+    ['corrected'],
   );
-  assert.equal(f.events.filter((event) => event.type === 'tool_end').length, 2);
-  assert.equal(f.events.some((event) => event.type === 'retry'), false, 'mixed-call feedback rides with the valid result');
+  assert.equal(f.events.filter((event) => event.type === 'tool_end').length, 1);
+  assert.equal(f.events.filter((event) => event.type === 'retry').length, 1);
   assert.equal(result.stopReason, 'end_turn');
   assert.equal(f.requests.length, 3);
+});
+
+test('empty arguments on repeated capped turns cannot trigger tool defaults or endless retries', async () => {
+  const ids = ['a', 'b', 'c', 'd'];
+  const f = fixture(ids.map((id) => toolTurn([call(id, 0, '')])));
+  const result = await f.loop.run();
+  assert.deepEqual(f.runs, []);
+  assert.equal(result.stopReason, 'max_tokens');
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(f.events.filter((e) => e.type === 'retry').map((e) => e.attempt), [1, 2, 3]);
+  assert.deepEqual(deniedIds(f.context.messages()), ids);
+});
+
+test('a bare EOF after the initial name cannot execute a tool using defaults', async () => {
+  const f = fixture([toolTurn([call('partial', 0, '')]).slice(0, 1)]);
+  const result = await f.loop.run();
+  assert.equal(result.stopReason, 'provider_error');
+  assert.deepEqual(f.runs, []);
+  assert.deepEqual(resultIds(f.context.messages()), []);
+  assert.equal(f.requests.length, 1);
 });

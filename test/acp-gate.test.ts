@@ -124,6 +124,7 @@ test('user_question: first option auto-answered, no editor round-trip, finding e
       { question: 'Pick a color', selected: ['red'] },
       { question: 'Pick a size', selected: ['S'] },
     ],
+    autoSelected: true,
   });
   assert.equal(captured.params.length, 0, 'questions never reach request_permission');
   assert.equal(findings.length, 1);
@@ -132,7 +133,10 @@ test('user_question: first option auto-answered, no editor round-trip, finding e
 
 test('user_question with no questions yields empty answers without error', async () => {
   const { gate, findings } = makeGate(undefined);
-  assert.deepEqual(await gate.request(makeReq({ kind: 'user_question' })), { answers: [] });
+  assert.deepEqual(await gate.request(makeReq({ kind: 'user_question' })), {
+    answers: [],
+    autoSelected: true,
+  });
   assert.equal(findings.length, 0);
 });
 

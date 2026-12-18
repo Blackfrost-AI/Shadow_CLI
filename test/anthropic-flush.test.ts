@@ -46,15 +46,54 @@ test('in-flight tool_use at message_stop (no content_block_stop) is flushed BEFO
   assert.ok(ti !== -1 && di !== -1 && ti < di, 'tool_call must come before done');
 });
 
-test('stream truncated with no message_stop: salvage the call + synthesize usage/done', async () => {
+test('a bare EOF cannot authorize even syntactically complete tool calls', async () => {
+  for (const end of [[], [STOP(0)]]) {
+    const evts = await collect([
+      START(0, { type: 'tool_use', id: 't1', name: 'read_file' }),
+      JSONDELTA(0, '{"path":"a"}'),
+      ...end,
+    ]);
+    assert.equal(count(evts, 'tool_call'), 0);
+    assert.ok(evts.some((e) => e.type === 'error' && e.code === 'stream_incomplete'));
+    assert.equal(count(evts, 'done'), 1);
+    assert.equal(count(evts, 'usage'), 1);
+  }
+});
+
+test('repeated block and message stops cannot publish the same tool twice', async () => {
   const evts = await collect([
-    START(0, { type: 'tool_use', id: 't1', name: 'run_shell' }),
-    JSONDELTA(0, '{"command":"ls"}'),
-    // stream just ends
+    START(0, { type: 'tool_use', id: 't1', name: 'read_file' }),
+    JSONDELTA(0, '{"path":"a"}'),
+    STOP(0), STOP(0), MSG_STOP, MSG_STOP,
   ]);
   assert.equal(count(evts, 'tool_call'), 1);
-  assert.equal(count(evts, 'done'), 1, 'sentinel done so the loop completes the turn');
+  assert.equal(count(evts, 'done'), 1);
   assert.equal(count(evts, 'usage'), 1);
+});
+
+test('a terminal message_delta is sufficient and preserves a native token cap', async () => {
+  const evts = await collect([
+    START(0, { type: 'tool_use', id: 't1', name: 'read_file' }),
+    JSONDELTA(0, '{"path":"a"}'),
+    STOP(0),
+    D({ type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 42 } }),
+  ]);
+  assert.equal(count(evts, 'tool_call'), 1);
+  assert.equal(count(evts, 'error'), 0);
+  assert.equal(evts.find((e) => e.type === 'usage')?.outputTokens, 42);
+  assert.deepEqual(evts.at(-1), { type: 'done', stopReason: 'max_tokens' });
+});
+
+test('an error after a closed tool block withholds the call and preserves the original error', async () => {
+  const evts = await collect([
+    START(0, { type: 'tool_use', id: 't1', name: 'read_file' }),
+    JSONDELTA(0, '{"path":"a"}'),
+    STOP(0),
+    D({ type: 'error', error: { type: 'overloaded_error', message: 'busy' } }),
+    MSG_STOP,
+  ]);
+  assert.equal(count(evts, 'tool_call'), 0);
+  assert.deepEqual(evts.filter((e) => e.type === 'error').map((e) => e.code), ['overloaded_error']);
 });
 
 test('a normal TEXT turn flushes nothing and ends with one done', async () => {

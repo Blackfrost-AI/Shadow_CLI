@@ -99,7 +99,7 @@ async function runInteractivePty(
   const runner = resolve('test/fixtures/pty-run.py');
   const child = spawn(
     'python3',
-    [runner, out, '2.0', String(timeoutSec), prompt, '--', process.execPath, '--import', 'tsx/esm', CLI, ...args],
+    [runner, out, '0.25', String(timeoutSec), prompt, '--', process.execPath, '--import', 'tsx/esm', CLI, ...args],
     { env, stdio: 'ignore' },
   );
   const code = await new Promise<number | null>((r) => child.once('close', r));

@@ -12,7 +12,7 @@ import { isLocalBaseUrl } from '../safety/offline.js';
  * the user onto a different model mid-task and, privacy-first, shipping the whole history elsewhere.
  * These codes are checked BEFORE any message sniffing so a stall never falls through to that trap.
  */
-const STALL_CLASS_CODES = new Set(['idle_timeout', 'network_error', 'empty_body', 'stream_error', 'repetition_loop']);
+const STALL_CLASS_CODES = new Set(['idle_timeout', 'network_error', 'empty_body', 'stream_error', 'stream_incomplete', 'repetition_loop']);
 
 /** Classify provider/API errors that should trigger a session model fallback (the reference client parity). */
 export function isFallbackEligible(code: string, message: string, httpStatus?: number): boolean {
@@ -55,18 +55,20 @@ export function resolveFallbackEntry<T extends ModelEntryLike>(
   currentModel: string,
   entries: T[],
   globalFallback?: string,
-  currentContext?: { provider?: string; baseUrl?: string; selfHosted?: boolean },
+  currentContext?: {
+    provider?: string; baseUrl?: string; selfHosted?: boolean;
+    selection?: { label?: string; fallback?: string; selfHosted?: boolean; baseUrl?: string };
+  },
 ): T | null {
   const cleanUrl = (u?: string) => (u ?? '').replace(/\/+$/, '');
-  const current =
-    (currentContext?.provider || currentContext?.baseUrl
-      ? entries.find(
-          (entry) =>
-            entry.model === currentModel &&
-            (!currentContext.provider || entry.provider === currentContext.provider) &&
-            (!currentContext.baseUrl || cleanUrl(entry.baseUrl) === cleanUrl(currentContext.baseUrl)),
-        )
-      : undefined) ?? entries.find((entry) => entry.model === currentModel);
+  // A resolved source may have an auto-discovered wire ID shared by a
+  // different preset. Never use the other preset's fallback policy.
+  const current = currentContext?.selection ?? entries.find(
+    (entry) =>
+      entry.model === currentModel &&
+      (!currentContext?.provider || entry.provider === currentContext.provider) &&
+      (!currentContext?.baseUrl || cleanUrl(entry.baseUrl) === cleanUrl(currentContext.baseUrl)),
+  );
   /** A local / explicitly self-hosted source must declare fallback ON ITS OWN ENTRY before we
    * ever switch providers. Privacy: a one-off stall on a local serve must not silently hand the
    * whole history to an arbitrary other entry (e.g. a cloud API) the user happens to keep
@@ -74,16 +76,23 @@ export function resolveFallbackEntry<T extends ModelEntryLike>(
   const sourceIsSelfHosted =
     currentContext?.selfHosted === true ||
     isLocalBaseUrl(currentContext?.baseUrl) ||
-    (current !== undefined && (current.selfHosted === true || isLocalBaseUrl(current.baseUrl)));
+    (current !== undefined && (current.selfHosted === true || isLocalBaseUrl(current.baseUrl))) ||
+    // A custom adapter may have a different name and no endpoint metadata. In
+    // that case an ID match can restrict fallback, never grant an opt-in.
+    (!current && entries.some((entry) => entry.model === currentModel &&
+      (entry.selfHosted === true || isLocalBaseUrl(entry.baseUrl))));
   if (sourceIsSelfHosted && !current?.fallback) return null;
   const requested = current?.fallback ?? globalFallback;
   if (requested) {
-    const exact = entries.find(
-      (entry) => !entry.disabled && entry.model !== currentModel && (entry.model === requested || entry.label === requested),
-    );
+    const eligible = entries.filter((entry) => !entry.disabled && entry.model !== currentModel &&
+      (!current?.label || entry.label !== current.label));
+    const exact = eligible.find((entry) => entry.label === requested) ??
+      eligible.find((entry) => entry.model === requested);
     if (exact) return exact;
+    if (sourceIsSelfHosted) return null;
   }
-  return entries.find((entry) => !entry.disabled && entry.model !== currentModel) ?? null;
+  return entries.find((entry) => !entry.disabled && entry.model !== currentModel &&
+    (!current?.label || entry.label !== current.label)) ?? null;
 }
 
 export function isModelDisabled(model: string, entries: ModelEntryLike[]): boolean {

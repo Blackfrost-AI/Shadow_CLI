@@ -93,7 +93,7 @@ test('the forward list is a deliberate whitelist, not an accidental blacklist', 
   // Named explicitly so ADDING an event type to events.ts defaults to NOT leaking into the parent.
   assert.deepEqual(
     [...SUBAGENT_FORWARDED_EVENTS].sort(),
-    ['error', 'finding', 'subagent_usage', 'task_notification', 'tool_denied', 'tool_end', 'tool_start'],
+    ['capability_leverage', 'error', 'finding', 'output_cap', 'resource_usage', 'subagent_usage', 'task_notification', 'tool_denied', 'tool_end', 'tool_start'],
   );
 });
 

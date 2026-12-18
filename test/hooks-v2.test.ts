@@ -48,12 +48,12 @@ test('normalizeHookEntry accepts the v1 string form and the v2 object form', () 
   });
 });
 
-test('a matcher that excludes the tool SKIPS the hook (marker never drops), phase stays ok', () => {
+test('a matcher that excludes the tool SKIPS the hook (marker never drops), phase stays ok', async () => {
   const root = tmp();
   try {
     const marker = join(root, 'RAN');
     const s = script(root, 'h.sh', `touch "${marker}"`);
-    const r = runHookPhase('pre_tool_use', [{ command: s, matcher: 'edit_*' }], {
+    const r = await runHookPhase('pre_tool_use', [{ command: s, matcher: 'edit_*' }], {
       workspaceRoot: root,
       tool: 'run_shell',
     });
@@ -64,12 +64,12 @@ test('a matcher that excludes the tool SKIPS the hook (marker never drops), phas
   }
 });
 
-test('a matcher that matches the tool RUNS the hook (and can still deny)', () => {
+test('a matcher that matches the tool RUNS the hook (and can still deny)', async () => {
   const root = tmp();
   try {
     const marker = join(root, 'RAN');
     const s = script(root, 'h.sh', `touch "${marker}"\nexit 1`);
-    const r = runHookPhase('pre_tool_use', [{ command: s, matcher: 'edit_*|run_shell' }], {
+    const r = await runHookPhase('pre_tool_use', [{ command: s, matcher: 'edit_*|run_shell' }], {
       workspaceRoot: root,
       tool: 'run_shell',
     });
@@ -80,12 +80,12 @@ test('a matcher that matches the tool RUNS the hook (and can still deny)', () =>
   }
 });
 
-test('matchers are ignored on non-tool phases: the entry runs regardless', () => {
+test('matchers are ignored on non-tool phases: the entry runs regardless', async () => {
   const root = tmp();
   try {
     const marker = join(root, 'RAN');
     const s = script(root, 'h.sh', `touch "${marker}"`);
-    const r = runHookPhase('session_start', [{ command: s, matcher: 'edit_*' }], {
+    const r = await runHookPhase('session_start', [{ command: s, matcher: 'edit_*' }], {
       workspaceRoot: root,
     });
     assert.equal(r.ok, true);
@@ -112,54 +112,54 @@ test('parseHookStdout: only a single JSON object yields a verdict', () => {
   assert.equal(parseHookStdout('{"decision":"block"}').block, 'blocked by hook decision');
 });
 
-test('an exit-0 hook can BLOCK via stdout decision even though it exited 0', () => {
+test('an exit-0 hook can BLOCK via stdout decision even though it exited 0', async () => {
   const root = tmp();
   try {
     const s = script(root, 'h.sh', `printf '{"decision":"block","reason":"guarded by policy"}'`);
-    const r = runHookPhase('pre_tool_use', [s], { workspaceRoot: root, tool: 'run_shell' });
+    const r = await runHookPhase('pre_tool_use', [s], { workspaceRoot: root, tool: 'run_shell' });
     assert.equal(r.ok, false);
     assert.match(r.message ?? '', /guarded by policy/);
-    const r2 = runHookPhase('user_prompt_submit', [s], { workspaceRoot: root, prompt: 'do it' });
+    const r2 = await runHookPhase('user_prompt_submit', [s], { workspaceRoot: root, prompt: 'do it' });
     assert.equal(r2.ok, false, 'user_prompt_submit is a deny phase too');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('a block decision is honored only on deny phases (post_tool_use cannot block)', () => {
+test('a block decision is honored only on deny phases (post_tool_use cannot block)', async () => {
   const root = tmp();
   try {
     const s = script(root, 'h.sh', `printf '{"decision":"block","reason":"late"}'`);
-    const r = runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'run_shell' });
+    const r = await runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'run_shell' });
     assert.equal(r.ok, true, 'nothing to block after the tool already ran');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('exit-0 hook context accumulates across hooks and is returned for folding', () => {
+test('exit-0 hook context accumulates across hooks and is returned for folding', async () => {
   const root = tmp();
   try {
     const a = script(root, 'a.sh', `printf '{"context":"alpha"}'`);
     const b = script(root, 'b.sh', `printf '{"context":"beta"}'`);
     const c = script(root, 'c.sh', `echo 'plain logs, no verdict'`);
-    const r = runHookPhase('post_tool_use', [a, c, b], { workspaceRoot: root, tool: 'run_shell' });
+    const r = await runHookPhase('post_tool_use', [a, c, b], { workspaceRoot: root, tool: 'run_shell' });
     assert.equal(r.ok, true);
     assert.equal(r.context, 'alpha\nbeta', 'logs-only hook contributes nothing');
     // runHooks wrapper carries the same shape.
-    const r2 = runHooks('pre_tool_use', [a], { workspaceRoot: root, tool: 'edit_file' });
+    const r2 = await runHooks('pre_tool_use', [a], { workspaceRoot: root, tool: 'edit_file' });
     assert.equal(r2.context, 'alpha');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('hook stdout is UNTRUSTED INPUT: control chars are stripped from context and reason', () => {
+test('hook stdout is UNTRUSTED INPUT: control chars are stripped from context and reason', async () => {
   const root = tmp();
   try {
     // Emit a context with an ESC sequence + bell embedded (printf escapes inside sh).
     const s = script(root, 'h.sh', `printf '{"context":"a\\\\u001b[31mb\\\\u0007c"}'`);
-    const r = runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
+    const r = await runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
     // The JSON \\u001b decodes to a real ESC; the cleaner must strip it (and the bell).
     assert.equal(r.context, 'a[31mbc', `control chars stripped, got ${JSON.stringify(r.context)}`);
   } finally {
@@ -167,12 +167,12 @@ test('hook stdout is UNTRUSTED INPUT: control chars are stripped from context an
   }
 });
 
-test('context is clamped at MAX_HOOK_CONTEXT_CHARS with a truncation marker', () => {
+test('context is clamped at MAX_HOOK_CONTEXT_CHARS with a truncation marker', async () => {
   const root = tmp();
   try {
     const big = 'x'.repeat(MAX_HOOK_CONTEXT_CHARS + 2000);
     const s = script(root, 'h.sh', `printf '{"context":"%s"}' "${big}"`);
-    const r = runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
+    const r = await runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
     assert.ok(r.context, `context present: ${JSON.stringify(r)}`);
     assert.ok(
       (r.context ?? '').length <= MAX_HOOK_CONTEXT_CHARS + 64,
@@ -184,11 +184,11 @@ test('context is clamped at MAX_HOOK_CONTEXT_CHARS with a truncation marker', ()
   }
 });
 
-test('a FAILED hook contributes no verdict and no context (fail-closed)', () => {
+test('a FAILED hook contributes no verdict and no context (fail-closed)', async () => {
   const root = tmp();
   try {
     const s = script(root, 'h.sh', `printf '{"decision":"block","reason":"should not count"}'\nexit 1`);
-    const r = runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
+    const r = await runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
     assert.equal(r.ok, true, 'non-deny phase: failure does not deny');
     assert.equal(r.context, undefined, 'a failed hook cannot inject context');
   } finally {
@@ -196,14 +196,14 @@ test('a FAILED hook contributes no verdict and no context (fail-closed)', () => 
   }
 });
 
-test('v1 behavior intact: string entries, logs-only stdout, non-zero exit on deny phases', () => {
+test('v1 behavior intact: string entries, logs-only stdout, non-zero exit on deny phases', async () => {
   const root = tmp();
   try {
     const ok = script(root, 'ok.sh', `echo 'log line only'`);
-    const r = runHookPhase('pre_tool_use', [ok], { workspaceRoot: root, tool: 'edit_file' });
+    const r = await runHookPhase('pre_tool_use', [ok], { workspaceRoot: root, tool: 'edit_file' });
     assert.deepEqual(r, { ok: true }, 'logs-only exit-0 hook: no verdict, no context');
     const bad = script(root, 'bad.sh', `exit 3`);
-    const r2 = runHookPhase('pre_tool_use', [bad], { workspaceRoot: root, tool: 'edit_file' });
+    const r2 = await runHookPhase('pre_tool_use', [bad], { workspaceRoot: root, tool: 'edit_file' });
     assert.equal(r2.ok, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -266,7 +266,7 @@ test('F1: a SIGTERM-immune hook is killed at the cap — the phase fails fast an
     // Ignores SIGTERM and would (if ever allowed to finish) print a context verdict ~2s late.
     const s = script(root, 'immune.sh', `trap '' TERM\nsleep 2\nprintf '{"context":"late verdict"}'`);
     const t0 = Date.now();
-    const r = runPhase('pre_tool_use', [s], { workspaceRoot: root, tool: 'edit_file' });
+    const r = await runPhase('pre_tool_use', [s], { workspaceRoot: root, tool: 'edit_file' });
     const elapsed = Date.now() - t0;
     assert.equal(r.ok, false, 'deny phase: a timed-out hook blocks (fail-closed)');
     assert.equal(r.context, undefined, 'the late context verdict is never honored');
@@ -297,7 +297,7 @@ test('F2 (end-to-end): a hook emitting real bidi/zero-width bytes in JSON has th
   try {
     // printf JSON \u escapes decode to real code points; the cleaner must strip them.
     const s = script(root, 'h.sh', `printf '{"context":"a\\\\u202e\\\\u200bb"}'`);
-    const r = runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
+    const r = await runHookPhase('post_tool_use', [s], { workspaceRoot: root, tool: 'x' });
     assert.equal(r.context, 'ab', `bidi/ZWSP stripped, got ${JSON.stringify(r.context)}`);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -331,7 +331,7 @@ test('F4: a FAILED hook deny message is clamped at MAX_HOOK_FAILURE_CHARS', asyn
   const root = tmp();
   try {
     const s = script(root, 'loud.sh', `head -c 6000 /dev/zero | tr '\\0' 'A' >&2\nexit 1`);
-    const r = runHookPhase('pre_tool_use', [s], { workspaceRoot: root, tool: 'edit_file' });
+    const r = await runHookPhase('pre_tool_use', [s], { workspaceRoot: root, tool: 'edit_file' });
     assert.equal(r.ok, false);
     assert.match(r.message ?? '', /hook error truncated/);
     assert.ok(
@@ -375,12 +375,12 @@ test('F7: a matcher-bearing guard hook on a deny phase BLOCKS when the caller om
   try {
     const marker = join(root, 'RAN');
     const s = script(root, 'guard.sh', `touch "${marker}"`);
-    const r = runHookPhase('pre_tool_use', [{ command: s, matcher: 'edit_*' }], { workspaceRoot: root });
+    const r = await runHookPhase('pre_tool_use', [{ command: s, matcher: 'edit_*' }], { workspaceRoot: root });
     assert.equal(r.ok, false, 'refuses to silently skip a guard hook');
     assert.match(r.message ?? '', /no tool context/);
     assert.equal(existsSync(marker), false, 'the hook itself never ran');
     // Non-deny tool phases keep the old skip semantics (nothing to block).
-    const r2 = runHookPhase('post_tool_use', [{ command: s, matcher: 'edit_*' }], { workspaceRoot: root });
+    const r2 = await runHookPhase('post_tool_use', [{ command: s, matcher: 'edit_*' }], { workspaceRoot: root });
     assert.equal(r2.ok, true);
     assert.equal(existsSync(marker), false);
   } finally {

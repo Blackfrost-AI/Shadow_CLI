@@ -31,7 +31,9 @@ const MAX_SCHEMAS = 4;
 
 export function makeToolSearch(
   registry: ToolRegistry,
+  options: { mode?: 'legacy' | 'schema-in-result' } = {},
 ): Tool<z.infer<typeof inputSchema>, { tools: string[]; schemas: DiscoveredTool[] }> {
+  const mode = options.mode ?? 'legacy';
   return {
     name: 'tool_search',
     description:
@@ -49,7 +51,7 @@ export function makeToolSearch(
 
       // Rank exact name matches first, then prefix matches, then the rest — the registry already
       // filtered on all query words, so this only decides presentation order.
-      const q = input.query.toLowerCase().trim();
+      const q = input.query.normalize('NFC').toLowerCase().trim();
       const ranked = [...matched].sort((a, b) => {
         const score = (t: Tool) => {
           const n = t.name.toLowerCase();
@@ -76,11 +78,18 @@ export function makeToolSearch(
       });
 
       const tools = ranked.map((t) => t.name);
-      // Promotion is the point: without it the model gets a name it cannot construct a call for.
-      registry.reveal(tools);
+      // Legacy discovery promotes only the bounded schemas returned to the model. Schema-in-result
+      // deliberately leaves tools[] untouched; the host-owned deferred_invoke bridge is the calling
+      // contract in that mode.
+      if (mode === 'legacy') registry.reveal(schemas.map((schema) => schema.name));
       const summary = tools.length
-        ? `Found ${tools.length} tool(s) and loaded them into your active tool list: ` +
-          `${tools.join(', ')}. Call them by canonical name — the schemas above are complete.`
+        ? mode === 'legacy'
+          ? `Found ${tools.length} tool(s); loaded ${schemas.map((schema) => schema.name).join(', ')} ` +
+            `into your active tool list.${tools.length > schemas.length ? ` ${tools.length - schemas.length} more match(es) were not loaded; refine your query.` : ''} ` +
+            'Call loaded tools by canonical name — the schemas above are complete.'
+          : `Found ${tools.length} tool(s); discovered ${schemas.map((schema) => schema.name).join(', ')} ` +
+            `without changing your active tool list.${tools.length > schemas.length ? ` ${tools.length - schemas.length} more match(es) were not returned; refine your query.` : ''} ` +
+            'Invoke a discovered tool through deferred_invoke with its canonical name and an input object matching the schema above.'
         : `No deferred tool matches "${input.query}". Try a single concrete verb or noun ` +
           `(e.g. "detonate", "patch", "snapshot", "findings", "recon").`;
 

@@ -17,6 +17,8 @@ import { cycleAutonomy, type AutonomyLevel } from '../safety/permissions.js';
 import { sandboxConfinement } from '../safety/sandbox.js';
 import { ProjectMemory } from '../state/memory.js';
 import { SessionLog } from '../state/session.js';
+import { readSessionEfficiencyReport } from '../state/efficiencyReport.js';
+import { formatEfficiencyReport } from '../agent/efficiency.js';
 import { saveGlobalConfig } from '../state/globalStore.js';
 import { classifySlashCommand } from '../tui/slashCatalog.js';
 
@@ -47,6 +49,7 @@ const REPL_HELP = [
   '  /help                   Show this command list',
   '  /status                 Show model, autonomy, context, and sandbox status',
   '  /cost | /usage | /stats Show conversation token estimate',
+  '  /efficiency [json]     Show local session efficiency evidence',
   '  /clear | /new           Reset the conversation context',
   '  /autonomy [level]       Show, cycle, or set autonomy (manual|auto-read|auto-edit|full)',
   '  /plan [on|off|status]   Toggle or inspect plan mode',
@@ -120,6 +123,11 @@ export function runReplSlash(raw: string, host: ReplSlashHost): ReplSlashOutcome
       host.write(
         `Context estimate: ~${tokens.toLocaleString()} tokens across ${host.context.messages().length} message(s) (budget ${host.cfg.contextBudget.toLocaleString()}).\n`,
       );
+      return 'handled';
+    }
+    case '/efficiency': {
+      const report = readSessionEfficiencyReport(host.workspaceRoot, host.sessionLog.path);
+      host.write(`${arg.toLowerCase() === 'json' ? JSON.stringify(report) : formatEfficiencyReport(report)}\n`);
       return 'handled';
     }
     case '/session': {

@@ -10,22 +10,27 @@
  * (unit-testable, no network); the class wires fetch → line-splitter → parser.
  */
 import {
-  estimateTokensFromMessages,
+  estimateTokensWithReplay,
+  selectReasoningReplay,
   type CompletionRequest,
   type Effort,
   type Message,
+  type CapSource,
+  type OutputCapStep,
+  type OutputCapWireDiagnostic,
   type Provider,
   type ProviderEvent,
   type StopReason,
 } from './provider.js';
-import { clampMaxTokens, streamWithRetry, tighterOutputCap } from './stream.js';
+import { clampMaxTokens, outputCapFromBody, streamWithRetry, tighterOutputCap, withOutputCapDiagnostic } from './stream.js';
 import { sseEvents, parseSseData, nonEmptyParts } from './sse.js';
-import { eventsFromOpenAICompletion } from './nonStream.js';
+import { eventsFromOpenAICompletion, mapOpenAIFinish } from './nonStream.js';
 import { parseToolArgs } from './toolJson.js';
 import { ThinkingSplitter } from '../util/thinkingTags.js';
 import { OpenAIStreamDiagnostics } from './streamDiagnostics.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
 import type { ModelCapabilities } from '../config.js';
+import type { ProviderOptions } from './index.js';
 import { familyProfile } from '../config/familyProfiles.js';
 
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
@@ -51,6 +56,7 @@ export class OpenAIProvider implements Provider {
   // builder — it is the user's assertion of what this exact endpoint supports, overriding any
   // id-regex guess (a vLLM `--served-model-name` alias, an open proxy reusing a Qwen alias, etc.).
   private readonly capabilities: ModelCapabilities | undefined;
+  private readonly llamaCppThinking: ProviderOptions['llamaCppThinking'];
   // Set once a 400 proves this endpoint rejects `tool_choice: "auto"` (a vLLM/SGLang serve without
   // the tool-parser flags). Remembered for the session so later turns build with `"none"` directly
   // instead of eating a 400 + retry every turn. Instance-scoped: it describes THIS endpoint.
@@ -66,10 +72,6 @@ export class OpenAIProvider implements Provider {
   private learnedOutputCap: number | undefined;
   // F06-08: reasoning round-trip mode from config ('turn' default, 'last', or 'none' = off).
   private readonly reasoningRoundtrip: 'turn' | 'last' | 'none';
-  // Self-hosted models served under arbitrary aliases (e.g. PermaFrost, Ergo, DeepSeek, GLM, Kimi)
-  // emit structured `reasoning_content`/`reasoning` on the wire even without a Qwen model-id marker.
-  // Once observed on this endpoint, replay it inside the current turn so KV prefix cache & CoT hold.
-  private observedReasoning = false;
 
   constructor(opts: {
     apiKey?: string;
@@ -82,6 +84,7 @@ export class OpenAIProvider implements Provider {
     firstByteTimeoutMs?: number;
     streamRetries?: number;
     capabilities?: ModelCapabilities;
+    llamaCppThinking?: ProviderOptions['llamaCppThinking'];
     /** F06-08 cfg knob — reasoning round-trip mode ('turn' default; 'last'; 'none' = fully off). */
     reasoningRoundtrip?: 'turn' | 'last' | 'none';
   }) {
@@ -98,51 +101,54 @@ export class OpenAIProvider implements Provider {
     this.firstByteTimeoutMs = opts.firstByteTimeoutMs;
     this.streamRetries = opts.streamRetries;
     this.capabilities = opts.capabilities;
+    this.llamaCppThinking = isLocalBaseUrl(this.baseUrl) ? opts.llamaCppThinking : undefined;
     this.reasoningRoundtrip = opts.reasoningRoundtrip ?? 'turn';
   }
 
-  estimateTokens(messages: Message[]): number {
-    return estimateTokensFromMessages(messages);
+  private reasoningOptions(model: string) {
+    const opts = {
+      selfHosted: this.selfHosted,
+      dashScope: this.dashScope,
+      capabilities: this.capabilities,
+      llamaCppThinking: this.llamaCppThinking,
+      reasoningRoundtrip: this.reasoningRoundtrip,
+    };
+    // Local aliases support observed structured reasoning too. The replay selection below
+    // already requires a captured field from this exact model, including on resumed sessions.
+    const preserveProviderReasoning = shouldPreserveProviderReasoning(model, opts) ||
+      (this.selfHosted && this.reasoningRoundtrip !== 'none');
+    return { ...opts, preserveProviderReasoning };
+  }
+
+  estimateTokens(messages: Message[], model = this.model): number {
+    const replay = chatReasoningReplay(messages, model, this.reasoningOptions(model));
+    let chars = 0;
+    for (const reasoning of replay.values()) chars += reasoning.text.length;
+    return estimateTokensWithReplay(messages, chars);
   }
 
   async *send(req: CompletionRequest): AsyncIterable<ProviderEvent> {
     const model = req.model || this.model;
-    const preserveReasoning = shouldPreserveProviderReasoning(model, {
-      selfHosted: this.selfHosted,
-      dashScope: this.dashScope,
-      capabilities: this.capabilities,
-      reasoningRoundtrip: this.reasoningRoundtrip,
-    });
-    // On self-hosted endpoints with roundtrip enabled, capture wire-observed structured reasoning
-    // even for custom --served-model-name aliases (PermaFrost, Ergo, DeepSeek, GLM, etc.) and
-    // replay once observed (or if history already holds reasoning stamped for this exact model).
-    const captureReasoning =
-      preserveReasoning || (this.selfHosted && this.reasoningRoundtrip !== 'none');
-    const replayReasoning =
-      preserveReasoning ||
-      (this.selfHosted &&
-        this.reasoningRoundtrip !== 'none' &&
-        (this.observedReasoning ||
-          req.messages.some((m) => m.role === 'assistant' && m.providerReasoning?.model === model && Boolean(m.providerReasoning.text))));
+    const reasoning = this.reasoningOptions(model);
+    const captureReasoning = reasoning.preserveProviderReasoning;
     const headers: Record<string, string> = { 'content-type': 'application/json', ...this.extraHeaders };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     const bodyOpts = {
-      selfHosted: this.selfHosted,
-      dashScope: this.dashScope,
-      capabilities: this.capabilities,
+      ...reasoning,
       toolChoiceNone: this.toolChoiceUnsupported,
       stripParams: this.strippedParams as ReadonlySet<string>,
       learnedOutputCap: this.learnedOutputCap,
-      reasoningRoundtrip: this.reasoningRoundtrip,
-      preserveProviderReasoning: replayReasoning,
     };
+    const streamBody = buildOpenAIBody(req, model, true, bodyOpts);
+    const nonStreamBody = buildOpenAIBody(req, model, false, bodyOpts);
+    let capDiagnostic = openAIOutputCapDiagnostic(req, model, streamBody, bodyOpts);
     const stream = streamWithRetry({
       url: `${this.baseUrl}/chat/completions`,
       headers,
-      body: buildOpenAIBody(req, model, true, bodyOpts),
+      body: streamBody,
       parse: (lines) => parseOpenAISSE(lines, model, captureReasoning, this.capabilities),
       signal: req.signal,
-      nonStreamBody: buildOpenAIBody(req, model, false, bodyOpts),
+      nonStreamBody,
       parseNonStream: (obj) => eventsFromOpenAICompletion(obj, model, captureReasoning, this.capabilities),
       // P1A-04: per-endpoint stream knobs. A local serve on a long prefill must never hit the 120s
       // watchdog as a silent re-POST hazard; the bus knows it's self-hosted so the rescue suppresses.
@@ -158,11 +164,18 @@ export class OpenAIProvider implements Provider {
       // Remember the serve's own advertised output ceiling. A serve with a 64k output limit and a
       // 128k config would otherwise eat a 400 + shrink retry on EVERY turn for the whole session.
       onOutputCapDiscovered: (cap) => { this.learnedOutputCap = tighterOutputCap(this.learnedOutputCap, cap); },
+      onOutputCapChanged: (change) => {
+        capDiagnostic = {
+          ...capDiagnostic,
+          wireField: change.field ?? capDiagnostic.wireField,
+          wireOutputCap: change.value ?? capDiagnostic.wireOutputCap,
+          capSource: change.source,
+          capProvenance: [...(capDiagnostic.capProvenance ?? []), change.source],
+          retryReason: change.reason,
+        };
+      },
     });
-    for await (const ev of stream) {
-      if (ev.type === 'reasoning_block' && ev.text) this.observedReasoning = true;
-      yield ev;
-    }
+    yield* withOutputCapDiagnostic(stream, () => capDiagnostic);
   }
 }
 
@@ -204,52 +217,80 @@ export function escapeMultimodalControlTokens(text: string): string {
   return text.replace(MEDIA_CONTROL_TOKEN, (token) => `&lt;${token.slice(1)}`);
 }
 
+/**
+ * Maximum characters of a single assistant turn's `reasoning_content` eligible for
+ * replay into later tool turns (~3,000 reasoning tokens). Bloated 15K–51K-char
+ * over-deliberation turns act as strong induction-head attractors for thinking loops
+ * when fed back verbatim across multi-tool sessions.
+ */
+export const MAX_REPLAY_REASONING_CHARS = 12_000;
+
+const HESITATION_CUE_RE =
+  /\b(?:reconsider|for real|last time|done deliberating|going in circles|overthinking|let me just|actually,\s+(?:wait|let me|i think|i realize|hold on)|writing the tool call|invoking\s+[a-z_]+)\b/gi;
+
+/**
+ * Pure, per-message admission gate for replaying historical `reasoning_content`.
+ * Depends ONLY on `text` (never on later turns), so KV prefix bytes stay 100% immutable
+ * across turns: healthy turns replay every turn; bloated or hesitation-spiraling turns
+ * are never admitted into the replay prefix in the first place.
+ */
+export function isHealthyReasoningForReplay(text: string): boolean {
+  if (!text) return false;
+  if (text.length > MAX_REPLAY_REASONING_CHARS) return false;
+  const cues = text.match(HESITATION_CUE_RE);
+  if (cues && cues.length >= 8) return false;
+  if (text.length >= 1_200) {
+    const counts = new Map<string, number>();
+    for (const raw of text.split(/[\n.!?]+/)) {
+      const clean = raw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (clean.length < 18) continue;
+      const next = (counts.get(clean) ?? 0) + 1;
+      if (next >= 4) return false;
+      counts.set(clean, next);
+    }
+  }
+  return true;
+}
+
+type ChatReasoningOptions = Pick<OpenAIBodyOptions,
+  'preserveProviderReasoning' | 'reasoningRoundtrip' | 'dashScope' | 'capabilities'>;
+
+function chatReasoningReplay(messages: Message[], model: string, opts: ChatReasoningOptions) {
+  const mode = opts.preserveProviderReasoning ? opts.reasoningRoundtrip ?? 'last' : 'none';
+  const required = isKimiThinkingModel(model) || (opts.dashScope && isQwen38MaxModel(model)) ||
+    opts.capabilities?.preserveThinking === true || opts.capabilities?.reasoningField != null;
+  // A loop intervention invalidates optional reasoning behind the repeated approach.
+  // Keep the actual calls/results, ordinary failures and required wire state intact.
+  const replay = selectReasoningReplay(
+    messages,
+    mode,
+    (message) => {
+      const reasoning = message.providerReasoning;
+      return reasoning?.model === model && reasoning.text ? reasoning : undefined;
+    },
+    required ? undefined : (message) => message.loopGuard === true,
+  );
+  // Filter after selecting the newest entry. A rejected 'last' must not resurrect stale reasoning.
+  if (!required) {
+    for (const [index, reasoning] of replay) {
+      if (!isHealthyReasoningForReplay(reasoning.text)) replay.delete(index);
+    }
+  }
+  return replay;
+}
+
 /** Map the provider-neutral Message[] into OpenAI chat messages. */
 export function toOpenAIMessages(
   req: CompletionRequest,
   activeModel = req.model,
-  opts: { preserveProviderReasoning?: boolean; reasoningRoundtrip?: 'turn' | 'last' | 'none' } = {},
+  opts: ChatReasoningOptions = {},
 ): OAIMessage[] {
   const clean = escapeMultimodalControlTokens;
   // Keep system [0] byte-stable for KV prefix caching (vLLM/SGLang/OpenAI/DeepSeek/Kimi).
   // Volatile per-turn state (systemVolatileSuffix) is appended at the message tail below.
   const out: OAIMessage[] = [{ role: 'system', content: clean(req.system) }];
 
-  // F06-08: reasoning replay strategy:
-  //  - 'turn': replay ALL qualifying assistant reasoning after the last real user turn boundary
-  //    so every tool step inside a multi-tool turn keeps an immutable KV prefix + coherent CoT,
-  //    while dropping older turns' reasoning cleanly once a new human turn starts.
-  //  - 'last': replay only on the newest qualifying assistant message.
-  //  - 'none': replay nothing.
-  const roundtrip = opts.reasoningRoundtrip ?? 'last';
-  const replayIndices = new Set<number>();
-  if (opts.preserveProviderReasoning && roundtrip === 'turn') {
-    let lastRealUserIdx = -1;
-    for (let i = req.messages.length - 1; i >= 0; i--) {
-      const mm = req.messages[i]!;
-      const isToolOnly = mm.content.some((b) => b.type === 'tool_result') && !mm.content.some((b) => b.type === 'text' || b.type === 'image');
-      if (mm.role === 'user' && !mm.synthetic && !isToolOnly) {
-        lastRealUserIdx = i;
-        break;
-      }
-    }
-    for (let i = lastRealUserIdx + 1; i < req.messages.length; i++) {
-      const mm = req.messages[i]!;
-      const r = mm.providerReasoning;
-      if (mm.role === 'assistant' && r?.text && r.model === activeModel) {
-        replayIndices.add(i);
-      }
-    }
-  } else if (opts.preserveProviderReasoning && roundtrip === 'last') {
-    for (let i = req.messages.length - 1; i >= 0; i--) {
-      const mm = req.messages[i]!;
-      const r = mm.providerReasoning;
-      if (mm.role === 'assistant' && r?.text && r.model === activeModel) {
-        replayIndices.add(i);
-        break;
-      }
-    }
-  }
+  const replay = chatReasoningReplay(req.messages, activeModel, opts);
 
   const pushUserMessage = (text: string, images: OAIContentPart[]): void => {
     const prev = out[out.length - 1];
@@ -308,8 +349,8 @@ export function toOpenAIMessages(
           : { role: 'assistant', content: text };
       // Preserve wire reasoning strictly for the active model when replay is enabled. Do not run
       // through `clean`: provider templates consume the field verbatim.
-      const reasoning = m.providerReasoning;
-      if (replayIndices.has(i) && reasoning?.text) {
+      const reasoning = replay.get(i);
+      if (reasoning) {
         if (reasoning.field === 'reasoning') assistant.reasoning = reasoning.text;
         else assistant.reasoning_content = reasoning.text;
       }
@@ -616,36 +657,82 @@ function resolveEffortWire(
   return qwenMax ? toQwen38ReasoningEffort(effort) : toReasoningEffort(effort);
 }
 
+export interface OpenAIBodyOptions {
+  selfHosted?: boolean;
+  dashScope?: boolean;
+  capabilities?: ModelCapabilities;
+  llamaCppThinking?: ProviderOptions['llamaCppThinking'];
+  toolChoiceNone?: boolean;
+  /** P2-03: params this endpoint already 400-rejected this session — stripped up-front. */
+  stripParams?: ReadonlySet<string>;
+  /** Output-token ceiling this endpoint advertised in a 400 earlier this session. */
+  learnedOutputCap?: number;
+  /** F06-08: reasoning round-trip mode ('turn' | 'last' | 'none'). */
+  reasoningRoundtrip?: 'turn' | 'last' | 'none';
+  /** Explicit override from OpenAIProvider when structured reasoning was observed on a self-hosted endpoint. */
+  preserveProviderReasoning?: boolean;
+}
+
+const OUTPUT_CAP_DIAGNOSTICS = new WeakMap<object, OutputCapWireDiagnostic>();
+
+export function registerOpenAIOutputCapDiagnostic(body: unknown, diagnostic: OutputCapWireDiagnostic): void {
+  if (body && typeof body === 'object') OUTPUT_CAP_DIAGNOSTICS.set(body as object, diagnostic);
+}
+
+function recordCapMutation(steps: OutputCapStep[], source: CapSource, body: unknown, previous: number): number {
+  const value = outputCapFromBody(body).value;
+  if (value !== undefined && value !== previous) steps.push({ source, before: previous, after: value });
+  return value ?? previous;
+}
+
+export function openAIOutputCapDiagnostic(
+  req: CompletionRequest,
+  fallbackModel: string,
+  body: unknown,
+  opts: OpenAIBodyOptions,
+): OutputCapWireDiagnostic {
+  const recorded = body && typeof body === 'object' ? OUTPUT_CAP_DIAGNOSTICS.get(body as object) : undefined;
+  if (recorded) return recorded;
+  const cap = outputCapFromBody(body);
+  let capSource: CapSource = 'configured';
+  const capProvenance: CapSource[] = ['configured'];
+  if (cap.value !== req.maxOutputTokens) {
+    if (opts.learnedOutputCap != null && cap.value === opts.learnedOutputCap) {
+      capSource = 'server-advertised';
+    } else if (opts.capabilities?.maxOutputTokens != null) {
+      capSource = 'profile';
+    } else {
+      // Reasoning floors and documented family caps are both model-family policy.
+      capSource = 'family';
+    }
+    capProvenance.push(capSource);
+  }
+  return {
+    configuredOutputCap: req.maxOutputTokens,
+    wireOutputCap: cap.value,
+    wireField: cap.field,
+    capSource,
+    capProvenance,
+  };
+}
+
 export function buildOpenAIBody(
   req: CompletionRequest,
   fallbackModel: string,
   stream = true,
-  opts: {
-    selfHosted?: boolean;
-    dashScope?: boolean;
-    capabilities?: ModelCapabilities;
-    toolChoiceNone?: boolean;
-    /** P2-03: params this endpoint already 400-rejected this session — stripped up-front. */
-    stripParams?: ReadonlySet<string>;
-    /**
-     * Output-token ceiling this endpoint advertised in a 400 earlier this session. Undefined on
-     * first contact, so an untouched serve still receives its full reasoning floor.
-     */
-    learnedOutputCap?: number;
-    /** F06-08: reasoning round-trip mode ('turn' | 'last' | 'none'). */
-    reasoningRoundtrip?: 'turn' | 'last' | 'none';
-    /** Explicit override from OpenAIProvider when structured reasoning was observed on a self-hosted endpoint. */
-    preserveProviderReasoning?: boolean;
-  } = {},
+  opts: OpenAIBodyOptions = {},
 ): Record<string, unknown> {
   const model = req.model || fallbackModel;
+  const capSteps: OutputCapStep[] = [];
+  let previousCap = req.maxOutputTokens;
   const caps = opts.capabilities;
   // Model names alone are not capabilities: a local/proxy server may expose the same alias but
   // support only ordinary Chat Completions. The Qwen 3.8 Max adaptive-reasoning wire contract
   // (reasoning_effort + preserve_thinking + a 262k output floor) is activated by either a verified
   // endpoint behind the MAX id, or an EXPLICIT capability block (P1A-06 — required for a
   // `--served-model-name` alias, which carries no Qwen marker in its id).
-  const verifiedQwenMax = (opts.dashScope === true || opts.selfHosted === true) && isQwen38MaxModel(model);
+  const template = opts.selfHosted ? opts.llamaCppThinking : undefined;
+  const verifiedQwenMax = !template && (opts.dashScope === true || opts.selfHosted === true) && isQwen38MaxModel(model);
   // F10-06: `preserveThinking: true` ALONE declares the contract.
   const declaredQwenMax = caps?.preserveThinking === true;
   const qwenMaxContract = verifiedQwenMax || declaredQwenMax;
@@ -653,20 +740,10 @@ export function buildOpenAIBody(
   const preserveReasoning = opts.preserveProviderReasoning ?? shouldPreserveProviderReasoning(model, opts);
   const body: Record<string, unknown> = {
     model,
-    messages: toOpenAIMessages(req, model, {
-      preserveProviderReasoning: preserveReasoning,
-      reasoningRoundtrip: opts.reasoningRoundtrip,
-    }),
+    messages: toOpenAIMessages(req, model, { ...opts, preserveProviderReasoning: preserveReasoning }),
     stream,
   };
   if (stream) body.stream_options = { include_usage: true };
-  // SGLang/Qwen exposes chat-template thinking as a request-local template kwarg. This is an
-  // endpoint-specific extension, so require BOTH an explicit per-preset declaration and a
-  // self-hosted target. Model names never activate it, and cloud/OpenAI endpoints never receive
-  // the non-standard field even if a capability block was copied onto the wrong preset.
-  if (opts.selfHosted === true && caps?.chatTemplateEnableThinking !== undefined) {
-    body.chat_template_kwargs = { enable_thinking: caps.chatTemplateEnableThinking };
-  }
 
   // Output budget floor, resolved in precedence order:
   //   1. declared `capabilities.maxOutputTokens` (operator assertion — ALWAYS wins);
@@ -733,6 +810,20 @@ export function buildOpenAIBody(
     }
     attachSelfHostedSampling();
   }
+  // A local llama.cpp template handles effort entirely in template kwargs. It
+  // supersedes any top-level effort inferred from the model family or alias.
+  if (template) {
+    delete body.reasoning_effort;
+    if (template.mode !== 'unsupported') {
+      const enabled = caps?.chatTemplateEnableThinking ?? (req.effort !== undefined);
+      const effort = !enabled ? (template.supportsNone ? 'none' : undefined)
+        : template.mode === 'effort' ? clampToDeclaredScale(req.effort, caps?.effortScale ?? []) : undefined;
+      body.chat_template_kwargs = { enable_thinking: enabled, ...(effort ? { reasoning_effort: effort } : {}) };
+    }
+  } else if (opts.selfHosted === true && caps?.chatTemplateEnableThinking !== undefined) {
+    // Existing explicit SGLang/Qwen controls still require a self-hosted endpoint.
+    body.chat_template_kwargs = { enable_thinking: caps.chatTemplateEnableThinking };
+  }
   if (req.tools.length > 0) {
     body.tools = req.tools.map((t) => ({
       type: 'function',
@@ -764,7 +855,9 @@ export function buildOpenAIBody(
   // Scoped to LEARNED caps only. It never fires on first contact, so an untouched serve still gets
   // the full floor (hosted Qwen's byte-identical 262144 contract, AC3). Only a serve that has
   // actually rejected us is clamped, and only to the number it advertised.
+  previousCap = recordCapMutation(capSteps, caps?.maxOutputTokens != null ? 'profile' : 'family', body, previousCap);
   if (opts.learnedOutputCap != null) clampMaxTokens(body, opts.learnedOutputCap);
+  recordCapMutation(capSteps, 'server-advertised', body, previousCap);
   // P2-03 (F01-05): params proven rejected by this endpoint are stripped up-front — the stream
   // ladder proved the recovery on first contact; later turns skip the 400 entirely. Applied
   // LAST so it wins over every emitter above (including tool_choice, which the generic ladder
@@ -772,6 +865,16 @@ export function buildOpenAIBody(
   if (opts.stripParams) {
     for (const param of opts.stripParams) delete body[param];
   }
+  const finalCap = outputCapFromBody(body);
+  const diagnostic: OutputCapWireDiagnostic = {
+    configuredOutputCap: req.maxOutputTokens,
+    wireOutputCap: finalCap.value,
+    wireField: finalCap.field,
+    capSource: capSteps.at(-1)?.source ?? 'configured',
+    capProvenance: ['configured', ...capSteps.map((step) => step.source)],
+    capSteps,
+  };
+  registerOpenAIOutputCapDiagnostic(body, diagnostic);
   return body;
 }
 
@@ -804,6 +907,7 @@ interface OAISSE {
     prompt_tokens?: number;
     completion_tokens?: number;
     prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
   };
 }
 
@@ -812,6 +916,15 @@ interface OAICallState {
   name: string;
   args: string;
   signature: string;
+  partialSent?: boolean;
+}
+
+// A breaker can stop consumption at the very first thinking event. Preserve display order, but
+// let the consumer see whether the same delta (or a plain JSON completion) also contains output.
+function markMixedOutput(events: ProviderEvent[]): void {
+  if (events.length < 2) return;
+  if (!events.some((e) => e.type === 'text' || e.type === 'tool_call' || e.type === 'error')) return;
+  for (const e of events) if (e.type === 'thinking') e.mixedOutput = true;
 }
 
 function findKeyById(calls: Map<string, OAICallState>, id: string): string | undefined {
@@ -828,6 +941,7 @@ export async function* parseOpenAISSE(
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
+  let reasoningTokens: number | undefined;
   let stopReason: StopReason = 'end_turn';
   const diagnostics = new OpenAIStreamDiagnostics();
   // Tool calls accumulate keyed by a synthetic key (insertion-ordered for flush). Backends
@@ -855,6 +969,9 @@ export async function* parseOpenAISSE(
    * non-stream fallback could not help: it only fires when the parse THROWS, and this never throws.
    */
   let sawDataFrame = false;
+  let sawFinish = false;
+  let sawDone = false;
+  let failed = false;
   let preservedReasoning = '';
   let preservedReasoningField: 'reasoning_content' | 'reasoning' | undefined;
   /** Bounded copy of a non-SSE body so we can still recover the turn from it. */
@@ -877,8 +994,14 @@ export async function* parseOpenAISSE(
     // P2-03 (F01-08): spec-compliant SSE reassembly — one event's data field may span several
     // `data:` lines (joined with '\n' on dispatch). '[DONE]' is filtered per part so it works as
     // a lone terminator or the last part of a multi-line event.
-    const parts = nonEmptyParts(ev.parts).filter((x) => x.trim() !== '[DONE]');
-    if (parts.length === 0) continue;
+    const parts = nonEmptyParts(ev.parts);
+    const sentinel = parts.findIndex((part) => part.trim() === '[DONE]');
+    if (sentinel >= 0) {
+      sawDone = true;
+      parts.length = sentinel;
+      if (!parts.length) break;
+    }
+    if (!parts.length) continue;
 
     for (const parsed of parseSseData(parts.join('\n'), parts, (outcome) => diagnostics.observeParseOutcome(outcome))) {
       const obj = parsed as OAISSE;
@@ -887,6 +1010,7 @@ export async function* parseOpenAISSE(
       // An error frame on a 200 stream: surface it (recoverable) instead of dropping it,
       // so the loop reports a real failure rather than a clean empty turn.
       if (obj.error) {
+        failed = true;
         const message = obj.error.message ?? 'provider returned an error frame';
         const code = obj.error.code ?? obj.error.type ?? 'provider_stream_error';
         yield { type: 'error', recoverable: true, code: String(code), message: String(message) };
@@ -902,11 +1026,15 @@ export async function* parseOpenAISSE(
         // (Anthropic) semantics, so subtract to avoid double-counting cost + context.
         if (typeof obj.usage.prompt_tokens === 'number') inputTokens = Math.max(0, obj.usage.prompt_tokens - cached);
         if (typeof obj.usage.completion_tokens === 'number') outputTokens = obj.usage.completion_tokens;
+        const reasoning = obj.usage.completion_tokens_details?.reasoning_tokens;
+        if (typeof reasoning === 'number' && Number.isFinite(reasoning)) reasoningTokens = Math.max(0, reasoning);
       }
 
       const choice = obj.choices?.[0];
       if (!choice) continue;
       const delta = choice.delta;
+      // Hold just this delta's spans until tool starts in the same frame have been reported.
+      const output: ProviderEvent[] = [];
       // Separate reasoning field (DeepSeek `reasoning_content`, some `reasoning`) → reasoning channel.
       // Check non-empty strings first so an empty `reasoning_content: ""` never shadows `reasoning`.
       const reasoningField =
@@ -924,12 +1052,12 @@ export async function* parseOpenAISSE(
       if (hasStructuredReasoning && capabilities?.reasoning !== 'interleaved' && capabilities?.reasoning !== 'inline' && !structuredReasoning) {
         structuredReasoning = true;
         for (const span of splitter.flush()) {
-          yield span.kind === 'thinking' ? { type: 'thinking', delta: span.text } : { type: 'text', delta: span.text };
+          output.push({ type: span.kind, delta: span.text });
         }
       }
       const reasoning = reasoningField ? delta?.[reasoningField] : undefined;
       if (typeof reasoning === 'string' && reasoning) {
-        yield { type: 'thinking', delta: reasoning };
+        output.push({ type: 'thinking', delta: reasoning });
         if (preserveQwenReasoning) {
           preservedReasoning += reasoning;
           preservedReasoningField ??= reasoningField;
@@ -938,10 +1066,10 @@ export async function* parseOpenAISSE(
       // Inline <think>/<thinking> spans in the content are split out to the same channel.
       if (delta?.content) {
         if (!splitInline || structuredReasoning) {
-          yield { type: 'text', delta: delta.content };
+          output.push({ type: 'text', delta: delta.content });
         } else {
           for (const span of splitter.push(delta.content)) {
-            yield span.kind === 'thinking' ? { type: 'thinking', delta: span.text } : { type: 'text', delta: span.text };
+            output.push({ type: span.kind, delta: span.text });
           }
         }
       }
@@ -981,23 +1109,46 @@ export async function* parseOpenAISSE(
         // the call came out with `input: {}` and ran with no arguments at all, with no error to
         // explain why. Serializing the object restores both the accumulation and the live preview.
         const rawArgs = tc.function?.arguments as unknown;
-        if (typeof rawArgs === 'string') {
-          cur.args += rawArgs;
-          yield { type: 'tool_call_partial', id: cur.id, name: cur.name, jsonDelta: rawArgs };
-        } else if (rawArgs != null && typeof rawArgs === 'object') {
-          const json = JSON.stringify(rawArgs);
-          cur.args += json;
-          yield { type: 'tool_call_partial', id: cur.id, name: cur.name, jsonDelta: json };
+        const jsonDelta = typeof rawArgs === 'string' ? rawArgs
+          : rawArgs != null && typeof rawArgs === 'object' ? JSON.stringify(rawArgs) : '';
+        // Name-only and even index-only starts count as tool intent. Send one empty preview
+        // only when the first fragment doesn't already supply arguments.
+        if (jsonDelta || !cur.partialSent) {
+          cur.partialSent = true;
+          cur.args += jsonDelta;
+          yield { type: 'tool_call_partial', id: cur.id || key, name: cur.name, jsonDelta };
         }
       }
+      markMixedOutput(output);
+      for (const event of output) yield event;
 
-      if (choice.finish_reason) stopReason = mapOpenAIFinish(choice.finish_reason);
+      if (choice.finish_reason) {
+        sawFinish = true;
+        stopReason = mapOpenAIFinish(choice.finish_reason);
+      }
     }
+    if (sawDone) break;
   }
 
   // Surface any held-back tail (e.g. an unclosed reasoning tag) at stream end.
   for (const span of splitter.flush()) {
     yield span.kind === 'thinking' ? { type: 'thinking', delta: span.text } : { type: 'text', delta: span.text };
+  }
+
+  // A transport EOF alone can land immediately after a tool name or halfway through a summary.
+  // Keep text already streamed for display, but never synthesize an executable call from it.
+  if (sawDataFrame && !sawFinish && !sawDone && !failed) {
+    failed = true;
+    yield {
+      type: 'error',
+      recoverable: true,
+      code: 'stream_incomplete',
+      message: 'Chat stream ended before finish_reason or [DONE]. Partial output was retained. No tools were run.',
+    };
+  }
+  if (failed) {
+    calls.clear();
+    preservedReasoning = '';
   }
 
   // Flush accumulated tool calls at stream end (insertion order = stream order).
@@ -1012,7 +1163,8 @@ export async function* parseOpenAISSE(
     // De-dupe ids: a backend that omits or reuses ids would otherwise yield duplicate
     // tool_use ids → a hard 400 (duplicate_tool_use_id) once bridged to Anthropic.
     let id = c.id || `call_${idx}`;
-    while (usedIds.has(id)) id = `call_${idx}_${usedIds.size}`;
+    let suffix = usedIds.size;
+    while (usedIds.has(id)) id = `call_${idx}_${suffix++}`;
     usedIds.add(id);
     // A call with args but NO name: some OpenAI-compatible wires stream the arguments without
     // ever sending the function name. Emitting it produced `unknown tool: ` downstream and a
@@ -1060,12 +1212,12 @@ export async function* parseOpenAISSE(
         // It IS a valid completion, just not streamed. Recover the turn rather than failing it —
         // the same generator the non-stream path uses, so the two agree exactly. It emits its own
         // usage + done, so return immediately after.
-        let produced = false;
-        for (const ev of eventsFromOpenAICompletion(parsed, model, preserveQwenReasoning, capabilities)) {
-          produced = true;
-          yield ev;
+        const output = [...eventsFromOpenAICompletion(parsed, model, preserveQwenReasoning, capabilities)];
+        if (output.length) {
+          markMixedOutput(output);
+          yield* output;
+          return;
         }
-        if (produced) return;
       }
     }
     // Nothing usable. Say so LOUDLY: a clean `done` here is what made this silent and permanent.
@@ -1078,7 +1230,7 @@ export async function* parseOpenAISSE(
         'Check the base URL and any gateway/proxy in front of it' +
         (body ? `. First bytes: ${body.slice(0, 200)}` : ' (the body was empty)'),
     };
-    yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens };
+    yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) };
     yield { type: 'done', stopReason };
     return;
   }
@@ -1091,20 +1243,6 @@ export async function* parseOpenAISSE(
   if (calls.size > 0 && stopReason === 'end_turn') stopReason = 'tool_use';
 
   yield diagnostics.event();
-  yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens };
+  yield { type: 'usage', inputTokens, outputTokens, cacheReadTokens, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) };
   yield { type: 'done', stopReason };
-}
-
-function mapOpenAIFinish(reason: string): StopReason {
-  switch (reason) {
-    case 'tool_calls':
-      return 'tool_use';
-    case 'length':
-      return 'max_tokens';
-    case 'content_filter':
-      return 'refusal';
-    case 'stop':
-    default:
-      return 'end_turn';
-  }
 }

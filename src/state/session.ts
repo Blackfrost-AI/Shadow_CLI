@@ -382,6 +382,10 @@ function getManifest(path: string): SessionManifest {
 
 export class SessionLog {
   private currentTitle?: string;
+  /** Only an explicit resume links this new journal to a prior conversation.
+   * Never infer ownership from a workspace-wide scan or from copied fork history. */
+  private resumeSource?: string;
+  get resumedFromSessionId(): string | undefined { return this.resumeSource; }
 
   get title(): string {
     if (!this.persistent) return this.currentTitle ?? '';
@@ -559,6 +563,9 @@ export class SessionLog {
    *  Returns the byte offset where the line begins (undefined on a failed write), so snapshot
    *  bookkeeping can chain `baseOffset`s without re-stating the file. */
   record(event: Record<string, unknown>): number | undefined {
+    if (event.kind === 'resumed_from' && typeof event.sessionId === 'string') {
+      this.resumeSource = event.sessionId;
+    }
     if (!this.persistent) {
       if (!this.currentTitle && (event.kind === 'user' || event.type === 'user')) {
         const prompt = event.task ?? event.text;

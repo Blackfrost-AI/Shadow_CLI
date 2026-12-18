@@ -19,8 +19,11 @@ import { SessionLog } from '../src/state/session.js';
 import { TASKS, DIALECT_TASKS } from './tasks.js';
 import { SECURITY_TASKS } from './security-tasks.js';
 import type { EvalTask, ModelCfg, RunResult } from './types.js';
+import { aggregateResourceEvidence, emptyResourceTotals } from '../src/agent/resourceUsage.js';
+import type { OutputCapDiagnostic, RequestResourceRecord, ResourceTotals } from '../src/agent/resourceUsage.js';
 
 const SRC_INDEX = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+const DIST_INDEX = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const RESULTS_DIR = fileURLToPath(new URL('./results/', import.meta.url));
 const DEFAULT_WALL_SEC = 240;
@@ -31,14 +34,18 @@ interface Args {
   keep: boolean;
   only?: string[];
   maxWallSec: number;
+  /** Run the built artifact (dist/index.js) instead of tsx-loaded source. */
+  artifact: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
-  const a: Args = { mock: false, keep: false, maxWallSec: DEFAULT_WALL_SEC };
+  const a: Args = { mock: false, keep: false, maxWallSec: DEFAULT_WALL_SEC, artifact: false };
   for (let i = 0; i < argv.length; i++) {
     const v = argv[i];
     if (v === '--mock') a.mock = true;
     else if (v === '--keep') a.keep = true;
+    else if (v === '--artifact') a.artifact = true;
+    else if (v === '--src') a.artifact = false;
     else if (v === '--config') a.config = argv[++i];
     else if (v === '--only') a.only = (argv[++i] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     else if (v === '--max-wall-sec') a.maxWallSec = Number(argv[++i]);
@@ -83,7 +90,19 @@ function parseTelemetry(sessionParent: string): Omit<RunResult, 'exitCode' | 'ti
     /* no session log written */
   }
   const events = (paths.length ? SessionLog.load(paths[0]!) : []) as Record<string, unknown>[];
-  const t = { toolCalls: [] as { name: string; ok: boolean; input?: unknown }[], badJson: 0, errors: 0, iterations: 0, stopReason: '', inputTokens: 0, outputTokens: 0, compactions: 0 };
+  const t = {
+    toolCalls: [] as { name: string; ok: boolean; input?: unknown }[],
+    badJson: 0,
+    errors: 0,
+    iterations: 0,
+    stopReason: '',
+    inputTokens: 0,
+    outputTokens: 0,
+    compactions: 0,
+    resourceRecords: [] as RequestResourceRecord[],
+    outputCaps: [] as OutputCapDiagnostic[],
+  };
+  const subagentUsage: Array<{ taskId?: string; inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; costUSD?: number }> = [];
   for (const e of events) {
     switch (e.type) {
       case 'tool_end': {
@@ -105,6 +124,22 @@ function parseTelemetry(sessionParent: string): Omit<RunResult, 'exitCode' | 'ti
       case 'compaction':
         t.compactions++;
         break;
+      case 'resource_usage':
+        if (e.record && typeof e.record === 'object') t.resourceRecords.push(e.record as RequestResourceRecord);
+        break;
+      case 'output_cap':
+        if (e.diagnostic && typeof e.diagnostic === 'object') t.outputCaps.push(e.diagnostic as OutputCapDiagnostic);
+        break;
+      case 'subagent_usage':
+        subagentUsage.push({
+          taskId: typeof e.taskId === 'string' ? e.taskId : undefined,
+          inputTokens: typeof e.inputTokens === 'number' ? e.inputTokens : undefined,
+          outputTokens: typeof e.outputTokens === 'number' ? e.outputTokens : undefined,
+          cacheReadTokens: typeof e.cacheReadTokens === 'number' ? e.cacheReadTokens : undefined,
+          cacheWriteTokens: typeof e.cacheWriteTokens === 'number' ? e.cacheWriteTokens : undefined,
+          costUSD: typeof e.costUSD === 'number' ? e.costUSD : undefined,
+        });
+        break;
       case 'usage':
         t.inputTokens = (e.inputTokens as number) ?? t.inputTokens;
         t.outputTokens = (e.outputTokens as number) ?? t.outputTokens;
@@ -114,20 +149,32 @@ function parseTelemetry(sessionParent: string): Omit<RunResult, 'exitCode' | 'ti
         break;
     }
   }
-  return t;
+  // Shared coverage-aware aggregation: leaf attempts, then worker rollups, then job-attempt usage.
+  const resource: ResourceTotals = aggregateResourceEvidence(t.resourceRecords, subagentUsage);
+  return { ...t, resource };
 }
 
-function runShadow(task: EvalTask, ws: string, model: ModelCfg, maxWallSec: number): Promise<RunResult> {
+function runShadow(task: EvalTask, ws: string, model: ModelCfg, maxWallSec: number, artifact: boolean): Promise<RunResult> {
   const wall = task.maxWallSec ?? maxWallSec;
-  const flags = [
-    '--import', 'tsx/esm', SRC_INDEX,
-    '--task', task.prompt,
-    '--workspace', ws,
-    '--yolo',
-    '--log-level', 'silent',
-    '--max-iterations', String(task.maxIterations ?? 15),
-    '--max-wall-sec', String(wall),
-  ];
+  const flags = artifact
+    ? [
+        DIST_INDEX,
+        '--task', task.prompt,
+        '--workspace', ws,
+        '--yolo',
+        '--log-level', 'silent',
+        '--max-iterations', String(task.maxIterations ?? 15),
+        '--max-wall-sec', String(wall),
+      ]
+    : [
+        '--import', 'tsx/esm', SRC_INDEX,
+        '--task', task.prompt,
+        '--workspace', ws,
+        '--yolo',
+        '--log-level', 'silent',
+        '--max-iterations', String(task.maxIterations ?? 15),
+        '--max-wall-sec', String(wall),
+      ];
   if (task.contextBudget) flags.push('--context-budget', String(task.contextBudget));
   if (model.mock) {
     flags.push('--provider', 'mock');
@@ -194,7 +241,7 @@ function runShadow(task: EvalTask, ws: string, model: ModelCfg, maxWallSec: numb
     child.on('error', (err) => {
       clearTimeout(killer);
       try { rmSync(sessionParent, { recursive: true, force: true }); } catch { /* best-effort */ }
-      resolve({ exitCode: -1, timedOut, wallMs: Date.now() - startedAt, stdout, stderr: stderr + String(err), toolCalls: [], badJson: 0, errors: 1, iterations: 0, stopReason: 'spawn_error', inputTokens: 0, outputTokens: 0, compactions: 0 });
+      resolve({ exitCode: -1, timedOut, wallMs: Date.now() - startedAt, stdout, stderr: stderr + String(err), toolCalls: [], badJson: 0, errors: 1, iterations: 0, stopReason: 'spawn_error', inputTokens: 0, outputTokens: 0, compactions: 0, resource: emptyResourceTotals(), resourceRecords: [], outputCaps: [] });
     });
   });
 }
@@ -212,10 +259,15 @@ function scorecard(model: ModelCfg, rows: Row[]): string {
   const totalBad = rows.reduce((n, r) => n + r.run.badJson, 0);
   const validity = totalCalls + totalBad > 0 ? Math.round((totalCalls / (totalCalls + totalBad)) * 100) : null;
   const tokens = rows.reduce((n, r) => n + r.run.inputTokens + r.run.outputTokens, 0);
+  const resourceOf = (run: RunResult): ResourceTotals => run.resource ?? emptyResourceTotals();
+  const rawTokens = rows.reduce((n, r) => n + resourceOf(r.run).uncachedInputTokens + resourceOf(r.run).cacheReadTokens + resourceOf(r.run).cacheWriteTokens + resourceOf(r.run).outputTokens, 0);
+  const cacheTokens = rows.reduce((n, r) => n + resourceOf(r.run).cacheReadTokens + resourceOf(r.run).cacheWriteTokens, 0);
+  const missingUsage = rows.reduce((n, r) => n + resourceOf(r.run).missingUsage, 0);
   const secs = Math.round(rows.reduce((n, r) => n + r.run.wallMs, 0) / 1000);
   const head = `### ${model.label}${model.mock ? '' : ` — ${model.provider}/${model.model}`}\n\n` +
     `**${passed}/${rows.length} passed** · tool-call JSON validity ${validity === null ? 'n/a' : validity + '%'} · ` +
-    `bad-JSON ${totalBad} · ${tokens.toLocaleString()} tok · ${secs}s\n\n`;
+    `bad-JSON ${totalBad} · ${tokens.toLocaleString()} tok · ${secs}s\n` +
+    `Raw ledger ${rawTokens.toLocaleString()} tok (${cacheTokens.toLocaleString()} cache) · missing usage ${missingUsage}\n\n`;
   const header = '| Task | Capability | Result | tools | badJSON | iters | stop | s | Detail |\n|---|---|---|--:|--:|--:|---|--:|---|\n';
   const body = rows
     .map((r) => {
@@ -245,7 +297,7 @@ async function main(): Promise<void> {
       const ws = mkdtempSync(join(tmpdir(), `shadow-eval-${task.id}-`));
       try {
         task.setup(ws);
-        const run = await runShadow(task, ws, model, args.maxWallSec);
+        const run = await runShadow(task, ws, model, args.maxWallSec, args.artifact);
         const { pass, detail } = task.check(ws, run);
         rows.push({ task, run, pass, detail });
         process.stdout.write(`  ${pass ? '✅' : run.timedOut ? '⏱' : '❌'} ${task.id.padEnd(18)} ${detail}\n`);

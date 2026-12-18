@@ -10,6 +10,10 @@ import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import type { ModelEntry } from './config.js';
 import { shadowFetch } from './safety/egress.js';
+import { isLocalBaseUrl } from './safety/offline.js';
+import { readBoundedJson } from './onboard/probe.js';
+import { EFFORT_LEVELS } from './agent/effort.js';
+import type { Effort } from './provider/provider.js';
 
 /**
  * Resolve a server binary NAME (e.g. "llama-server") to a runnable path.
@@ -331,6 +335,48 @@ export function configuredContextWindow(entry?: ModelEntry): number | undefined 
     flagNumber(entry.vllmArgs, ['--max-model-len']) ??
     (entry.gguf || entry.mlx ? 32_768 : undefined)
   );
+}
+
+/** llama.cpp exposes model-specific template capabilities through /props. A router
+ * can serve multiple templates, so never use the defaults from an unqualified
+ * probe, and never load a model just to inspect its template. */
+export async function detectLlamaCppThinking(
+  opts: { baseUrl?: string; model: string; apiKey?: string; extraHeaders?: Record<string, string> },
+  signal?: AbortSignal,
+): Promise<{ levels: Effort[]; supportsNone: boolean; toggle: boolean } | undefined> {
+  signal?.throwIfAborted();
+  if (!opts.baseUrl || !opts.model) return;
+  try {
+    const url = new URL(opts.baseUrl);
+    if (!/^https?:$/.test(url.protocol) || !isLocalBaseUrl(url.origin)
+        || url.username || url.password || url.search || url.hash) return;
+    url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '').replace(/\/v1$/i, '') + '/props';
+    url.search = new URLSearchParams({ model: opts.model, autoload: 'false' }).toString();
+    const headers: Record<string, string> = { ...opts.extraHeaders };
+    if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+    const timeout = AbortSignal.timeout(1500);
+    const probeSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
+    const response = await shadowFetch(url.href, { headers, signal: probeSignal, redirect: 'error' }, {
+      purpose: 'local-probe', origin: 'user',
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return;
+    }
+    const props = await readBoundedJson(response, probeSignal) as {
+      chat_template?: unknown;
+      chat_template_caps?: { reasoning_effort_levels?: unknown };
+    } | null;
+    const raw = props?.chat_template_caps?.reasoning_effort_levels;
+    const levels = Array.isArray(raw) ? EFFORT_LEVELS.filter((level) => raw.includes(level)) : [];
+    const toggle = typeof props?.chat_template === 'string' && props.chat_template.includes('enable_thinking');
+    if (!levels.length && !toggle && !Array.isArray(raw)) return;
+    return { levels, toggle, supportsNone: levels.length > 0 && Array.isArray(raw) && raw.includes('none') };
+  } catch {
+    signal?.throwIfAborted();
+    // Older servers may not implement /props. Keep the configured wire contract.
+    return;
+  }
 }
 
 /** Ask an OpenAI-compatible local or self-hosted server for its effective hard context window. */

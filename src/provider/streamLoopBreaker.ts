@@ -7,11 +7,16 @@ export interface LoopTrip {
 
 const TAIL_WINDOW = 8_192;
 const CHECK_STRIDE = 256;
+const PARAGRAPH_CHECK_STRIDE = 128;
+const MIN_MATCHING_PARAGRAPHS = 8;
+const MIN_PARAGRAPH_LENGTH = 48;
 const ANCHOR_LEN = 24;
 const MIN_PERIOD = 24;
 const MAX_PERIOD = 1_200;
 const MIN_REPEATS = 6;
 const MIN_PERIODIC_SPAN = 960;
+// Interleaved calls each need a tail, but never keep an unbounded set of model-generated IDs.
+const MAX_TRACKED_TOOL_CALLS = 32;
 
 /** Decorative separators (ASCII rules, markdown table dividers, indentation) are never loops. */
 function isDecorativeUnit(unit: string): boolean {
@@ -75,6 +80,47 @@ function detectPeriodicBlock(tail: string, channel: LoopTrip['channel']): string
   return null;
 }
 
+// A short opening interjection can change even when the thought stays the same.
+const LEAD_IN = /^(?:(?:now|okay|ok|good|great|right|well|so|yes|alright|then|finally)(?:[,.!?]| [—–])? ){1,2}/i;
+
+function detectThinkingParagraphLoop(tail: string): string | null {
+  if (tail.length < MIN_MATCHING_PARAGRAPHS * MIN_PARAGRAPH_LENGTH || !tail.includes('\n')) return null;
+  // An excerpt of prose inside a code block can be deliberately repetitive.
+  if (/(?:^|\n) {0,3}(?:```|~~~)/.test(tail)) return null;
+  const paragraphs = tail.split(/\r?\n(?:[ \t]*\r?\n)+/);
+  // At a stride boundary the newest paragraph is often still arriving.
+  if (!/[.!?]\s*$/.test(paragraphs.at(-1)!)) paragraphs.pop();
+  if (paragraphs.length < MIN_MATCHING_PARAGRAPHS) return null;
+  const recent = paragraphs.slice(-10);
+  const groups = new Map<string, { count: number; originals: Set<string>; cores: Set<string> }>();
+  for (const paragraph of recent) {
+    // Single-line prose only. Reject lists, indentation and code syntax.
+    if (paragraph.length > 240 || !/^\p{L}[\p{L}\p{M}\p{N} ,.!?'’—–-]+[.!?] *$/u.test(paragraph)) continue;
+    const original = paragraph.trim();
+    const core = original.replace(/ +/g, ' ').replace(LEAD_IN, '').toLowerCase();
+    if (core.length < MIN_PARAGRAPH_LENGTH) continue;
+    const words = core.split(' ');
+    if (words.length < 8) continue;
+    // Group by both ends without comparing all paragraph pairs. Preserve every
+    // number-bearing token, even in the middle, so changes like Q3 → Q4 count.
+    const numbers = words.filter((word) => /\p{N}/u.test(word));
+    const key = [...words.slice(0, 4), ...words.slice(-3), ...numbers].join(' ');
+    const group = groups.get(key) ?? { count: 0, originals: new Set<string>(), cores: new Set<string>() };
+    group.count++;
+    group.originals.add(original);
+    group.cores.add(core);
+    groups.set(key, group);
+  }
+  for (const { count, originals, cores } of groups.values()) {
+    // A few alternating phrasings are common in loops. Require exact repeats
+    // as well so a series of distinct progress reports can continue.
+    if (count >= MIN_MATCHING_PARAGRAPHS && count - originals.size >= 3 && cores.size <= 4) {
+      return `detected reasoning loop (${count} near-identical paragraphs in the last ${recent.length})`;
+    }
+  }
+  return null;
+}
+
 /** Detect oscillating hesitation loops inside `<think>` where 2–4 near-identical phrases repeat. */
 function detectThinkingHesitationLoop(tail: string): string | null {
   if (tail.length < 2_400) return null;
@@ -109,11 +155,10 @@ function detectThinkingHesitationLoop(tail: string): string | null {
 export class StreamLoopBreaker {
   private thinking = '';
   private thinkingSinceCheck = 0;
+  private paragraphSinceCheck = 0;
   private text = '';
   private textSinceCheck = 0;
-  private toolArgs = '';
-  private toolArgsSinceCheck = 0;
-  private activeToolId = '';
+  private readonly toolArgs = new Map<string, { tail: string; sinceCheck: number }>();
 
   observe(ev: ProviderEvent): LoopTrip | null {
     if (ev.type === 'thinking' && ev.delta) {
@@ -125,6 +170,12 @@ export class StreamLoopBreaker {
           detectCharRunaway(this.thinking, 'thinking') ??
           detectPeriodicBlock(this.thinking, 'thinking') ??
           detectThinkingHesitationLoop(this.thinking);
+        if (reason) return { channel: 'thinking', reason };
+      }
+      this.paragraphSinceCheck += ev.delta.length;
+      if (this.paragraphSinceCheck >= PARAGRAPH_CHECK_STRIDE) {
+        this.paragraphSinceCheck %= PARAGRAPH_CHECK_STRIDE;
+        const reason = detectThinkingParagraphLoop(this.thinking);
         if (reason) return { channel: 'thinking', reason };
       }
       return null;
@@ -141,19 +192,24 @@ export class StreamLoopBreaker {
       }
       return null;
     }
-    if (ev.type === 'tool_call_partial' && ev.jsonDelta) {
-      if (ev.id && ev.id !== this.activeToolId) {
-        this.activeToolId = ev.id;
-        this.toolArgs = '';
-        this.toolArgsSinceCheck = 0;
+    if (ev.type === 'tool_call') {
+      this.toolArgs.delete(ev.call.id);
+    } else if (ev.type === 'tool_call_partial' && ev.jsonDelta) {
+      const state = this.toolArgs.get(ev.id) ?? { tail: '', sinceCheck: 0 };
+      // Refresh the active call's position so lengthy parallel calls survive short-lived ones.
+      this.toolArgs.delete(ev.id);
+      if (this.toolArgs.size >= MAX_TRACKED_TOOL_CALLS) {
+        const oldest = this.toolArgs.keys().next().value;
+        if (oldest !== undefined) this.toolArgs.delete(oldest);
       }
-      this.toolArgs = appendWindow(this.toolArgs, ev.jsonDelta);
-      this.toolArgsSinceCheck += ev.jsonDelta.length;
-      if (this.toolArgsSinceCheck >= CHECK_STRIDE) {
-        this.toolArgsSinceCheck = 0;
+      this.toolArgs.set(ev.id, state);
+      state.tail = appendWindow(state.tail, ev.jsonDelta);
+      state.sinceCheck += ev.jsonDelta.length;
+      if (state.sinceCheck >= CHECK_STRIDE) {
+        state.sinceCheck = 0;
         const reason =
-          detectCharRunaway(this.toolArgs, 'tool_args') ??
-          detectPeriodicBlock(this.toolArgs, 'tool_args');
+          detectCharRunaway(state.tail, 'tool_args') ??
+          detectPeriodicBlock(state.tail, 'tool_args');
         if (reason) return { channel: 'tool_args', reason };
       }
       return null;
