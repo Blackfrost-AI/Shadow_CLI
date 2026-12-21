@@ -37,7 +37,7 @@ function unique(values: string[]): string[] {
 /**
  * Native wrapper tools must not become an indirect route back to a capability the harness removed.
  * `acceptance_check` executes its declared check through run_shell; `bash_output` and `kill_shell`
- * address processes that only run_shell can create; and `collaborate` invokes the agent tool. Keep
+ * address processes that only run_shell can create; and `collaborate`/`conductor` invoke the agent tool. Keep
  * the closure small and explicit so new wrappers require an intentional review.
  */
 export function expandHarnessToolRemovals(names: readonly string[]): string[] {
@@ -52,7 +52,10 @@ export function expandHarnessToolRemovals(names: readonly string[]): string[] {
       add('bash_output');
       add('kill_shell');
     }
-    if (name === 'agent') add('collaborate');
+    if (name === 'agent') {
+      add('collaborate');
+      add('conductor');
+    }
     // Entering plan mode without both completion controls pins the model behind a write gate it
     // cannot satisfy. Hide model-triggered entry whenever either required control is removed;
     // the user-facing toggle is separately disabled by PlanModeState for the same session.

@@ -13,6 +13,7 @@ import { makeCompactionRunner, makeTurnRunner } from './runTurn.js';
 import { WebApprovalGate } from './approvalGate.js';
 import { INSTALL_DIR } from '../installDir.js';
 import { loadConfig, type ShadowConfig } from '../config.js';
+import type { BlackboxHostFactory } from './blackboxHost.js';
 
 /**
  * Shadow's loopback web server: one process, one port, same origin for assets and the
@@ -38,6 +39,8 @@ export interface WebServerHandle {
 }
 
 export interface WebServerOptions {
+  /** Explicit programmatic opt-in; absent keeps blackbox-v1 visibly unavailable. */
+  blackboxHostFactory?: BlackboxHostFactory;
   /**
    * The live session's bus. STAYS required (every call site and every web-server test passes it),
    * and it becomes the reserved 'cli' session's bus in the registry.
@@ -126,7 +129,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<WebServerH
   // (web-server.test.ts:142) — which assumes ids start at 1 — stays green. No route reaches the
   // builder/runTurn until C7 (POST /chat).
   const registry = createSessionRegistry({
-    builder: makeAgentBuilder({ bootConfig, installDir: INSTALL_DIR }),
+    ...(opts.blackboxHostFactory ? { drainOnClose: true } : {}),
+    builder: makeAgentBuilder({
+      bootConfig,
+      installDir: INSTALL_DIR,
+      ...(opts.blackboxHostFactory ? { blackboxHostFactory: opts.blackboxHostFactory } : {}),
+    }),
     // The browser's approval channel: gated asks become approval_request events the console
     // answers over POST /api/sessions/:id/approvals/:id (fail-closed on abort/close). The ACP
     // adapter injects its own editor-mediated gate the same way (src/acp/cli.ts).

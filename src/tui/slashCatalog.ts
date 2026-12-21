@@ -210,6 +210,9 @@ export const SHARED_ARG_COMPLETIONS: Record<string, ArgProvider> = {
     { value: 'solve', desc: 'Bounded research and synthesis' },
     { value: '--json', desc: 'Advanced JSON spec: /team --json {...}' },
   ],
+  '/conductor': [
+    { value: '--json', desc: 'Legacy spec or explicit versioned envelope; blackbox-v1 requires a host handler' },
+  ],
   '/review': [
     { value: 'working', desc: 'Review uncommitted working-tree changes' },
     { value: 'base', desc: 'Compare against a branch: /review base [branch]' },
@@ -511,7 +514,7 @@ export function buildShadowHelpLines(
     { text: '  Session     /clear  /resume  /sessions  /rename  /rewind  /fork  /export', dimColor: true },
     { text: '  Model       /model  /local  /role  /provider  /effort  /fast', dimColor: true },
     { text: '  Security    /ops  /findings  /checks  /connections  /doctor  /permissions', dimColor: true },
-    { text: '  Work        /goal  /plan  /work  /jobs  /tasks  /team  /consult  /tmux', dimColor: true },
+    { text: '  Work        /goal  /plan  /work  /jobs  /tasks  /team  /conductor  /consult  /tmux', dimColor: true },
     { text: '  Workspace   /repo  /diff  /files  /branch  /review  /context  /memory', dimColor: true },
     { text: '  Display     /activity  /expand  /theme  /style  /accessibility  /logo', dimColor: true },
     { text: 'Keys: Enter send · Shift+Enter newline · Shift+Tab plan · Ctrl+P model · Alt+M menu · Ctrl+R history · Esc interrupt · Ctrl+C ×2 quit', dimColor: true },

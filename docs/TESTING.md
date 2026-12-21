@@ -1,6 +1,6 @@
 # Testing Shadow
 
-The current checkout is `10.0.4`. This guide describes test procedures; dated verification
+The current checkout is `14.5.0`. This guide describes test procedures; dated verification
 reports record measured results and known limits for each release.
 
 Thanks for kicking the tires. Shadow is an agentic CLI: it lets a tool-calling LLM drive
@@ -165,7 +165,7 @@ local page so browser correctness is not confused with internet availability.
 
 ## Known issues / caveats
 
-Shadow `10.0.4` source candidate (2026-10-09): 3,246 tests pass on Node 26.5.0,
+Shadow `14.5.0` source candidate (2026-12-21): full suite passes on Node 26.13.0,
 with full source/test typecheck, ESLint, production build and release gates clean. The Bun 1.4.2 macOS ARM64
 binary passes five onboarding checks (save/retry/resize, Ctrl+C, SIGTERM, subscription navigation,
 piped answers), three normal terminal exit checks, and four streaming/thinking interrupt checks.

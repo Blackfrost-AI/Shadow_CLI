@@ -21,6 +21,7 @@ import { ensureVaultReady } from '../auth/unlock.js';
 import { makeAgentBuilder } from '../web/sessionAgent.js';
 import { createSessionRegistry } from '../web/registry.js';
 import { makeCompactionRunner, makeTurnRunner } from '../web/runTurn.js';
+import type { BlackboxHostFactory } from '../web/blackboxHost.js';
 import { addProject } from '../web/projects.js';
 import { RpcPeer } from './jsonrpc.js';
 import { createAcpServer, type AcpServer } from './server.js';
@@ -100,7 +101,12 @@ export function parseAcpArgs(argv: string[]): AcpArgs {
   return { addProjects, help, ...options };
 }
 
-export async function runAcp(argv: string[]): Promise<void> {
+export interface AcpHostOptions {
+  /** Programmatic opt-in only; no CLI flag implicitly enables hardened production support. */
+  blackboxHostFactory?: BlackboxHostFactory;
+}
+
+export async function runAcp(argv: string[], host: AcpHostOptions = {}): Promise<void> {
   let args: AcpArgs;
   try {
     args = parseAcpArgs(argv);
@@ -155,7 +161,7 @@ export async function runAcp(argv: string[]): Promise<void> {
     const { createFlakeServer } = await import('./flake.js');
     server = createFlakeServer({ version, probe: args.probe, notify: (method, params) => peer.notify(method, params) });
   } else {
-    server = await createStandardServer(args, version, peer);
+    server = await createStandardServer(args, version, peer, host);
   }
 
   process.stderr.write(`${AGENT_NAME} ${version} — ACP agent ready (protocol v${ACP_PROTOCOL_VERSION}); diagnostics on stderr\n`);
@@ -196,7 +202,12 @@ export async function runAcp(argv: string[]): Promise<void> {
   });
 }
 
-async function createStandardServer(args: AcpArgs, version: string, peer: RpcPeer): Promise<AcpServer> {
+async function createStandardServer(
+  args: AcpArgs,
+  version: string,
+  peer: RpcPeer,
+  host: AcpHostOptions,
+): Promise<AcpServer> {
   const vaultReady = args.probe || await ensureVaultReady((s) => process.stderr.write(s));
   if (!vaultReady) {
     process.stderr.write(
@@ -222,7 +233,12 @@ async function createStandardServer(args: AcpArgs, version: string, peer: RpcPee
     return fresh;
   };
   const registry = createSessionRegistry({
-    builder: makeAgentBuilder({ bootConfig, installDir: INSTALL_DIR }),
+    ...(host.blackboxHostFactory ? { drainOnClose: true } : {}),
+    builder: makeAgentBuilder({
+      bootConfig,
+      installDir: INSTALL_DIR,
+      ...(host.blackboxHostFactory ? { blackboxHostFactory: host.blackboxHostFactory } : {}),
+    }),
     // The turn's approval gate bridges to the EDITOR (session/request_permission) instead of
     // denying everything — see AcpPermissionGate. Same fail-closed floor.
     runTurn: runWithAcpHistory(makeTurnRunner(undefined, (s) => server.gateFor(s))),

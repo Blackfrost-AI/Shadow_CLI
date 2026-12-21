@@ -283,7 +283,7 @@ test('tool subtraction closes native wrapper routes to removed execution capabil
       availableTools: new Set(['acceptance_check', 'collaborate']),
     });
 
-    assert.deepEqual(stack.tools.remove, ['run_shell', 'acceptance_check', 'bash_output', 'kill_shell', 'agent', 'collaborate']);
+    assert.deepEqual(stack.tools.remove, ['run_shell', 'acceptance_check', 'bash_output', 'kill_shell', 'agent', 'collaborate', 'conductor']);
     assert.deepEqual(stack.tools.conflicts, ['acceptance_check', 'collaborate']);
     assert.deepEqual(stack.tools.missing, ['acceptance_check', 'collaborate']);
     assert.throws(() => assertHarnessReady(stack), /both required and removed/);

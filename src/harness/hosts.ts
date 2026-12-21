@@ -11,6 +11,7 @@ export const CLI_LATE_NATIVE_HARNESS_TOOLS = Object.freeze([
   'project_room',
   'acceptance_check',
   'collaborate',
+  'conductor',
 ] as const);
 
 /** Tools constructed inside shared session bootstrap on both terminal and web hosts. */

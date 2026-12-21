@@ -17,8 +17,9 @@ import { sseEvents, parseSseData, nonEmptyParts } from './sse.js';
 import { buildOpenAIBody, escapeMultimodalControlTokens, openAIOutputCapDiagnostic, registerOpenAIOutputCapDiagnostic } from './openai.js';
 import { parseToolArgs } from './toolJson.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
-import { shadowFetch } from '../safety/egress.js';
+import { shadowFetch, unknownTransportTelemetry } from '../safety/egress.js';
 import { redactString, registerSecret } from '../util/redact.js';
+import { createProviderAttemptTelemetryRecorder, finalizeProviderAttemptTelemetry } from './telemetry.js';
 
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 const TOOL_NAMESPACE = 'shadow';
@@ -431,13 +432,21 @@ export function* eventsFromResponsesCompletion(obj: unknown): Generator<Provider
 export async function* parseResponsesSSE(
   lines: AsyncIterable<string>,
   opts: Pick<ResponsesOptions, 'chatgptPlan'> = {},
+  onEarlyExit?: () => void,
 ): AsyncIterable<ProviderEvent> {
   const accumulator = new ResponsesAccumulator(opts.chatgptPlan);
+  let earlyExitSignaled = false;
+  const signalEarlyExit = () => {
+    if (earlyExitSignaled) return;
+    earlyExitSignaled = true;
+    onEarlyExit?.();
+  };
   for await (const frame of sseEvents(lines)) {
     if (frame.kind === 'other') continue;
     const parts = nonEmptyParts(frame.parts);
     const sentinel = parts.findIndex((part) => part.trim() === '[DONE]');
     if (sentinel >= 0) {
+      signalEarlyExit();
       parts.length = sentinel;
       if (!parts.length) break;
     }
@@ -446,6 +455,7 @@ export async function* parseResponsesSSE(
       if (!parsed || typeof parsed !== 'object') continue;
       const event = parsed as ResponsesSSE;
       if (event.type === 'error' || event.error) {
+        signalEarlyExit();
         yield responsesError(event.error ?? event, 'provider_stream_error', !!opts.chatgptPlan);
         yield* finishResponsesTurn('end_turn');
         return;
@@ -474,6 +484,7 @@ export async function* parseResponsesSSE(
         case 'response.completed':
         case 'response.failed':
         case 'response.incomplete': {
+          signalEarlyExit();
           const eventStatus = event.type.slice('response.'.length);
           if (!event.response || (event.response.status !== undefined && event.response.status !== eventStatus)) {
             yield responsesError({ message: 'Responses terminal event contains no valid matching response.' }, 'responses_invalid_terminal', !!opts.chatgptPlan);
@@ -590,7 +601,11 @@ export class ResponsesProvider implements Provider {
     }
     const stream = streamWithRetry({
       url: this.baseUrl + '/responses', headers,
-      body: streamBody, parse: parseResponsesSSE, signal: req.signal,
+      body: streamBody,
+      parse: (lines) => parseResponsesSSE(lines),
+      parseWithEarlyExit: (lines, onEarlyExit) => parseResponsesSSE(lines, {}, onEarlyExit),
+      signal: req.signal,
+      transportTelemetry: req.transportTelemetry,
       nonStreamBody, parseNonStream: eventsFromResponsesCompletion,
       selfHosted: this.selfHosted, idleTimeoutMs: this.idleTimeoutMs,
       firstByteTimeoutMs: this.firstByteTimeoutMs, streamRetries: this.streamRetries,
@@ -622,17 +637,37 @@ export class ResponsesProvider implements Provider {
     const trip = () => { timedOut = true; controller.abort(); };
     let timer = setTimeout(trip, this.firstByteTimeoutMs ?? idleMs);
     const kick = () => { clearTimeout(timer); timer = setTimeout(trip, idleMs); };
+    const attemptTelemetry = createProviderAttemptTelemetryRecorder(req.transportTelemetry);
+    let responseBodyCompleted = false;
+    const markBodyCompleted = () => { responseBodyCompleted = true; };
+    const cancelIncompleteBody = () => {
+      if (!attemptTelemetry || responseBodyCompleted) return;
+      controller.abort('Responses parser stopped before transport EOF');
+      try {
+        attemptTelemetry.callback(unknownTransportTelemetry('Responses parser stopped before transport EOF'));
+      } catch {
+        // Host telemetry callbacks are observational and cannot change provider behavior.
+      }
+    };
     try {
       const response = await shadowFetch(this.baseUrl + '/responses', {
         method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error',
-      }, { purpose: 'provider', origin: 'user', streaming: true });
+      }, {
+        purpose: 'provider', origin: 'user', streaming: true,
+        ...(attemptTelemetry ? { transportTelemetry: attemptTelemetry } : {}),
+      });
       if (!response.ok) {
         let raw = '';
         if (response.body) {
-          for await (const line of streamLines(response.body, kick, signal)) {
+          for await (const line of streamLines(response.body, kick, signal, markBodyCompleted)) {
             raw += (raw ? '\n' : '') + line;
-            if (raw.length > 32_768) { raw = raw.slice(0, 32_768) + ' [truncated]'; break; }
+            if (raw.length > 32_768) {
+              raw = raw.slice(0, 32_768) + ' [truncated]';
+              break;
+            }
           }
+        } else {
+          responseBodyCompleted = true;
         }
         let payload: { error?: ResponsesError; detail?: unknown } = {};
         try { payload = JSON.parse(raw) as typeof payload; } catch { /* retain non-JSON diagnostic */ }
@@ -645,13 +680,18 @@ export class ResponsesProvider implements Provider {
         return;
       }
       if (!response.body) {
+        responseBodyCompleted = true;
         yield responsesError(undefined, 'empty_body', true);
         return;
       }
       const requestId = response.headers.get('x-request-id');
       const loopBreaker = new StreamLoopBreaker();
       let loopTripped = false;
-      for await (const event of parseResponsesSSE(streamLines(response.body, kick, signal), { chatgptPlan: true })) {
+      for await (const event of parseResponsesSSE(
+        streamLines(response.body, kick, signal, markBodyCompleted),
+        { chatgptPlan: true },
+        cancelIncompleteBody,
+      )) {
         const trip = loopBreaker.observe(event);
         if (trip) {
           loopTripped = true;
@@ -677,7 +717,10 @@ export class ResponsesProvider implements Provider {
       }, timedOut ? 'idle_timeout' : 'stream_error', true);
     } finally {
       clearTimeout(timer);
-      controller.abort();
+      // Preserve the legacy abort when telemetry is absent. With telemetry, a fully consumed
+      // body must reach transport EOF before cleanup so the abort cannot poison an exact result.
+      if (!attemptTelemetry || !responseBodyCompleted) controller.abort();
+      if (attemptTelemetry) await finalizeProviderAttemptTelemetry(attemptTelemetry);
     }
   }
 }

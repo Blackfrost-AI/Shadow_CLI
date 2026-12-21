@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { AgentLoop, type LoopDeps } from '../src/agent/loop.js';
 import { Budget } from '../src/agent/budget.js';
@@ -385,7 +387,13 @@ test('legacy mode keeps live registry promotion and declaration refresh behavior
   assert.notEqual(provider.requests[1]!.registryRevision, provider.requests[0]!.registryRevision);
 });
 
-test('compaction counting receives the frozen projection and the next request refreshes once', async () => {
+test('compaction counting receives the frozen projection and the next request refreshes once', async (t) => {
+  // Keep live workspace job/constraint state out of the volatile suffix: its size legitimately
+  // changes whether the heuristic enters Context's opportunistic real-count branch.
+  const parent = join(process.cwd(), '.shadow');
+  mkdirSync(parent, { recursive: true });
+  const workspaceRoot = mkdtempSync(join(parent, 'capability-window-test-'));
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
   const { CapabilityWindow } = await import('../src/agent/capabilityWindow.js');
   const registry = new ToolRegistry();
   registry.register(targetTool('base_tool', false));
@@ -427,7 +435,7 @@ test('compaction counting receives the frozen projection and the next request re
     provider, registry, gate: new AutoApproveGate(), bus,
     budget: new Budget({ maxIterations: 10 }, 'mock', { mock: { input: 1, output: 1 } }, Date.now()),
     context, signal: new AbortController().signal, model: 'mock', system: 'stable-system',
-    maxOutputTokens: 1024, workspaceRoot: process.cwd(), dryRun: false,
+    maxOutputTokens: 1024, workspaceRoot, dryRun: false,
     maxToolResultChars: 1024, contextBudget: 10_000, capabilityWindow: window, sleep: async () => {},
   } as LoopDeps;
   await new AgentLoop(deps, 'full').run();

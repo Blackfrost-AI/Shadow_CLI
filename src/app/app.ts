@@ -64,7 +64,8 @@ import { readChanges, readFileDiff, reviewRequest, reviewMaterial, type ReviewSc
 import { previewReviewAction, applyReviewAction, type ReviewAction } from '../state/reviewActions.js';
 import type { ChangedFile } from '../state/gitChanges.js';
 import type { ReviewFinding } from '../agent/consultation.js';
-import { collaborationSchema, type CollaborationInput, type CollaborationResult } from '../agent/collaboration.js';
+import type { CollaborationInput } from '../agent/collaboration.js';
+import { teamCommand, conductorCommand, runTeamTurn, type TeamTurnHost } from './teamTurn.js';
 import { resolveWithin } from '../safety/workspaceJail.js';
 import type { WorkItem } from './workCenter.js';
 import { listWorkArtifacts, inspectWorkArtifact, keepWorkArtifact, applyWorkArtifact, discardWorkArtifact, recoverWorkArtifact, type WorkArtifact } from '../state/workArtifacts.js';
@@ -3016,6 +3017,9 @@ export class ShadowApp {
       case '/team':
         this.doTeam(arg);
         return;
+      case '/conductor':
+        this.doConductor(arg);
+        return;
       case '/table':
         this.pushLine({ text: '  Shadow collaboration uses /team and /consult. Choose a bounded preset below.', dimColor: true });
         this.doTeam('');
@@ -4139,62 +4143,31 @@ export class ShadowApp {
     } catch (error) { this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red }); }
   }
 
-  private doTeam(arg: string): void {
-    if (!this.opts.runNativeTool) { this.pushLine({ text: '  Collaboration is unavailable in this session.', dimColor: true }); return; }
-    if (this.running || this.compacting || this.modelChecking) { this.pushLine({ text: '  Finish or interrupt the current operation first.', dimColor: true }); return; }
-    const presets = [
-      { name: 'second-opinion', label: 'Second opinion · one read-only reviewer' },
-      { name: 'implement-review', label: 'Implement and review · retained worktree, independent reviewer' },
-      { name: 'parallel-team', label: 'Parallel team · two independent perspectives and synthesis' },
-      { name: 'pipeline', label: 'Pipeline · explicit ordered steps (JSON options)' },
-      { name: 'debate', label: 'Debate · evidence, challenge and structured verdict' },
-      { name: 'solve', label: 'Plan and solve · bounded research and synthesis' },
-    ];
-    if (!arg.trim()) {
-      this.closePicker();
-      this.pickerHandle = this.tui.showOverlay(new ChoicePicker({ title: 'Collaboration presets', items: presets,
-        label: (preset) => preset.label, choose: (preset) => {
-          this.closePicker(); this.editor.setText(preset.name === 'pipeline'
-            ? '/team --json {"preset":"pipeline","prompt":"","steps":[{"task":""}]}' : `/team ${preset.name} `);
-          this.tui.setFocus(this.editor); this.tui.requestRender();
-        }, close: () => this.closePicker(), repaint: () => this.tui.requestRender(), rows: () => this.terminal.rows,
-      }), { anchor: 'center', width: '90%' });
-      return;
-    }
-    try {
-      let input: CollaborationInput;
-      if (arg.startsWith('--json ')) input = collaborationSchema.parse(JSON.parse(arg.slice(7)));
-      else {
-        const match = arg.match(/^(\S+)\s+([\s\S]+)$/);
-        if (!match) throw new Error('/team <preset> <task> or /team --json {"preset":…, "prompt":…, "profiles":[…], "checks":[…]}');
-        input = collaborationSchema.parse({ preset: match[1], prompt: match[2] });
-      }
-      void this.runTeam(input);
-    } catch (error) { this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red }); }
+  /** Minimal structural view for the extracted /team + /conductor turn module (teamTurn.ts).
+   *  Getters keep state LIVE — a /model switch or abort between guard and turn start must win. */
+  private teamTurnHost(): TeamTurnHost {
+    return {
+      opts: this.opts, tui: this.tui, editor: this.editor, terminal: this.terminal,
+      current: () => this.current,
+      busy: () => this.running || this.compacting || this.modelChecking,
+      blocked: () => this.running || this.compacting || this.modelChecking || this.switcher.isSwitching || this.exiting,
+      pushLine: (partial) => this.pushLine(partial), closePicker: () => this.closePicker(),
+      setPickerHandle: (handle) => { this.pickerHandle = handle; },
+      beginTurn: (controller) => {
+        this.commitBrandLine(); this.running = true; this.runStart = Date.now();
+        this.controller = controller; this.startTicker(); this.hudRef = this.hudState();
+      },
+      endTurn: (completed) => this.endTurn(completed),
+      postRoomMessage: (room, jobId, body) => { this.withJobs((store) => store.postMessage({ room, from: 'operator', jobId, body })); },
+    };
   }
 
+  private doTeam(arg: string): void { teamCommand(this.teamTurnHost(), arg); }
+
+  private doConductor(arg: string): void { conductorCommand(this.teamTurnHost(), arg); }
+
   private async runTeam(input: CollaborationInput, workflow?: PreparedWorkflow): Promise<void> {
-    if (!this.opts.runNativeTool || this.running || this.compacting || this.modelChecking || this.switcher.isSwitching || this.exiting) return;
-    this.commitBrandLine(); this.running = true; this.runStart = Date.now();
-    const controller = new AbortController(); this.controller = controller;
-    this.startTicker(); this.hudRef = this.hudState();
-    this.pushLine({ kind: 'user', text: `${GLYPHS.promptPrefix}${input.preset}: ${input.prompt}`, color: C.green, meta: 'you' });
-    let completed = false;
-    let release: (() => void) | null = null;
-    try {
-      release = await runLock.acquire(CLI_HOLDER, { priority: true, signal: controller.signal });
-      const budget = new Budget({ maxIterations: 0, ...this.opts.cfg.budget }, this.current.model, this.opts.cfg.priceTable, Date.now());
-      const result = await this.opts.runNativeTool('collaborate', input, controller.signal, budget);
-      const data = result.data as CollaborationResult | undefined;
-      if (data && workflow) this.withJobs((store) => store.postMessage({ room: data.room, from: 'operator', jobId: data.jobId,
-        body: redactString(JSON.stringify({ kind: 'workflow_provenance', id: workflow.entry.workflow.id, source: workflow.entry.source,
-          sourceDigest: workflow.entry.digest, runDigest: workflow.digest, values: workflow.values, limits: { seconds: input.deadlineSeconds, tokens: input.maxTokens } })) }));
-      this.pushLine({ kind: 'assistant', text: data?.answer ?? result.summary, meta: 'team' });
-      if (data) this.pushLine({ text: `${data.jobId} · ${data.status} · acceptance ${data.acceptance.status} · ${data.costConfidence === 'unknown' ? 'cost unknown' : '$' + budget.totalCostUSD.toFixed(4)} · /jobs · /room ${data.room} · /work artifacts`, dimColor: true });
-      completed = result.ok;
-    } catch (error) {
-      if (!controller.signal.aborted) this.pushLine({ kind: 'error', text: approvalText((error as Error).message), color: C.red });
-    } finally { release?.(); this.endTurn(completed); }
+    await runTeamTurn(this.teamTurnHost(), input, workflow);
   }
 
   private withJobs<T>(read: (store: JobStore) => T): T {

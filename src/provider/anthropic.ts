@@ -15,6 +15,7 @@ import {
   type Message,
   type Provider,
   type ProviderEvent,
+  type ProviderTransportTelemetry,
   type StopReason,
 } from './provider.js';
 import { outputCapFromBody, streamWithRetry, withOutputCapDiagnostic } from './stream.js';
@@ -26,6 +27,7 @@ import { eventsFromAnthropicMessage, mapAnthropicStop } from './nonStream.js';
 import { parseToolArgs } from './toolJson.js';
 import type { ModelCapabilities } from '../config.js';
 import { planUltra, planNotice, type UltraPlan } from '../agent/ultraMode.js';
+import { createProviderAttemptTelemetryRecorder, finalizeProviderAttemptTelemetry } from './telemetry.js';
 
 const DEFAULT_ANTHROPIC_BASE = 'https://api.anthropic.com';
 // the reference client 2.1.187 sends this exact version header — it is the only GA Messages
@@ -102,6 +104,7 @@ export class AnthropicProvider implements Provider {
     messages: Message[];
     tools?: any[];
     signal?: AbortSignal;
+    transportTelemetry?: ProviderTransportTelemetry;
   }): Promise<number> {
     // Build a minimal count_tokens request body. F10-03: count_tokens hits the same API and
     // rejects the `[1m]` config alias too — the wire id is always the base model.
@@ -135,22 +138,33 @@ export class AnthropicProvider implements Provider {
     // nothing. A count is an optimization — never let it outlast the thing it optimizes.
     const timeout = AbortSignal.timeout(10_000);
     const signal = args.signal ? AbortSignal.any([timeout, args.signal]) : timeout;
-    let res: Response;
+    const attemptTelemetry = createProviderAttemptTelemetryRecorder(args.transportTelemetry);
     try {
-      res = await shadowFetch(
-        countUrl,
-        { method: 'POST', headers, body: JSON.stringify(body), signal },
-        { purpose: 'provider-count', origin: 'user' },
-      );
-    } catch {
-      return estimateTokensFromMessages(args.messages ?? []); // timed out / aborted → estimate
+      let res: Response;
+      try {
+        res = await shadowFetch(
+          countUrl,
+          { method: 'POST', headers, body: JSON.stringify(body), signal },
+          {
+            purpose: 'provider-count', origin: 'user',
+            ...(attemptTelemetry ? { transportTelemetry: attemptTelemetry } : {}),
+          },
+        );
+      } catch {
+        return estimateTokensFromMessages(args.messages ?? []); // timed out / aborted → estimate
+      }
+      if (!res.ok) {
+        // The legacy path returned without consuming the error body. Opted-in telemetry must
+        // initiate cancellation before awaiting the transport's terminal state.
+        if (attemptTelemetry) void res.body?.cancel().catch(() => {});
+        // Fall back to local heuristic on error (don't break compaction).
+        return estimateTokensFromMessages(args.messages ?? []);
+      }
+      const json = (await res.json()) as { input_tokens?: number };
+      return json.input_tokens ?? estimateTokensFromMessages(args.messages ?? []);
+    } finally {
+      if (attemptTelemetry) await finalizeProviderAttemptTelemetry(attemptTelemetry);
     }
-    if (!res.ok) {
-      // Fall back to local heuristic on error (don't break compaction).
-      return estimateTokensFromMessages(args.messages ?? []);
-    }
-    const json = (await res.json()) as { input_tokens?: number };
-    return json.input_tokens ?? estimateTokensFromMessages(args.messages ?? []);
   }
 
   /**
@@ -209,7 +223,9 @@ export class AnthropicProvider implements Provider {
       headers,
       body: streamBody,
       parse: parseAnthropicSSE,
+      parseWithEarlyExit: parseAnthropicSSE,
       signal: req.signal,
+      transportTelemetry: req.transportTelemetry,
       nonStreamBody,
       parseNonStream: eventsFromAnthropicMessage,
       // The marker must travel with the attempt: streamWithRetry recomputes only from the URL,
@@ -560,7 +576,10 @@ interface AntBlockState {
   done?: boolean;
 }
 
-export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIterable<ProviderEvent> {
+export async function* parseAnthropicSSE(
+  lines: AsyncIterable<string>,
+  onEarlyExit?: () => void,
+): AsyncIterable<ProviderEvent> {
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -569,6 +588,12 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
   const blocks = new Map<number, AntBlockState>();
   let sawTerminal = false;
   let failed = false;
+  let earlyExitSignaled = false;
+  const signalEarlyExit = () => {
+    if (earlyExitSignaled) return;
+    earlyExitSignaled = true;
+    onEarlyExit?.();
+  };
 
   stream:
   for await (const ev of sseEvents(lines)) {
@@ -670,10 +695,12 @@ export async function* parseAnthropicSSE(lines: AsyncIterable<string>): AsyncIte
           break;
         }
         case 'message_stop': {
+          signalEarlyExit();
           sawTerminal = true;
           break stream;
         }
         case 'error': {
+          signalEarlyExit();
           const code = evt.error?.type ?? 'api_error';
           // overloaded / transient api errors are retryable; the rest are terminal.
           const recoverable = code === 'overloaded_error' || code === 'api_error';

@@ -11,9 +11,10 @@
  * transform itself lives in each adapter's exported `parse*` generator so it can be
  * unit-tested with no network.
  */
-import type { CapSource, OutputCapField, OutputCapWireDiagnostic, ProviderEvent } from './provider.js';
+import type { CapSource, OutputCapField, OutputCapWireDiagnostic, ProviderEvent, ProviderTransportTelemetry } from './provider.js';
 import { isLocalBaseUrl } from '../safety/offline.js';
-import { shadowFetch, STREAM_AGENT_TIMEOUT_MS } from '../safety/egress.js';
+import { shadowFetch, STREAM_AGENT_TIMEOUT_MS, unknownTransportTelemetry } from '../safety/egress.js';
+import { createProviderAttemptTelemetryRecorder, finalizeProviderAttemptTelemetry } from './telemetry.js';
 import { redactString } from '../util/redact.js';
 import { sanitizeTerminalEscapes } from '../util/scrub.js';
 import { StreamLoopBreaker } from './streamLoopBreaker.js';
@@ -114,7 +115,11 @@ class IdleWatchdog {
 }
 
 /** Read with explicit cancellation: some transports close the socket without settling read(). */
-async function* responseChunks(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncIterable<Uint8Array> {
+async function* responseChunks(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+  onEof?: () => void,
+): AsyncIterable<Uint8Array> {
   const reader = body.getReader();
   let atEof = false;
   let rejectRead: ((reason: unknown) => void) | undefined;
@@ -136,6 +141,7 @@ async function* responseChunks(body: ReadableStream<Uint8Array>, signal?: AbortS
       signal?.throwIfAborted();
       if (done) {
         atEof = true;
+        onEof?.();
         return;
       }
       yield value;
@@ -185,10 +191,11 @@ export async function* streamLines(
   body: ReadableStream<Uint8Array>,
   onChunk?: () => void,
   signal?: AbortSignal,
+  onEof?: () => void,
 ): AsyncIterable<string> {
   const decoder = new TextDecoder();
   let buf = '';
-  for await (const chunk of responseChunks(body, signal)) {
+  for await (const chunk of responseChunks(body, signal, onEof)) {
     onChunk?.();
     buf += decoder.decode(chunk, { stream: true });
     let nl: number;
@@ -212,7 +219,11 @@ export interface StreamAttempt {
   headers: Record<string, string>;
   body: unknown;
   parse: (lines: AsyncIterable<string>) => AsyncIterable<ProviderEvent>;
+  /** Optional adapter hook; legacy one-argument parse callbacks remain unchanged. */
+  parseWithEarlyExit?: (lines: AsyncIterable<string>, onEarlyExit: () => void) => AsyncIterable<ProviderEvent>;
   signal?: AbortSignal; // user interrupt — aborting it cancels the in-flight fetch at once
+  /** Optional host-owned factory; each retry/fallback fetch receives a fresh recorder. */
+  transportTelemetry?: ProviderTransportTelemetry;
   /** Alternate request body with `stream: false` — used when SSE fails. */
   nonStreamBody?: unknown;
   /** Parse a complete non-stream JSON response into ProviderEvents. */
@@ -403,6 +414,20 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
       a.signal
         ? AbortSignal.any([AbortSignal.timeout(ERROR_BODY_TIMEOUT_MS), a.signal])
         : AbortSignal.timeout(ERROR_BODY_TIMEOUT_MS);
+    const attemptTelemetry = createProviderAttemptTelemetryRecorder(a.transportTelemetry);
+    let responseBodyCompleted = false;
+    let earlyExitSignaled = false;
+    const signalEarlyExit = () => {
+      if (!attemptTelemetry || responseBodyCompleted || earlyExitSignaled) return;
+      earlyExitSignaled = true;
+      breaker.abort('provider parser stopped before transport EOF');
+      try {
+        attemptTelemetry.callback(unknownTransportTelemetry('provider parser stopped before transport EOF'));
+      } catch {
+        // Host telemetry callbacks are observational and cannot change provider behavior.
+      }
+    };
+    try {
     let res: Response;
     try {
       // Routed through the egress broker (P2-01): offline wall + metadata-IP block + DNS
@@ -420,7 +445,10 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
         // idle watchdog above (which names the knob to raise) is what decides — instead of undici's
         // 300 s default firing mid-body first, reporting the opaque `terminated` while the user's
         // raised budget never took effect.
-        { purpose: 'provider', origin: 'user', streaming: true },
+        {
+          purpose: 'provider', origin: 'user', streaming: true,
+          ...(attemptTelemetry ? { transportTelemetry: attemptTelemetry } : {}),
+        },
       );
     } catch (e) {
       idle.clear();
@@ -554,20 +582,24 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
     // so an upstream proxy sending periodic `: keepalive` comments on a wedged backend cannot mask
     // a stalled stream forever.
     async function* activeLines(body: ReadableStream<Uint8Array>): AsyncIterable<string> {
-      for await (const line of streamLines(body, undefined, fetchSignal)) {
+      for await (const line of streamLines(body, undefined, fetchSignal, () => { responseBodyCompleted = true; })) {
         const trimmed = line.trim();
         if (trimmed && !trimmed.startsWith(':')) idle.kick();
         yield line;
       }
     }
     try {
-      for await (const ev of a.parse(activeLines(res.body))) {
+      const parsed = a.parseWithEarlyExit
+        ? a.parseWithEarlyExit(activeLines(res.body), signalEarlyExit)
+        : a.parse(activeLines(res.body));
+      for await (const ev of parsed) {
         // Metadata is not response progress: it must not suppress the empty-stream rescue.
         if (ev.type !== 'diagnostic') emitted++;
         const trip = loopBreaker.observe(ev);
         if (trip) {
           loopTripped = trip;
           breaker.abort(trip.reason);
+          signalEarlyExit();
           yield {
             type: 'error',
             // The triggering event itself is not yielded. Keep evidence of
@@ -600,6 +632,10 @@ export async function* streamWithRetry(a: StreamAttempt): AsyncIterable<Provider
       idle.clear();
     }
     return;
+    } finally {
+      if (attemptTelemetry && !responseBodyCompleted) breaker.abort('provider stream closed before transport EOF');
+      if (attemptTelemetry) await finalizeProviderAttemptTelemetry(attemptTelemetry);
+    }
   }
 }
 
@@ -611,28 +647,37 @@ export async function fetchNonStreamResponse(
   headers: Record<string, string>,
   body: unknown,
   signal?: AbortSignal,
+  transportTelemetry?: ProviderTransportTelemetry,
 ): Promise<unknown> {
-  const res = await shadowFetch(
-    url,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal,
-    },
-    { purpose: 'provider', origin: 'user', streaming: true },
-  );
-  if (!res.ok) {
-    const message = await readErrorMessage(res, signal);
-    signal?.throwIfAborted();
-    throw new Error(`HTTP ${res.status}: ${message}`);
-  }
-  const text = await responseText(res, signal);
-  if (!text.trim()) throw new Error('provider returned empty non-stream body');
+  const attemptTelemetry = createProviderAttemptTelemetryRecorder(transportTelemetry);
   try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    throw new Error('provider returned non-JSON non-stream body');
+    const res = await shadowFetch(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      },
+      {
+        purpose: 'provider', origin: 'user', streaming: true,
+        ...(attemptTelemetry ? { transportTelemetry: attemptTelemetry } : {}),
+      },
+    );
+    if (!res.ok) {
+      const message = await readErrorMessage(res, signal);
+      signal?.throwIfAborted();
+      throw new Error(`HTTP ${res.status}: ${message}`);
+    }
+    const text = await responseText(res, signal);
+    if (!text.trim()) throw new Error('provider returned empty non-stream body');
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      throw new Error('provider returned non-JSON non-stream body');
+    }
+  } finally {
+    if (attemptTelemetry) await finalizeProviderAttemptTelemetry(attemptTelemetry);
   }
 }
 
@@ -657,7 +702,7 @@ async function* nonStreamFallback(a: StreamAttempt, reason: 'idle' | 'empty' = '
     const watchdog = new IdleWatchdog(NON_STREAM_TIMEOUT_MS);
     const signal = a.signal ? AbortSignal.any([watchdog.signal, a.signal]) : watchdog.signal;
     try {
-      const obj = await fetchNonStreamResponse(a.url, a.headers, a.nonStreamBody, signal);
+      const obj = await fetchNonStreamResponse(a.url, a.headers, a.nonStreamBody, signal, a.transportTelemetry);
       yield* a.parseNonStream(obj);
       return true;
     } finally {

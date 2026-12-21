@@ -147,7 +147,9 @@ export class OpenAIProvider implements Provider {
       headers,
       body: streamBody,
       parse: (lines) => parseOpenAISSE(lines, model, captureReasoning, this.capabilities),
+      parseWithEarlyExit: (lines, onEarlyExit) => parseOpenAISSE(lines, model, captureReasoning, this.capabilities, onEarlyExit),
       signal: req.signal,
+      transportTelemetry: req.transportTelemetry,
       nonStreamBody,
       parseNonStream: (obj) => eventsFromOpenAICompletion(obj, model, captureReasoning, this.capabilities),
       // P1A-04: per-endpoint stream knobs. A local serve on a long prefill must never hit the 120s
@@ -937,6 +939,7 @@ export async function* parseOpenAISSE(
   model = '',
   preserveQwenReasoning = false,
   capabilities?: ModelCapabilities,
+  onEarlyExit?: () => void,
 ): AsyncIterable<ProviderEvent> {
   let inputTokens = 0;
   let outputTokens = 0;
@@ -978,6 +981,12 @@ export async function* parseOpenAISSE(
   const rawBody: string[] = [];
   let rawBodyBytes = 0;
   const RAW_BODY_CAP = 8 * 1024 * 1024; // never buffer an unbounded stream
+  let earlyExitSignaled = false;
+  const signalEarlyExit = () => {
+    if (earlyExitSignaled) return;
+    earlyExitSignaled = true;
+    onEarlyExit?.();
+  };
 
   for await (const ev of sseEvents(lines)) {
     if (ev.kind === 'other') {
@@ -997,6 +1006,7 @@ export async function* parseOpenAISSE(
     const parts = nonEmptyParts(ev.parts);
     const sentinel = parts.findIndex((part) => part.trim() === '[DONE]');
     if (sentinel >= 0) {
+      signalEarlyExit();
       sawDone = true;
       parts.length = sentinel;
       if (!parts.length) break;

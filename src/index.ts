@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { GLYPHS } from './tui/glyphs.js';
-import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { resolve, parse, join } from 'node:path';
 import { homedir } from 'node:os';
 import { stdout } from 'node:process';
+import { fileURLToPath } from 'node:url';
 import {
   loadConfig,
   resolveApiKey,
@@ -53,6 +54,14 @@ import { ensureVaultReady } from './auth/unlock.js';
 import { makeAgentTool, makeScheduleWakeupTool } from './tools/index.js';
 import { makeProjectJobsTool, makeProjectRoomTool, makeAcceptanceCheckTool } from './tools/projectJobs.js';
 import { makeCollaborationTool } from './agent/collaboration.js';
+import { makeConductorTool } from './agent/conductor.js';
+import { makeConductorDispatcher, type ConductorDispatcherDeps } from './agent/conductorDispatcher.js';
+import type {
+  BlackboxProductionProvisioningOptions,
+} from './security/blackbox/provisioning.js';
+import type { BlackboxProviderAccounting, BlackboxRuntimeOptions } from './security/blackbox/runtime.js';
+import type { OperatorCapabilityDelivery } from './security/blackbox/operatorCli.js';
+import { z } from 'zod';
 import type { Tool, ToolContext, ToolResult } from './tools/types.js';
 import type { RunShellData } from './tools/runShell.js';
 import { createMcpManager } from './mcp/manager.js';
@@ -143,7 +152,18 @@ import {
 // The version's single source of truth (package.json, or the build-injected env) lives in
 // ./version.js so non-index entry points (the ACP adapter) share it.
 const VERSION = readVersion();
-const automation = installAutomationOutput(process.argv.slice(2));
+// Exporting main enables host injection without CLI or automation side effects on import.
+// Bun's direct-execution marker preserves compiled binaries; realpath comparison supports
+// Node entry points and symlinked package bins.
+const directExecution = (import.meta as ImportMeta & { main?: boolean }).main === true || (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+const automation = directExecution ? installAutomationOutput(process.argv.slice(2)) : undefined;
 
 /** Sentinel raced against rl.question so an interactive REPL exits cleanly on EOF. */
 const CLOSED = Symbol('repl-closed');
@@ -1334,7 +1354,190 @@ async function runFromClaudeImport(workspaceRoot: string): Promise<void> {
   );
 }
 
-async function main(): Promise<void> {
+export type TerminalBlackboxProvisioningOptions =
+  Omit<BlackboxProductionProvisioningOptions, 'resolveProfile' | 'accounting'> & {
+    /** Accepted for host compatibility; trusted-global ModelProfileResolver always wins. */
+    resolveProfile?: BlackboxRuntimeOptions['resolveProfile'];
+    accounting?: BlackboxProviderAccounting;
+    /** Operator-owned prices; never the effective config's project-layerable priceTable. */
+    priceTable: ShadowConfig['priceTable'];
+  };
+
+export interface TerminalConductorHost {
+  /** Stable host boundary; the changing BlackboxRuntime API is deliberately not constructed here. */
+  blackbox?: ConductorDispatcherDeps['blackbox'];
+  /** Explicit operator-only production composition; never derived from model or project input. */
+  blackboxProvisioning?: TerminalBlackboxProvisioningOptions;
+  /** Operator-owned signed delivery authority; direct startup injects it at the raw boundary. */
+  blackboxDelivery?: OperatorCapabilityDelivery;
+  /** Operator-owned host resources. main calls this once on every return or startup failure. */
+  closeBlackbox?: () => void | Promise<void>;
+}
+
+// AgentLoop parses inputSchema before Tool.run. Keep every field raw (unknown), so this
+// descriptive model-facing schema cannot strip `version` or reject it before negotiation.
+const terminalConductorInputSchema = z.object({
+  version: z.unknown().optional().describe('Exact dispatch version: legacy-v1 or blackbox-v1; omitted means legacy-v1.'),
+  prompt: z.unknown().optional().describe('Legacy-v1 objective.'),
+  pool: z.unknown().optional(), roleProfiles: z.unknown().optional(), maxRounds: z.unknown().optional(),
+  expectedArtifacts: z.unknown().optional(), checks: z.unknown().optional(), deadlineSeconds: z.unknown().optional(),
+  maxTokens: z.unknown().optional(), maxCostUSD: z.unknown().optional(),
+  capability: z.unknown().optional().describe('Programmatic host-issued capability. Direct operator delivery rejects model-supplied capabilities and injects the active signed envelope.'),
+  task: z.unknown().optional().describe('Blackbox-v1 host-projected task.'),
+  comparatorIds: z.unknown().optional().describe('Blackbox-v1 host-selected comparator IDs.'),
+}).passthrough();
+
+const TERMINAL_BLACKBOX_ROLES = ['thinker', 'worker', 'verifier'] as const;
+
+/** Resolve and compose only operator-supplied authority after the host profile resolver exists. */
+export async function composeTerminalBlackboxProductionHost(input: {
+  options: TerminalBlackboxProvisioningOptions;
+  profiles: Pick<ModelProfileResolver, 'list' | 'resolve'>;
+  workspaceRoot: string;
+}): Promise<NonNullable<ConductorDispatcherDeps['blackbox']>> {
+  const configured = input.options;
+  const roleProfiles = configured?.roleProfiles as Record<string, unknown> | undefined;
+  const exactRoles = Object.keys(roleProfiles ?? {}).sort().join(',') ===
+    [...TERMINAL_BLACKBOX_ROLES].sort().join(',');
+  if (!configured || !configured.policyStore || typeof configured.policyStore.authorize !== 'function' ||
+      !configured.productionTrust || !exactRoles || TERMINAL_BLACKBOX_ROLES.some((role) =>
+        typeof roleProfiles?.[role] !== 'string' || !roleProfiles[role]) ||
+      typeof configured.provisionCredentials !== 'function' ||
+      !configured.priceTable || typeof configured.priceTable !== 'object' || Array.isArray(configured.priceTable) ||
+      (configured.resolveProfile !== undefined && typeof configured.resolveProfile !== 'function') ||
+      (configured.accounting !== undefined &&
+        (!configured.accounting || typeof configured.accounting.estimate !== 'function' ||
+          typeof configured.accounting.actual !== 'function'))) {
+    throw new Error('incomplete operator blackbox provisioning configuration; legacy-v1 was not substituted');
+  }
+  for (const role of TERMINAL_BLACKBOX_ROLES) {
+    const reference = configured.roleProfiles[role];
+    const matches = input.profiles.list().filter((profile) => profile.profile === reference);
+    if (matches.length !== 1) {
+      throw new Error(`blackbox ${role} requires exactly one enabled trusted-global preset named ${JSON.stringify(reference)}`);
+    }
+  }
+
+  const {
+    makeTerminalBlackboxProvisioningOptions,
+    makeBlackboxProductionHostHandler,
+  } = await import('./security/blackbox/provisioning.js');
+  const adapted = makeTerminalBlackboxProvisioningOptions({
+    policyStore: configured.policyStore,
+    productionTrust: configured.productionTrust,
+    roleProfiles: configured.roleProfiles,
+    // Never delegate hardened role resolution to a second, potentially project-layered authority.
+    resolveProfile: (reference) => input.profiles.resolve(reference),
+    priceTable: configured.priceTable,
+    provisionCredentials: configured.provisionCredentials,
+    ...(configured.providerWireBytes ? { providerWireBytes: configured.providerWireBytes } : {}),
+    ...(configured.registryPath ? { registryPath: configured.registryPath } : {}),
+    ...(configured.resourceDirectory ? { resourceDirectory: configured.resourceDirectory } : {}),
+    workspaceRoot: configured.workspaceRoot ?? input.workspaceRoot,
+  });
+  return makeBlackboxProductionHostHandler({
+    ...adapted,
+    ...configured,
+    resolveProfile: adapted.resolveProfile,
+    accounting: configured.accounting ?? adapted.accounting,
+    workspaceRoot: adapted.workspaceRoot,
+  });
+}
+
+/**
+ * Build the terminal's raw dispatcher at one fail-closed composition boundary.
+ * Trusted-global config/resolver creation is supplied by main and runs inside the guard.
+ */
+export async function composeTerminalConductorDispatcher(input: {
+  legacyConductor: ConductorDispatcherDeps['legacy'];
+  host: TerminalConductorHost;
+  workspaceRoot: string;
+  createBlackboxProfiles: () => Pick<ModelProfileResolver, 'list' | 'resolve'>;
+}): Promise<Tool<unknown, unknown>> {
+  const { host, legacyConductor } = input;
+  if (host.blackbox && host.blackboxProvisioning) {
+    throw new Error('Configure exactly one of blackbox or blackboxProvisioning; ambiguous hardened authority is refused.');
+  }
+  if (host.blackboxProvisioning) {
+    try {
+      host.blackbox = await composeTerminalBlackboxProductionHost({
+        options: host.blackboxProvisioning,
+        profiles: input.createBlackboxProfiles(),
+        workspaceRoot: input.workspaceRoot,
+      });
+    } catch {
+      // Missing operator config/dependencies disable only hardened dispatch. Do not throw
+      // adapter details into model-facing output and never substitute the legacy conductor.
+      host.blackbox = undefined;
+    }
+  }
+  const conductor = makeConductorDispatcher({
+    legacy: legacyConductor,
+    ...(host.blackbox ? { blackbox: host.blackbox } : {}),
+  });
+  conductor.inputSchema = terminalConductorInputSchema;
+  conductor.searchAliases = legacyConductor.searchAliases;
+  conductor.description = `${legacyConductor.description} Explicit blackbox-v1 requires a host handler and never falls back to legacy.`;
+  if (host.blackboxDelivery) {
+    const delivery = host.blackboxDelivery;
+    const dispatch = conductor.run.bind(conductor);
+    conductor.run = async (rawInput, ctx) => {
+      if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) &&
+          (rawInput as Record<string, unknown>).version === 'blackbox-v1') {
+        let delivered: ReturnType<OperatorCapabilityDelivery['deliver']>;
+        try {
+          delivered = delivery.deliver(rawInput);
+        } catch (error) {
+          return delivery.failure(error);
+        }
+        return dispatch(delivered, ctx);
+      }
+      // Versionless, explicit legacy-v1, and unknown-version negotiation remain byte-for-byte
+      // on the original dispatcher path. Only exact blackbox-v1 receives operator authority.
+      return dispatch(rawInput, ctx);
+    };
+  }
+  return conductor;
+}
+
+/** Preserve the original startup error while still attempting operator cleanup; cleanup errors fail a successful start. */
+export async function runWithTerminalBlackboxCleanup<T>(
+  host: Pick<TerminalConductorHost, 'closeBlackbox'>,
+  run: () => Promise<T>,
+): Promise<T> {
+  let result: T;
+  try {
+    result = await run();
+  } catch (error) {
+    try { await host.closeBlackbox?.(); } catch { /* preserve the startup failure */ }
+    throw error;
+  }
+  await host.closeBlackbox?.();
+  return result;
+}
+
+export async function main(hostOptions: TerminalConductorHost = {}): Promise<void> {
+  const host: TerminalConductorHost = { ...hostOptions };
+  const rawArgv = process.argv.slice(2);
+  const fastPath = rawArgv.length === 1 && ['--version', '-v', '--help', '-h'].includes(rawArgv[0]!);
+  // Only the real direct entry loads trusted-global authority. Imported/embed main() calls keep
+  // their explicit host options and have no config, command, or filesystem side effects.
+  if (directExecution && Object.keys(hostOptions).length === 0 && !fastPath && rawArgv[0] !== 'blackbox') {
+    const { loadDirectOperatorHost } = await import('./security/blackbox/operatorCli.js');
+    const operator = loadDirectOperatorHost({ globalDir: GLOBAL_DIR, cwd: process.cwd(), argv: rawArgv });
+    if (operator) {
+      host.blackboxProvisioning = operator.options;
+      host.blackboxDelivery = operator.delivery;
+      host.closeBlackbox = operator.close;
+    }
+  }
+  await runWithTerminalBlackboxCleanup(host, () => runTerminalMain(host));
+}
+
+async function runTerminalMain(host: TerminalConductorHost): Promise<void> {
+  if (host.blackbox && host.blackboxProvisioning) {
+    throw new Error('Configure exactly one of blackbox or blackboxProvisioning; ambiguous hardened authority is refused.');
+  }
   const rawArgv = process.argv.slice(2);
   // Fast-path bare --version / --help BEFORE touching ~/.shadow layout or dynamic config repair.
   if (rawArgv.length === 1 && (rawArgv[0] === '--version' || rawArgv[0] === '-v')) {
@@ -1345,9 +1548,14 @@ async function main(): Promise<void> {
     stdout.write(helpText() + '\n');
     return;
   }
-  const adminSubcommands = new Set<string>([...CLI_SUBCOMMANDS, 'plugins', 'harnesses'].filter((s) => s !== 'resume'));
+  const adminSubcommands = new Set<string>([...CLI_SUBCOMMANDS, 'plugins', 'harnesses', 'blackbox'].filter((s) => s !== 'resume'));
   if (automation && process.argv[2] && adminSubcommands.has(process.argv[2])) {
     throw new Error('machine output supports task/piped runs and resume, not administrative subcommands');
+  }
+  if (directExecution && rawArgv[0] === 'blackbox') {
+    const { runBlackboxOperatorCli } = await import('./security/blackbox/operatorCli.js');
+    process.exitCode = await runBlackboxOperatorCli({ globalDir: GLOBAL_DIR, argv: rawArgv.slice(1) });
+    return;
   }
   // A drafting process has no project bootstrap, preset repair or update chores.
   if (rawArgv[0] === 'acp' && rawArgv.includes('--flake')) {
@@ -2315,11 +2523,40 @@ async function main(): Promise<void> {
       ? { agentTool: gatedAgent }
       : { agentTool: gatedAgent, runCheck: (input, ctx) => acceptanceTool.run(input, ctx) },
   ));
+  // Fugu-style conductor: dynamic thinker/worker/verifier routing over the operator's configured
+  // model pool. Same gated agent wrapper and live check tool as collaborate; the pool roster is
+  // host facts (enabled profiles), never model-supplied endpoints.
+  const legacyConductor = makeConductorTool({
+    agentTool: gatedAgent,
+    listProfiles: () => profiles.list(),
+    ...(registry.isDenied('run_shell') ? {} : { runCheck: (input: { jobId: string; command: string; artifactId?: string }, ctx: Parameters<typeof acceptanceTool.run>[1]) => acceptanceTool.run(input, ctx) }),
+  });
+  const conductor = await composeTerminalConductorDispatcher({
+    legacyConductor,
+    host,
+    workspaceRoot,
+    // Hardened roles resolve only exact enabled presets and policy defaults from global/operator
+    // config. This callback runs inside the fail-closed composition guard, after main's ordinary
+    // ModelProfileResolver exists; project-layered models/prices/effort/budgets never become authority.
+    createBlackboxProfiles: () => {
+      const blackboxCfg = loadConfig(GLOBAL_DIR, overrides, flags.profile);
+      return new ModelProfileResolver({
+        cfg: { ...blackboxCfg, models: blackboxCfg.trustedGlobalModelPresets ?? [] },
+        current: () => ({ provider: activeAgentProvider, model: activeAgentModel }), offline,
+        baseContextPolicy: {
+          contextBudget: blackboxCfg.contextBudget,
+          triggerRatio: blackboxCfg.summarizeTriggerRatio,
+          keepLastTurns: blackboxCfg.keepLastTurns,
+        },
+        notice: (message) => bus.emit({ type: 'finding', severity: 'info', title: 'Model profile', body: message }),
+      });
+    },
+  });
+  registry.register(conductor);
   try {
     session.assertHarnessRuntimeReady();
   } catch (error) {
-    process.stderr.write(`Cannot load harness add-ons: ${(error as Error).message}\n`);
-    process.exit(1);
+    throw new Error(`Cannot load harness add-ons: ${(error as Error).message}`);
   }
 
   // Sub-agents and their budgets must use the WIRE model too — an `autoModel` entry's identity and
@@ -2778,11 +3015,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  process.stderr.write(`fatal: ${(err as Error).message}\n`);
-  if (automation) {
-    if (process.exitCode !== 130 && process.exitCode !== 143) automation.fail(err);
-    process.exit(automation.finish(Number(process.exitCode ?? 0)));
-  }
-  process.exit(process.exitCode === 130 || process.exitCode === 143 ? Number(process.exitCode) : 1);
-});
+if (directExecution) {
+  main().catch((err) => {
+    process.stderr.write(`fatal: ${(err as Error).message}\n`);
+    if (automation) {
+      if (process.exitCode !== 130 && process.exitCode !== 143) automation.fail(err);
+      process.exit(automation.finish(Number(process.exitCode ?? 0)));
+    }
+    process.exit(process.exitCode === 130 || process.exitCode === 143 ? Number(process.exitCode) : 1);
+  });
+}

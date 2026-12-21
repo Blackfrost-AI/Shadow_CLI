@@ -85,6 +85,7 @@ const HOST_SNAPSHOT = [
   'app.fireworks.ai', // catalog key-creation link, not fetched
   'auth.openai.com', // explicit native ChatGPT sign-in/refresh/revocation
   'bailian.console.aliyun.com', // catalog preset console link
+  'blackbox.invalid', // reserved RFC 2606 placeholder used only for fail-closed black-box errors; never fetched
   'build.nvidia.com', // catalog key-creation link, not fetched
   'chatgpt.com', // Codex OAuth client origin
   'cloud.cerebras.ai', // catalog key-creation link, not fetched
@@ -104,6 +105,7 @@ const HOST_SNAPSHOT = [
   'platform.deepseek.com', // catalog preset console link
   'platform.moonshot.ai', // catalog preset console link
   'platform.openai.com', // catalog preset console link
+  'policy.invalid', // reserved RFC 2606 placeholder for local policy normalization tests; never fetched
   'raw.githubusercontent.com', // update channel metadata
   'router.huggingface.co', // catalog preset (explicitly chosen provider)
   'storage.googleapis.com', // Blackfrost binary release bucket (signed manifest)

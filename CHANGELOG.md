@@ -7,6 +7,45 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [14.5.0] — 2026-12-21
+
+### Added
+
+- **Fugu-style multi-model conductor (`/conductor`, `src/agent/conductor.ts`, `src/agent/conductorDispatcher.ts`, `src/agent/blackboxConductor.ts`).** Bounded thinker → worker → verifier rounds over configured model presets, with transparent per-stage profile rosters, pool and role-profile constraints, iterative gap feedback, bounded rounds, worker failover for model/endpoint errors, and declared checks executed in an isolated checkout. Verifier verdicts remain opinions unless live check evidence verifies acceptance; the conductor is discoverable through `tool_search`.
+- **Fail-closed `blackbox-v1` conductor/security stack (`src/security/blackbox/`, `src/provider/telemetry.ts`, `src/web/blackboxHost.ts`, `src/app/teamTurn.ts`).** Host-bound policy, capabilities, identities, sealed credentials, signed evidence and claims, durable run/resource registries, atomic operation accounting, brokered HTTP/provider transport, replay/recovery, containment, operator CLI/composition, runtime enforcement, production trust anchoring, and web/ACP integration seams. Missing host configuration fails closed as `blackbox_unavailable` with no silent legacy fallback.
+
+### Changed
+
+- Provider transport accounts exact, partial, and unknown byte telemetry across adapters, with conservative unknown-byte quarantine and authenticated late-evidence invalidation rather than fabricated exact usage.
+- Added `tough-cookie` for isolated cookie-jar handling in the brokered HTTP path.
+
+### Fixed
+
+- Rollback and commit uncertainty close and reopen the SQLite connection before durable quarantine; idempotent replay authenticates the original request while preserving conservative stored actuals.
+
+## [14.0.0] — 2026-12-18
+
+### Added
+
+- Policy engine v2: ordered/tiered allow/ask/deny rules with commandPrefix, commandRegex, pathGlob, urlDomain, mcpName matchers, autonomy-mode and subagent scoping, and deny-without-matcher hiding a tool from the model schema.
+- Auto-review approver: a separate tool-less reviewer call with APPROVE/DENY/ASK verdicts and denial limits (3 consecutive, 10 in 50).
+- Hooks v3: non-blocking async hook execution (no more spawnSync freezing the TUI), process-group SIGKILL on timeout, and new lifecycle events (subagent_start, permission_request, post_tool_use_failure, pre_model_request, post_model_request).
+- MCP resources and prompts: list/read resources and list/get prompts as deferred tools with untrusted-content envelopes.
+- ACP: `authenticate` accepted as a no-op; client-supplied mcpServers and additionalDirectories validated and threaded into session creation.
+- Restored `/statusline` (custom footer command) and `/vim` (modal NORMAL/INSERT editing).
+- SemVer-aware update version comparison (pre-release ordering, build metadata ignored).
+- CI workflow; contract test asserting every arg-completion key resolves to a catalogued handler.
+- Eval runner `--artifact` mode (runs built dist/index.js) alongside `--src`.
+
+### Changed
+
+- Sandbox: Landlock restored on Linux alongside bubblewrap; macOS detonation profile is now deny-by-default; Windows doctor reports real confinement state instead of claiming ok.
+- /statusline and /vim handlers moved to src/app/statusVim.ts (keeps app.ts under its structural line budget).
+
+### Fixed
+
+- Docs drift: README version/links, docs/README, docs/TESTING, THREAT_MODEL header, eval README counts, --long-horizon in CLI flags, --provider help text.
+
 ## [12.1.0] — 2026-11-28
 
 ### Added

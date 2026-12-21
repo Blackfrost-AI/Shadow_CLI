@@ -1,7 +1,7 @@
 # Shadow — Threat Model
 
-**Status:** living document · v7.0.0 baseline (2026-08-16), with later 8.x amendments;
-the `9.0.0` local release build still needs a complete review. See the
+**Status:** living document · v7.0.0 baseline (2026-08-16), with later 8.x–14.x amendments;
+this document tracks the current `14.5.0` build. See the
 [current assessment](../RELEASE_ASSESSMENT_2026-09-27.md) for verified outstanding issues.
 
 The [v7 PDF](../archive/security/THREAT_MODEL-v7.pdf) is a historical export, not a current v9
@@ -331,9 +331,12 @@ safety property the web console already has.
 **Limits:** (a) the editor is a trusted local process — a trojaned editor could approve its own
 prompts, and Shadow has no way to distinguish it (§4.8 posture); (b) `user_question` is auto-answered
 with each question's first option (v0 editors have no question UI on this channel), so a model's
-clarifying question does not reach the human — the answers are recorded as a finding; (c) v0 is
-text-only and has no `session/load`, `set_mode`, or `set_model`, each of which returns a typed
-"not supported" error rather than silently no-op'ing.
+clarifying question does not reach the human — the answers are recorded as a finding.
+Prompts accept text only. `session/list` reads scoped metadata for an allowlisted project.
+`session/load` requires an exact session ID and validates the saved context using the CLI's
+existing session receipts before replay. The local ACP history index coordinates writers for
+each project and editor session. A continuation writes a fresh journal. The separate
+`--probe` mode permits settings discovery and rejects session history and execution.
 
 ### 3.13 Sub-agent fan-out — the `agent` tool
 The `agent` tool is registered in every session and classified risk `read`: at `auto-read` and
@@ -342,9 +345,14 @@ approval prompt** (only `manual` gates the launch). Fan-out is an amplification 
 beside the approval gate, bounded instead by: the session gate and CURRENT autonomy (a sub-agent
 never escalates — it inherits, so `auto-edit` still asks before its writes/exec); the global
 `subagentConcurrency` FIFO cap (default 4, max 16; nested fan-out is width-capped per parent);
-and, since v6.25, budget ceilings — a sub-agent inherits the parent's REMAINING ceilings at
-admission (zero remainder stops it before its first provider call) and its total spend rolls up
-to the delegation root on every exit path. Sub-agent contexts are fresh: they see the task prompt,
+and, since v6.25, budget ceilings — a sub-agent inherits the parent's REMAINING **operator**
+ceilings at admission (zero remainder stops it before its first provider call) and its total
+spend rolls up to the delegation root on every exit path. The automatic per-sub-agent wall-clock
+backstop (`subagentWallClockMinutes`, default 120) is a harness safety net, NOT an operator
+ceiling: it is enforced locally but never inherited, so a child admitted late in its parent's
+life keeps its own full window. Explicit `max_iterations` requests below the workable floor (10)
+are raised to it and the raise is disclosed in the tool result; the floor never widens a tighter
+parent cap or an operator-authored definition ceiling. Sub-agent contexts are fresh: they see the task prompt,
 not the parent's transcript — and they DO inherit the workspace jail, gate, and system-prompt
 policy glue.
 **Where their instructions come from:** sub-agent definitions load from `~/.shadow/agents`
@@ -557,6 +565,14 @@ ids/aliases/severity/fixed versions, size-capped. Through the broker (`shadowFet
 `origin: 'user'`, `src/tools/osvQuery.ts:130-138`): offline wall, SSRF re-validation, and append-only
 receipt all apply; dropped in `--offline`. User-initiated, never automatic, no manifest auto-upload.
 Listed by `doctor --privacy`.
+
+Black-box conductor integration review (2026-12-20): `blackbox.invalid` and `policy.invalid` are
+reserved RFC 2606 placeholder hostnames used only in fail-closed error results and pure URL/policy
+normalization. They are never fetched, resolved, or added as egress destinations; loopback staging
+uses operator-owned `127.0.0.1` servers. The black-box HTTP path uses the existing egress broker
+and operator-authenticated target policy. `doctor --privacy` reports actual configured egress, not
+these non-routable placeholders.
+
 **LOCAL/LAN (not internet egress):** local-model readiness probes — 127.0.0.1 for Shadow's own
 auto-serves, the operator-configured host (LAN/mDNS) when the user serves their own endpoint;
 journaled to the receipt as `local-probe`. Web console (127.0.0.1 bind, CSP

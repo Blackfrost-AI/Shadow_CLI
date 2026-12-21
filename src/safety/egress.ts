@@ -33,9 +33,16 @@
  */
 // The explicit package entry prevents Bun from substituting its built-in `undici` shim,
 // whose Agent does not implement the dispatcher/pinning contract used below.
-import { Agent, Dispatcher1Wrapper, fetch as undiciFetch, setGlobalDispatcher, type Dispatcher } from 'undici/index.js';
+import {
+  Agent,
+  Dispatcher1Wrapper,
+  buildConnector,
+  fetch as undiciFetch,
+  setGlobalDispatcher,
+  type Dispatcher,
+} from 'undici/index.js';
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { isIP, type Socket } from 'node:net';
 import { appendFile, mkdir, rename, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -435,6 +442,625 @@ function makePinnedLookup(ips: string[], validatedHost: string): (hostname: stri
   };
 }
 
+export type TransportTelemetryConfidence = 'http1-socket-exact' | 'http1-socket-partial' | 'unknown';
+
+export interface TransportTelemetryResult {
+  /**
+   * Exact only for complete + 'http1-socket-exact'. Partial values are dedicated-socket counter
+   * deltas/lower bounds for the whole operation (and can span redirect hops), never per-message
+   * estimates. Unknown/ambiguous attribution uses null.
+   */
+  requestBytes: number | null;
+  /** Same exact/partial/unknown semantics as requestBytes, for the raw inbound HTTP byte stream. */
+  responseBytes: number | null;
+  complete: boolean;
+  confidence: TransportTelemetryConfidence;
+  /** Why the result is not exact. Empty only for a fully measured direct HTTP/1.1 exchange. */
+  limitation: string;
+}
+
+/** Explicit fallback for consumers when no recorder was attached or telemetry is unavailable. */
+export function unknownTransportTelemetry(reason = 'no transport telemetry was attached'): TransportTelemetryResult {
+  return { requestBytes: null, responseBytes: null, complete: false, confidence: 'unknown', limitation: reason };
+}
+
+export interface TransportTelemetryRecorder {
+  /** Pass as ShadowFetchOptions.transportTelemetry. Use one recorder per shadowFetch call. */
+  readonly callback: (result: TransportTelemetryResult) => void;
+  /** Settles at the transport terminal state, which can be after shadowFetch returns its Response. */
+  readonly done: Promise<TransportTelemetryResult>;
+}
+
+/** Create an opt-in recorder. No socket, dispatcher, or diagnostics hook is installed by this call. */
+export function createTransportTelemetryRecorder(): TransportTelemetryRecorder {
+  let resolveDone!: (result: TransportTelemetryResult) => void;
+  let settled = false;
+  const done = new Promise<TransportTelemetryResult>((resolve) => {
+    resolveDone = resolve;
+  });
+  return {
+    done,
+    callback: (result) => {
+      if (settled) return;
+      settled = true;
+      resolveDone(result);
+    },
+  };
+}
+
+type TelemetryCallback = (result: TransportTelemetryResult) => void;
+type Connector = ReturnType<typeof buildConnector>;
+
+/**
+ * Incremental HTTP/1.1 message framer. It retains headers/chunk metadata, not response bodies.
+ * The parser is deliberately conservative: unsupported framing poisons exactness rather than
+ * turning a Fetch header/body estimate into a wire-byte claim.
+ */
+class Http1MessageFramer {
+  private buffer: Buffer = Buffer.alloc(0);
+  private mode: 'headers' | 'content' | 'chunk-size' | 'chunk-content' | 'chunk-crlf' | 'trailers' | 'complete' | 'invalid' =
+    'headers';
+  private remaining = 0;
+  private messageLength = 0;
+  private invalidReason: string | null = null;
+  totalBytes = 0;
+  method: string | null = null;
+  statusCode: number | null = null;
+
+  constructor(
+    private readonly response: boolean,
+    private readonly requestMethod: () => string,
+    private readonly onInvalid: (reason: string) => void,
+  ) {}
+
+  get complete(): boolean {
+    return this.mode === 'complete';
+  }
+
+  get exactMessageBytes(): number | null {
+    return this.complete && !this.invalidReason ? this.messageLength : null;
+  }
+
+  get limitation(): string | null {
+    return this.invalidReason;
+  }
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.totalBytes += chunk.length;
+    if (this.mode === 'complete') {
+      this.invalidate('bytes followed the framed HTTP/1.1 message');
+      return;
+    }
+    if (this.mode === 'invalid') return;
+    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    this.advance();
+  }
+
+  private consume(length: number): Buffer {
+    const out = this.buffer.subarray(0, length);
+    this.buffer = this.buffer.subarray(length);
+    this.messageLength += length;
+    return out;
+  }
+
+  private invalidate(reason: string): void {
+    if (this.invalidReason) return;
+    this.invalidReason = reason;
+    this.mode = 'invalid';
+    this.buffer = Buffer.alloc(0);
+    this.onInvalid(reason);
+  }
+
+  private advance(): void {
+    while (this.mode !== 'invalid' && this.mode !== 'complete') {
+      if (this.mode === 'headers') {
+        const end = this.buffer.indexOf('\r\n\r\n');
+        if (end < 0) {
+          if (this.buffer.length > 65_536) this.invalidate('HTTP/1.1 header block exceeded the telemetry bound');
+          return;
+        }
+        const head = this.consume(end + 4);
+        if (!this.parseHead(head)) return;
+        continue;
+      }
+      if (this.mode === 'content') {
+        if (this.buffer.length === 0) return;
+        const length = Math.min(this.remaining, this.buffer.length);
+        this.consume(length);
+        this.remaining -= length;
+        if (this.remaining === 0) this.mode = 'complete';
+        continue;
+      }
+      if (this.mode === 'chunk-size') {
+        const end = this.buffer.indexOf('\r\n');
+        if (end < 0) {
+          if (this.buffer.length > 8192) this.invalidate('HTTP/1.1 chunk-size line exceeded the telemetry bound');
+          return;
+        }
+        const line = this.consume(end + 2).toString('latin1', 0, end);
+        const sizeText = line.split(';', 1)[0]!.trim();
+        if (!/^[0-9A-Fa-f]+$/.test(sizeText)) {
+          this.invalidate('invalid HTTP/1.1 chunk size');
+          return;
+        }
+        const size = Number.parseInt(sizeText, 16);
+        if (!Number.isSafeInteger(size)) {
+          this.invalidate('HTTP/1.1 chunk size exceeded the safe integer range');
+          return;
+        }
+        if (size === 0) this.mode = 'trailers';
+        else {
+          this.remaining = size;
+          this.mode = 'chunk-content';
+        }
+        continue;
+      }
+      if (this.mode === 'chunk-content') {
+        if (this.buffer.length === 0) return;
+        const length = Math.min(this.remaining, this.buffer.length);
+        this.consume(length);
+        this.remaining -= length;
+        if (this.remaining === 0) this.mode = 'chunk-crlf';
+        continue;
+      }
+      if (this.mode === 'chunk-crlf') {
+        if (this.buffer.length < 2) return;
+        if (this.buffer[0] !== 13 || this.buffer[1] !== 10) {
+          this.invalidate('invalid HTTP/1.1 chunk-data terminator');
+          return;
+        }
+        this.consume(2);
+        this.mode = 'chunk-size';
+        continue;
+      }
+      if (this.mode === 'trailers') {
+        if (this.buffer.length >= 2 && this.buffer[0] === 13 && this.buffer[1] === 10) {
+          this.consume(2);
+          this.mode = 'complete';
+          continue;
+        }
+        const end = this.buffer.indexOf('\r\n\r\n');
+        if (end < 0) {
+          if (this.buffer.length > 65_536) this.invalidate('HTTP/1.1 trailers exceeded the telemetry bound');
+          return;
+        }
+        this.consume(end + 4);
+        this.mode = 'complete';
+      }
+    }
+    if (this.mode === 'complete' && this.buffer.length > 0) {
+      const extra = this.buffer.length;
+      this.totalBytes += 0; // totalBytes already includes every pushed byte.
+      this.buffer = Buffer.alloc(0);
+      this.invalidate(`bytes followed the framed HTTP/1.1 message (${extra} buffered)`);
+    }
+  }
+
+  private parseHead(head: Buffer): boolean {
+    const lines = head.toString('latin1').split('\r\n');
+    const first = lines.shift() ?? '';
+    const headers = new Map<string, string[]>();
+    for (const line of lines) {
+      if (!line) continue;
+      const colon = line.indexOf(':');
+      if (colon <= 0) {
+        this.invalidate('invalid HTTP/1.1 header line');
+        return false;
+      }
+      const name = line.slice(0, colon).trim().toLowerCase();
+      const value = line.slice(colon + 1).trim();
+      const values = headers.get(name) ?? [];
+      values.push(value);
+      headers.set(name, values);
+    }
+
+    let noBody = false;
+    if (this.response) {
+      const match = /^HTTP\/1\.1 (\d{3})(?:\s|$)/.exec(first);
+      if (!match) {
+        this.invalidate('response was not HTTP/1.1');
+        return false;
+      }
+      this.statusCode = Number(match[1]);
+      if (this.statusCode < 200) {
+        this.invalidate('informational responses make single-message attribution ambiguous');
+        return false;
+      }
+      noBody = this.requestMethod() === 'HEAD' || this.statusCode === 204 || this.statusCode === 304;
+    } else {
+      const match = /^([A-Za-z0-9!#$%&'*+.^_`|~-]+)\s+\S+\s+HTTP\/1\.1$/.exec(first);
+      if (!match) {
+        this.invalidate('request was not HTTP/1.1');
+        return false;
+      }
+      this.method = match[1]!;
+    }
+
+    const transferValues = headers.get('transfer-encoding') ?? [];
+    const lengthValues = headers.get('content-length') ?? [];
+    const transferEncoding = transferValues.join(',').trim().toLowerCase();
+    if (transferEncoding && transferEncoding !== 'chunked') {
+      this.invalidate(`unsupported HTTP/1.1 transfer encoding: ${transferEncoding}`);
+      return false;
+    }
+    if (transferEncoding && lengthValues.length > 0) {
+      this.invalidate('HTTP/1.1 message had both transfer-encoding and content-length');
+      return false;
+    }
+    let contentLength: number | null = null;
+    if (lengthValues.length > 0) {
+      const unique = [...new Set(lengthValues.flatMap((value) => value.split(',').map((v) => v.trim())))];
+      if (unique.length !== 1 || !/^\d+$/.test(unique[0]!)) {
+        this.invalidate('invalid or conflicting HTTP/1.1 content-length');
+        return false;
+      }
+      contentLength = Number(unique[0]);
+      if (!Number.isSafeInteger(contentLength)) {
+        this.invalidate('HTTP/1.1 content-length exceeded the safe integer range');
+        return false;
+      }
+    }
+
+    // Requests without framing, and responses to HEAD/204/304, end at the header block.
+    // A request content-length of zero is also header-only; a positive length is not.
+    noBody ||= !this.response && transferEncoding === '' && (contentLength === null || contentLength === 0);
+    if (noBody) {
+      this.mode = 'complete';
+    } else if (transferEncoding === 'chunked') {
+      this.mode = 'chunk-size';
+    } else if (contentLength !== null) {
+      this.remaining = contentLength;
+      this.mode = contentLength === 0 ? 'complete' : 'content';
+    } else if (this.response) {
+      this.invalidate('EOF-delimited response framing is not measured as exact');
+      return false;
+    } else {
+      this.mode = 'complete';
+    }
+    return true;
+  }
+}
+
+interface ObservedSocket {
+  socket: Socket;
+  request: Http1MessageFramer;
+  response: Http1MessageFramer;
+  initialRead: number;
+  initialWritten: number;
+}
+
+interface DispatchObservation {
+  method: string;
+  requestSent: boolean;
+  responseStarted: boolean;
+  responseEnded: boolean;
+  statusCode: number | null;
+  redirectPending: boolean;
+  abandoned: boolean;
+}
+
+/** Per-request state; no process-wide diagnostics subscriptions or socket prototype patches. */
+class TransportTelemetrySession {
+  private readonly sockets = new Set<ObservedSocket>();
+  private readonly limitations = new Set<string>();
+  private dispatchCount = 0;
+  private currentMethod = '';
+  private terminal = false;
+  private finalizeScheduled = false;
+  private forceFinalize = false;
+  private agent: EgressAgent | null = null;
+  redirectFollow = false;
+  unobserved = false;
+  private readonly onAbort: () => void;
+
+  constructor(
+    private readonly callback: TelemetryCallback,
+    signal: AbortSignal | null | undefined,
+    private aborted = false,
+  ) {
+    this.onAbort = () => {
+      this.aborted = true;
+      this.limitations.add('request or response body was aborted');
+      this.scheduleFinalize(true);
+    };
+    if (signal?.aborted) this.aborted = true;
+    else signal?.addEventListener('abort', this.onAbort, { once: true });
+    this.signal = signal;
+  }
+
+  private readonly signal: AbortSignal | null | undefined;
+
+  setAgent(agent: EgressAgent): void {
+    this.agent = agent;
+  }
+
+  unsupported(reason: string): void {
+    this.limitations.add(reason);
+  }
+
+  markUnobserved(reason: string): void {
+    this.unobserved = true;
+    this.limitations.add(reason);
+  }
+
+  connector(base: Connector): Connector {
+    return (options, callback) => {
+      base(options, (error, socket) => {
+        if (error || !socket) {
+          this.limitations.add(`socket connection failed: ${error?.message ?? 'no socket'}`);
+          callback(error ?? new Error('no socket'), null);
+          return;
+        }
+        if (options.protocol !== 'http:' || (socket as Socket & { alpnProtocol?: string }).alpnProtocol === 'h2') {
+          this.limitations.add('TLS, proxy, or HTTP/2 socket bytes were not measurable as cleartext HTTP/1.1');
+          callback(null, socket);
+          return;
+        }
+        const observed: ObservedSocket = {
+          socket,
+          initialRead: socket.bytesRead,
+          initialWritten: socket.bytesWritten,
+          request: null as unknown as Http1MessageFramer,
+          response: null as unknown as Http1MessageFramer,
+        };
+        observed.request = new Http1MessageFramer(false, () => this.currentMethod, (reason) =>
+          this.limitations.add(`request framing: ${reason}`),
+        );
+        observed.response = new Http1MessageFramer(true, () => this.currentMethod, (reason) =>
+          this.limitations.add(`response framing: ${reason}`),
+        );
+        this.sockets.add(observed);
+        if (this.sockets.size > 1) this.limitations.add('multiple sockets make byte attribution ambiguous');
+
+        const originalWrite = socket.write;
+        socket.write = function (this: Socket, chunk: unknown, ...args: unknown[]) {
+          const encoding = typeof args[0] === 'string' ? (args[0] as BufferEncoding) : undefined;
+          observed.request.push(telemetryBuffer(chunk, encoding));
+          return Reflect.apply(originalWrite, this, [chunk, ...args]) as boolean;
+        } as Socket['write'];
+        const originalPush = socket.push;
+        socket.push = ((chunk: unknown, ...args: unknown[]) => {
+          if (chunk === null) {
+            if (!observed.response.complete) this.limitations.add('socket EOF arrived before a complete framed response');
+          } else {
+            observed.response.push(telemetryBuffer(chunk, typeof args[0] === 'string' ? (args[0] as BufferEncoding) : undefined));
+          }
+          return Reflect.apply(originalPush, socket, [chunk, ...args]) as boolean;
+        }) as Socket['push'];
+        const originalUnshift = socket.unshift;
+        socket.unshift = ((chunk: unknown, ...args: unknown[]) => {
+          if (chunk !== null && telemetryBuffer(chunk).length > 0) {
+            this.limitations.add('socket unshift/parser pause makes raw-byte attribution ambiguous');
+          }
+          return Reflect.apply(originalUnshift, socket, [chunk, ...args]) as void;
+        }) as Socket['unshift'];
+        callback(null, socket);
+      });
+    };
+  }
+
+  dispatch(options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): Dispatcher.DispatchHandler {
+    this.dispatchCount++;
+    if (this.dispatchCount > 1) this.limitations.add('multiple dispatches/redirect hops make byte attribution ambiguous');
+    this.currentMethod = options.method;
+    if (options.method === 'CONNECT' || options.upgrade) {
+      this.limitations.add('CONNECT and upgraded transports are not measured as ordinary HTTP/1.1 messages');
+    }
+    const observation: DispatchObservation = {
+      method: options.method,
+      requestSent: false,
+      responseStarted: false,
+      responseEnded: false,
+      statusCode: null,
+      redirectPending: false,
+      abandoned: false,
+    };
+    const wrapped: Dispatcher.DispatchHandler = {
+      onRequestStart: (controller, context) => {
+        // Fetch body cancellation aborts its internal controller, not necessarily init.signal.
+        const originalAbort = controller.abort;
+        controller.abort = (reason: Error) => {
+          // Fetch aborts/dumps the first body internally when following a redirect. That is
+          // not caller cancellation; the next dispatch still needs this dedicated agent.
+          if (!observation.redirectPending) this.onAbort();
+          return originalAbort.call(controller, reason);
+        };
+        return handler.onRequestStart?.call(handler, controller, context);
+      },
+      onRequestUpgrade: (controller, statusCode, headers, socket) => {
+        this.limitations.add('upgraded response framing is not measured as an ordinary HTTP/1.1 message');
+        return handler.onRequestUpgrade?.call(handler, controller, statusCode, headers, socket);
+      },
+      onResponseStarted: () => handler.onResponseStarted?.call(handler),
+      onResponseStart: (controller, statusCode, headers, statusMessage) => {
+        observation.responseStarted = true;
+        observation.statusCode = statusCode;
+        if (statusCode < 200) this.limitations.add('informational responses are not included in exact telemetry');
+        if (statusCode >= 300 && statusCode < 400) {
+          this.limitations.add('redirect responses/hops are not measured as one exact exchange');
+        }
+        const location = Array.isArray(headers.location) ? headers.location[0] : headers.location;
+        observation.redirectPending =
+          this.redirectFollow &&
+          [301, 302, 303, 307, 308].includes(statusCode) &&
+          typeof location === 'string' &&
+          location.length > 0;
+        return handler.onResponseStart?.call(handler, controller, statusCode, headers, statusMessage);
+      },
+      onResponseData: (controller, chunk) => handler.onResponseData?.call(handler, controller, chunk),
+      onResponseEnd: (controller, trailers) => {
+        try {
+          const result = handler.onResponseEnd?.call(handler, controller, trailers);
+          observation.responseEnded = true;
+          this.scheduleFinalize();
+          return result;
+        } catch (error) {
+          this.limitations.add(`response handler failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.scheduleFinalize(true);
+          throw error;
+        }
+      },
+      onResponseError: (controller, error) => {
+        this.limitations.add(`response ended incompletely: ${error.message}`);
+        if (observation.redirectPending) {
+          // Fetch tears down a superseded redirect body internally. Retire only that hop;
+          // the next dispatch still needs this agent and must own finalization.
+          observation.abandoned = true;
+          // If hop two already ended, this retires the last pending blocker. If it is still
+          // pending, normal finalization remains blocked and cannot destroy the active agent.
+          this.scheduleFinalize();
+        } else {
+          this.scheduleFinalize(true);
+        }
+        return handler.onResponseError?.call(handler, controller, error);
+      },
+      onBodySent: (chunk) => handler.onBodySent?.call(handler, chunk),
+      onRequestSent: () => {
+        observation.requestSent = true;
+        return handler.onRequestSent?.call(handler);
+      },
+    };
+    // Keep the observation reachable for finalization without changing handler identity seen by fetch.
+    this.observations.add(observation);
+    return wrapped;
+  }
+
+  private readonly observations = new Set<DispatchObservation>();
+
+  transportReturned(): void {
+    if (this.terminal) return;
+    if (this.unobserved) {
+      this.finalize(true);
+      return;
+    }
+    if (this.dispatchCount === 0 || ![...this.observations].some((o) => o.responseStarted)) {
+      this.limitations.add('fetch returned without observable Undici dispatch/response events (stub or unsupported transport)');
+      this.finalize(true);
+      return;
+    }
+    const latest = [...this.observations].at(-1);
+    if (latest?.redirectPending && (latest.responseEnded || latest.abandoned)) {
+      this.limitations.add('redirect returned without an observable final dispatch');
+      this.finalize(true);
+    }
+  }
+
+  fail(error: unknown): void {
+    if (this.terminal) return;
+    this.limitations.add(`transport failed: ${error instanceof Error ? error.message : String(error)}`);
+    this.finalize(true);
+  }
+
+  private scheduleFinalize(force = false): void {
+    if (this.terminal) return;
+    this.forceFinalize ||= force;
+    if (this.finalizeScheduled) return;
+    this.finalizeScheduled = true;
+    setImmediate(() => {
+      this.finalizeScheduled = false;
+      this.finalize();
+    });
+  }
+
+  private finalize(force = false): void {
+    if (this.terminal) return;
+    const observation = [...this.observations].at(-1);
+    const pending = [...this.observations].some((o) => o.responseStarted && !o.responseEnded && !o.abandoned);
+    // Fetch resolves at onResponseStart. Only a terminal error/abort or parser onResponseEnd
+    // may settle the recorder; an earlier redirect hop must not settle a later pending hop.
+    if (!force && !this.forceFinalize && (pending || !observation?.responseEnded)) return;
+    if (!force && observation?.redirectPending) {
+      return; // fetch will dispatch another hop; the first onResponseEnd is not terminal.
+    }
+
+    this.terminal = true;
+    this.signal?.removeEventListener('abort', this.onAbort);
+    const observed = this.sockets.size === 1 ? [...this.sockets][0]! : null;
+    const requestCounter = observed ? observed.socket.bytesWritten - observed.initialWritten : null;
+    const responseCounter = observed ? observed.socket.bytesRead - observed.initialRead : null;
+    if (observed?.request.limitation) this.limitations.add(observed.request.limitation);
+    if (observed?.response.limitation) this.limitations.add(observed.response.limitation);
+
+    const exact =
+      !this.aborted &&
+      !this.unobserved &&
+      this.dispatchCount === 1 &&
+      this.sockets.size === 1 &&
+      observed !== null &&
+      observation?.method === observed.request.method &&
+      observation.requestSent &&
+      observation.responseEnded &&
+      observation.statusCode === observed.response.statusCode &&
+      observed.request.exactMessageBytes !== null &&
+      observed.response.exactMessageBytes !== null &&
+      requestCounter === observed.request.exactMessageBytes &&
+      responseCounter === observed.response.exactMessageBytes &&
+      observed.request.totalBytes === observed.request.exactMessageBytes &&
+      observed.response.totalBytes === observed.response.exactMessageBytes &&
+      this.limitations.size === 0;
+
+    const partial = !exact && observed !== null;
+    const result: TransportTelemetryResult = {
+      requestBytes: exact || partial ? requestCounter : null,
+      responseBytes: exact || partial ? responseCounter : null,
+      complete: exact,
+      confidence: exact ? 'http1-socket-exact' : partial ? 'http1-socket-partial' : 'unknown',
+      limitation: exact
+        ? ''
+        : [...this.limitations].join('; ') || 'transport terminal state did not prove complete HTTP/1.1 framing',
+    };
+    try {
+      this.callback(result);
+    } catch {
+      // Telemetry is observational and must never change fetch behavior.
+    } finally {
+      const agent = this.agent;
+      this.agent = null;
+      if (agent) {
+        telemetryAgents.delete(agent);
+        if (exact) void agent.close().catch(() => agent.destroy().catch(() => undefined));
+        else void agent.destroy().catch(() => undefined);
+      }
+    }
+  }
+}
+
+function telemetryBuffer(chunk: unknown, encoding?: BufferEncoding): Buffer {
+  if (typeof chunk === 'string') return Buffer.from(chunk, encoding);
+  if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  return Buffer.alloc(0);
+}
+
+const telemetryAgents = new Set<EgressAgent>();
+
+function createTelemetryAgent(
+  session: TransportTelemetrySession,
+  ips: string[],
+  validatedHost: string,
+  timeoutsMs?: { body: number; headers: number },
+): EgressAgent {
+  const base = buildConnector({
+    allowH2: false,
+    ...(ips.length > 0
+      ? { lookup: makePinnedLookup(ips, validatedHost) as never }
+      : {}),
+  });
+  const agent = new EgressAgent({
+    connect: session.connector(base),
+    allowH2: false,
+    connections: 1,
+    pipelining: 1,
+    transportTelemetry: session,
+    ...(timeoutsMs ? { timeoutsMs } : {}),
+  });
+  session.setAgent(agent);
+  telemetryAgents.add(agent);
+  return agent;
+}
+
 export interface EgressAgentOptions {
   /** Pin every connection to this validated IP set. */
   pinTo?: string[];
@@ -450,6 +1076,12 @@ export interface EgressAgentOptions {
    * where undici's default IS the backstop for callers with no bound of their own.
    */
   timeoutsMs?: { body: number; headers: number };
+  /** Internal opt-in telemetry transport configuration. */
+  connect?: Connector;
+  allowH2?: boolean;
+  connections?: number;
+  pipelining?: number;
+  transportTelemetry?: TransportTelemetrySession;
 }
 
 /**
@@ -465,9 +1097,14 @@ export class EgressAgent extends Agent {
 
   constructor(private readonly egressOpts: EgressAgentOptions = {}) {
     super({
-      ...(egressOpts.pinTo && egressOpts.pinTo.length
-        ? { connect: { lookup: makePinnedLookup(egressOpts.pinTo, egressOpts.validatedHost ?? '') as never } }
-        : {}),
+      ...(egressOpts.connect
+        ? { connect: egressOpts.connect }
+        : egressOpts.pinTo && egressOpts.pinTo.length
+          ? { connect: { lookup: makePinnedLookup(egressOpts.pinTo, egressOpts.validatedHost ?? '') as never } }
+          : {}),
+      ...(egressOpts.allowH2 !== undefined ? { allowH2: egressOpts.allowH2 } : {}),
+      ...(egressOpts.connections !== undefined ? { connections: egressOpts.connections } : {}),
+      ...(egressOpts.pipelining !== undefined ? { pipelining: egressOpts.pipelining } : {}),
       ...(egressOpts.timeoutsMs
         ? { bodyTimeout: egressOpts.timeoutsMs.body, headersTimeout: egressOpts.timeoutsMs.headers }
         : {}),
@@ -502,7 +1139,7 @@ export class EgressAgent extends Agent {
     if (this.egressOpts.primary && host) {
       recordEgress(host, 'dispatch', 'allowed');
     }
-    return super.dispatch(opts, handler);
+    return super.dispatch(opts, this.egressOpts.transportTelemetry?.dispatch(opts, handler) ?? handler);
   }
 }
 
@@ -520,6 +1157,8 @@ function hostFromOrigin(origin: string | undefined): string {
  * Production agents live for the lifetime of the process by design.
  */
 export async function closeAgentsForTests(): Promise<void> {
+  await Promise.all([...telemetryAgents].map((a) => a.destroy().catch(() => undefined)));
+  telemetryAgents.clear();
   await Promise.all([...agentCache.values()].map((a) => a.close()));
   agentCache.clear();
   await Promise.all([...streamAgentCache.values()].map((a) => a.close()));
@@ -621,6 +1260,7 @@ function streamingAgent(ips: string[], validatedHost: string): EgressAgent {
  * and honors the dispatcher (this is how web_fetch survived the binary historically).
  */
 const isBunRuntime = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
+const initialNodeFetch = globalThis.fetch;
 const transport: (input: string, init?: RequestInit) => Promise<Response> = isBunRuntime
   ? (u, i) => undiciFetch(u, i as never) as unknown as Promise<Response>
   : (u, i) => fetch(u, i);
@@ -759,6 +1399,12 @@ export interface ShadowFetchOptions {
    * names the knob to raise) instead of undici's fixed 300 s default firing first with `terminated`.
    */
   streaming?: boolean;
+  /**
+   * Opt-in host transport measurement. Await recorder.done after consuming/cancelling the body.
+   * Only complete + 'http1-socket-exact' results are exact; partial counts are operation-level
+   * socket lower bounds, not per-message totals. Unknown/ambiguous attribution is null.
+   */
+  transportTelemetry?: TransportTelemetryRecorder;
 }
 
 /**
@@ -766,6 +1412,28 @@ export interface ShadowFetchOptions {
  * Response — plus offline enforcement, SSRF policy, DNS pinning, and the egress receipt.
  */
 export async function shadowFetch(url: string, init?: RequestInit, opts?: ShadowFetchOptions): Promise<Response> {
+  const telemetry = opts?.transportTelemetry
+    ? new TransportTelemetrySession(opts.transportTelemetry.callback, init?.signal)
+    : null;
+  if (telemetry && !isBunRuntime && globalThis.fetch !== initialNodeFetch) {
+    telemetry.markUnobserved('global fetch was replaced; stub/wrapper byte framing is not observable');
+  }
+  try {
+    const response = await shadowFetchBroker(url, init, opts, telemetry);
+    telemetry?.transportReturned();
+    return response;
+  } catch (error) {
+    telemetry?.fail(error);
+    throw error;
+  }
+}
+
+async function shadowFetchBroker(
+  url: string,
+  init: RequestInit | undefined,
+  opts: ShadowFetchOptions | undefined,
+  telemetry: TransportTelemetrySession | null,
+): Promise<Response> {
   const purpose: EgressPurpose = opts?.purpose ?? 'dispatch';
   let parsed: URL;
   try {
@@ -774,6 +1442,13 @@ export async function shadowFetch(url: string, init?: RequestInit, opts?: Shadow
     throw new Error(`egress: invalid URL: ${url}`);
   }
   const host = hostKey(parsed.hostname);
+  if (telemetry && (isBunRuntime || parsed.protocol !== 'http:')) {
+    telemetry.unsupported(
+      isBunRuntime
+        ? 'Bun telemetry is unknown; native/global fetch byte framing is not observed'
+        : `${parsed.protocol} TLS/proxy wire bytes are encrypted or otherwise not observable by the cleartext HTTP/1.1 framer`,
+    );
+  }
 
   // 1. Offline wall — readable error now; the dispatcher / fetch-wall re-checks below
   //    shadowFetch for code that bypasses it.
@@ -873,11 +1548,20 @@ export async function shadowFetch(url: string, init?: RequestInit, opts?: Shadow
   }
 
   recordEgress(host, purpose, 'allowed', q === 'flag' ? 'quarantine' : undefined);
-  const dispatcher: Agent = opts?.streaming
-    ? streamingAgent(ips ?? [], host)
-    : ips && ips.length > 0
-      ? pinnedAgent(ips, host)
-      : unpinnedAgent;
+  if (telemetry) telemetry.redirectFollow = effectiveInit.redirect === undefined || effectiveInit.redirect === 'follow';
+  const dispatcher: Agent =
+    telemetry && parsed.protocol === 'http:' && !isBunRuntime && !telemetry.unobserved
+      ? createTelemetryAgent(
+          telemetry,
+          ips ?? [],
+          host,
+          opts?.streaming ? { body: STREAM_AGENT_TIMEOUT_MS, headers: STREAM_AGENT_TIMEOUT_MS } : undefined,
+        )
+      : opts?.streaming
+        ? streamingAgent(ips ?? [], host)
+        : ips && ips.length > 0
+          ? pinnedAgent(ips, host)
+          : unpinnedAgent;
   // `dispatcher` is undici's init option; the DOM-flavored RequestInit type doesn't know it.
   return transport(url, { ...effectiveInit, dispatcher } as unknown as RequestInit);
 }

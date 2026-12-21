@@ -69,6 +69,7 @@ export const TERMINAL_COMMANDS: readonly TerminalCommand[] = [
   { name: '/room', desc: 'Read and write local project messages, replies, and unread history', renderers: pi('room') },
   { name: '/consult', desc: 'Consult a model profile and continue a read-only review', renderers: pi('consult') },
   { name: '/team', desc: 'Run a bounded collaboration preset with persistent jobs and evidence', renderers: pi('team') },
+  { name: '/conductor', desc: 'Versioned conductor: legacy model-pool rounds or explicit host-handled blackbox-v1', renderers: pi('conductor') },
   { name: '/skills', desc: 'List discovered repository skills', renderers: pi('skills') },
   { name: '/learn', desc: 'Draft an evidence-backed reusable skill from this session', renderers: pi('learn') },
   { name: '/workflows', desc: 'Preview and run local workflows', renderers: pi('workflows') },

@@ -1,8 +1,8 @@
 # Collaboration and recoverable work
 
-Shadow 10.0.3 connects planning, delegated work, code review and session recovery. These interactive
+Shadow connects planning, delegated work, code review and session recovery. These interactive
 workflows use Snowfall, the default terminal, with its thick banner, full-width conversation,
-separate thinking blocks and pinned composer. See the [user guide](../USER_GUIDE.md) for setup.
+separate thinking blocks and pinned composer. See the [user guide](USER_GUIDE.md) for setup.
 
 Jobs, rooms, usage observations and progress records are stored locally. Shadow adds no analytics,
 crash uploads, install identifiers or hosted coordination service. Prompts and selected context
@@ -66,6 +66,32 @@ The dollar ceiling is optional; parent ceilings still apply. A dollar-limited ru
 unpriced profile. Unknown provider usage remains **unknown**; provider-reported usage is needed
 for accurate token/cost metering, and estimates are not billed spend. Stage and time ceilings
 remain active. Budget exhaustion does not purchase a hidden synthesis call.
+
+## Multi-model conductor (Fugu-style)
+
+`/conductor` runs the same bounded machinery with dynamic role routing, inspired by
+[Sakana Fugu](https://sakana.ai/fugu/): a **thinker** proposes the next worker task and may pick
+the pool profile best suited to it, a **worker** executes it with cited evidence, and an
+independent **verifier** (preferably a different profile) judges the round. Unsatisfied rounds
+feed their gaps into the next round, up to `maxRounds` (default 2, max 4). Unlike Fugu, routing
+is fully transparent: every stage records its profile/provider/model in the result roster and
+in `/jobs`, and the pool is always your own configured presets — never provider-side endpoints
+you did not configure.
+
+```text
+/conductor Audit the session-token refresh path for auth bypasses, citing file:line
+/conductor --json {"prompt":"Hunt IDOR bugs in the project API handlers","pool":["Local reviewer","Remote reviewer"],"checks":["npm test"],"maxRounds":3,"maxCostUSD":3}
+```
+
+`pool` restricts routing to the listed preset labels (omit it to use all enabled presets);
+`roleProfiles` pins thinker/worker/verifier to specific pool members. An unknown label fails
+before any spend. Worker launch failures caused by a model/endpoint (`profile_failed`,
+`unknown_model_price`) fail over to the next untried pool profile at most twice; operator
+denials are never rerouted. Declared `checks` run against retained worker output in an isolated
+checkout, exactly like `/team`. A verifier verdict is an opinion: without live check evidence
+the run's acceptance stays `unverified`, and a satisfied verdict with failed checks stays
+`partial`. The model discovers the same tool as `conductor` via `tool_search` ("fugu",
+"orchestrate", "auth bug hunting").
 
 ## Jobs, evidence and recovery
 

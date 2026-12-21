@@ -103,6 +103,7 @@ export function makeTurnRunner(
     // resolveJail throws when the path is no longer allowlisted; that propagates into
     // registry.drive()'s catch, which marks the session errored and emits a terminal frame.
     session.jail = resolve(session.displayPath);
+    session.jail = effectiveTurnJail(session, resolve);
 
     // Record the user's turn on the shared context and the wire (the browser echoes it).
     agent.context.append({ role: 'user', content: [{ type: 'text', text: prompt }] });
@@ -122,8 +123,21 @@ export function makeCompactionRunner(
   return async (session: WebSession) => {
     if (!session.agent) throw new Error('compact called before the session was built');
     session.jail = resolve(session.displayPath);
+    session.jail = effectiveTurnJail(session, resolve);
     const deps = buildTurnDeps(session, gateFor?.(session));
     await new AgentLoop(deps, session.autonomy()).compactNow();
+  };
+}
+
+/** Use the same base-jail + ACP-extra-root set at factory build and every actual tool call. */
+function effectiveTurnJail(
+  session: WebSession,
+  resolve: (root: string) => JailCapability,
+): JailCapability {
+  const jail = resolve(session.displayPath);
+  return {
+    workspaceRoot: jail.workspaceRoot,
+    additionalRoots: [...jail.additionalRoots, ...(session.additionalDirectories ?? [])],
   };
 }
 

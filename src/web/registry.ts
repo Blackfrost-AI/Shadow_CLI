@@ -10,6 +10,7 @@ import { stripAnsi } from '../util/lc.js';
 import { createSessionStream, type SessionStream } from './sessionStream.js';
 import { runLock } from './runLock.js';
 import { WorkCenter } from '../app/workCenter.js';
+import type { BlackboxHostHandle } from './blackboxHost.js';
 
 /**
  * The session registry: a Map<id, WebSession>, each with its own EventBus + SSE stream, a
@@ -138,6 +139,8 @@ export interface WebSession {
   /** Unsubscribes the sessionAgent bus→sessionLog wiring; called by close() so a closed session
    *  cannot write another event (and the built agent is not pinned alive by the closure). */
   detachLog?: () => void;
+  /** Optional hardened host owned by this session; absent means blackbox-v1 is unavailable. */
+  readonly blackboxHost?: BlackboxHostHandle;
 
   close(): Promise<void>;
 }
@@ -145,6 +148,11 @@ export interface WebSession {
 /** Internal shape: the reserved session's interrupt reaches an abort controller it does not own. */
 interface WebSessionInternal extends WebSession {
   getAbort?: () => AbortController | null;
+  /** Owned only after the lazy-build handoff; never exposed as model/API authority. */
+  blackboxHost?: BlackboxHostHandle;
+  closeRequested?: boolean;
+  closePromise?: Promise<void>;
+  driveDone?: Promise<void>;
   /** Only for browser-created sessions (create()) — swaps the mutable autonomy the getter reads. */
   setAutonomy?: (level: AutonomyLevel) => void;
   setModel?: (model: string) => void;
@@ -184,6 +192,7 @@ export type AgentBuilder = (s: WebSession) => Promise<{
   agent: AgentSession;
   mcp: McpHandle[];
   jail: JailCapability;
+  blackboxHost?: BlackboxHostHandle;
 }>;
 
 /** Injected likewise: assembles LoopDeps from a built session and runs one turn. */
@@ -233,6 +242,9 @@ export function createSessionRegistry(deps: {
   builder: AgentBuilder;
   runTurn: TurnRunner;
   runCompaction?: CompactionRunner;
+  /** Opt-in quiescent close for managed hardened hosts. Legacy registry users retain
+   * their original close timing; production web/ACP composition enables this explicitly. */
+  drainOnClose?: boolean;
 }): SessionRegistry {
   const sessions = new Map<string, WebSessionInternal>();
   let nextClientId = 1;
@@ -323,8 +335,16 @@ export function createSessionRegistry(deps: {
       readTracker: createReadTracker(),
       pendingApprovals: new Map<string, PendingApproval>(),
       getAbort: init.getAbort,
-      async close(): Promise<void> {
+      close(): Promise<void> {
+        if (this.closePromise) return this.closePromise;
+        this.closeRequested = true;
         this.status = 'closed';
+        this.abort?.abort();
+        this.closePromise = (async () => {
+        const building = this.building;
+        const driveDone = this.driveDone;
+        const blackboxHost = this.blackboxHost;
+        this.blackboxHost = undefined;
         this.bus.emit({ type: 'cancel_subagent', taskId: '*' });
         this.bus.emit({ type: 'session_closed' });
         if (goneTimer) {
@@ -342,11 +362,24 @@ export function createSessionRegistry(deps: {
             /* the gate emits its own resolved frame; never block teardown */
           }
         }
-        this.detachLog?.();
+        const initialDetachLog = this.detachLog;
         this.detachLog = undefined;
+        initialDetachLog?.();
         runLock.releaseFor(this.id); // idempotent; drops this session's grant + de-queues its waiters
-        this.abort?.abort();
         this.stream.close();
+        const hostClosing = blackboxHost
+          ? (async () => { try { await blackboxHost.close(); } catch { /* best-effort */ } })()
+          : Promise.resolve();
+        // Close means quiescent, not merely abort-requested. Late builds dispose themselves at
+        // handoff; active managed hosts drain admitted handlers before releasing factory resources.
+        await Promise.allSettled([
+          ...(deps.drainOnClose ? [building ?? Promise.resolve(), driveDone ?? Promise.resolve()] : []),
+          hostClosing,
+        ]);
+        // The first detach above is intentionally the only detach for this close.
+        // Do not read the property again after assigning undefined: TypeScript
+        // correctly narrows it to `undefined`, making a second call unreachable.
+
         for (const c of this.mcpClients) {
           try {
             c.stop();
@@ -358,8 +391,11 @@ export function createSessionRegistry(deps: {
         this.agent?.bg.killAll();
         this.workCenter.unsubscribe();
         this.agent?.wakeup.clear();
+        try { this.agent?.sessionLog.close(); } catch { /* best-effort */ }
         this.agent = null;
         this.jail = null;
+        })();
+        return this.closePromise;
       },
     };
     return s;
@@ -373,12 +409,20 @@ export function createSessionRegistry(deps: {
     s.bus.emit({ type: 'stop', reason: 'interrupted', finalAnswer: '' });
   };
 
-  const disposeBuilt = (built: { agent: AgentSession; mcp: McpHandle[] }): void => {
+  const disposeBuilt = async (built: {
+    agent: AgentSession;
+    mcp: McpHandle[];
+    blackboxHost?: BlackboxHostHandle;
+  }): Promise<void> => {
+    if (built.blackboxHost) {
+      try { await built.blackboxHost.close(); } catch { /* best-effort */ }
+    }
     for (const c of built.mcp) {
       try { c.stop(); } catch { /* best-effort */ }
     }
     try { built.agent.bg.killAll(); } catch { /* best-effort */ }
     try { built.agent.wakeup.clear(); } catch { /* best-effort */ }
+    try { built.agent.sessionLog.close(); } catch { /* best-effort */ }
   };
 
   async function drive(
@@ -387,6 +431,10 @@ export function createSessionRegistry(deps: {
     missionGoal?: string,
     compactOnly = false,
   ): Promise<void> {
+    if (s.closeRequested) return;
+    let markDriveDone!: () => void;
+    const driveDone = new Promise<void>((resolve) => { markDriveDone = resolve; });
+    s.driveDone = driveDone;
     // E3a — interruptible from the FIRST tick, including the build.
     //
     // The controller used to be created AFTER `await s.building`, so during 'initializing' —
@@ -401,16 +449,20 @@ export function createSessionRegistry(deps: {
           s.status = 'initializing';
           s.building = deps
             .builder(s)
-            .then((built) => {
+            .then(async (built) => {
               // close() may win while the lazy build is awaiting credentials, MCP, or a local
               // model. A closed session can never own the result: dispose it at the handoff.
-              if (s.status === 'closed') {
-                disposeBuilt(built);
+              if (s.closeRequested || s.status === 'closed') {
+                s.detachLog?.();
+                s.detachLog = undefined;
+                s.workCenter.unsubscribe();
+                await disposeBuilt(built);
                 return built.agent;
               }
               s.agent = built.agent;
               s.mcpClients = built.mcp;
               s.jail = built.jail;
+              s.blackboxHost = built.blackboxHost;
               return built.agent;
             })
             .catch((err: unknown) => {
@@ -420,11 +472,10 @@ export function createSessionRegistry(deps: {
         }
         await s.building;
       }
-      if (s.status === 'closed') return;
+      if (s.closeRequested || s.status === 'closed') return;
       // Interrupted DURING the build: stop here rather than running the turn the user cancelled.
       if (s.abort.signal.aborted) {
-        s.status = 'idle';
-        emitInterrupted(s);
+        if (!s.closeRequested) { s.status = 'idle'; emitInterrupted(s); }
         return;
       }
       // /goal mission: begin BEFORE runTurn builds LoopDeps so the mission block and plan-mode
@@ -447,33 +498,38 @@ export function createSessionRegistry(deps: {
       try {
         release = await runLock.acquire(s.id, { signal: s.abort.signal });
       } catch {
-        s.status = 'idle'; // interrupted while queued
+        if (!s.closeRequested) s.status = 'idle'; // interrupted while queued
         // E3b — the browser set an optimistic running state on send, and clears it ONLY on a
         // `stop` frame. Returning silently here left the textarea disabled and the Interrupt
         // button visible until the view was re-mounted.
-        emitInterrupted(s);
+        if (!s.closeRequested) emitInterrupted(s);
         return;
       }
+      if (s.closeRequested) { release(); return; }
       try {
-        s.status = 'running';
+        if (!s.closeRequested) s.status = 'running';
         if (compactOnly) {
           if (!deps.runCompaction) throw new Error('compaction is unavailable');
           await deps.runCompaction(s);
         } else {
           await deps.runTurn(s, prompt);
         }
-        s.status = 'idle';
+        if (!s.closeRequested) s.status = 'idle';
       } finally {
         // Release ONLY here, in the finally around the turn — never off a `stop` event (a
         // sub-agent reuses the parent bus, so its stop is byte-identical). Idempotent.
         release();
       }
     } catch (err) {
-      s.status = 'error';
-      s.lastError = scrub(err instanceof Error ? err.message : String(err));
-      emitTerminalError(s, s.lastError);
+      if (!s.closeRequested) {
+        s.status = 'error';
+        s.lastError = scrub(err instanceof Error ? err.message : String(err));
+        emitTerminalError(s, s.lastError);
+      }
     } finally {
       s.abort = null;
+      markDriveDone();
+      if (s.driveDone === driveDone) s.driveDone = undefined;
     }
   }
 
@@ -564,7 +620,7 @@ export function createSessionRegistry(deps: {
       const s = sessions.get(id);
       if (!s) return { ok: false, code: 404, reason: 'unknown session' };
       if (!s.canPrompt) return { ok: false, code: 409, reason: 'session_is_mirror' };
-      if (s.status === 'closed') return { ok: false, code: 409, reason: 'closed' };
+      if (s.closeRequested || s.status === 'closed') return { ok: false, code: 409, reason: 'closed' };
       // One turn per session: a build/turn already in flight is busy. Cross-session serialization
       // is the run-lock's job (C5). status 'error'/'idle' may (re)start.
       if (s.status === 'initializing' || s.status === 'queued' || s.status === 'running') {
@@ -578,7 +634,7 @@ export function createSessionRegistry(deps: {
       const s = sessions.get(id);
       if (!s) return { ok: false, code: 404, reason: 'unknown session' };
       if (!s.canPrompt) return { ok: false, code: 409, reason: 'session_is_mirror' };
-      if (s.status === 'closed') return { ok: false, code: 409, reason: 'closed' };
+      if (s.closeRequested || s.status === 'closed') return { ok: false, code: 409, reason: 'closed' };
       if (!deps.runCompaction) return { ok: false, code: 503, reason: 'compaction_unavailable' };
       if (s.status === 'initializing' || s.status === 'queued' || s.status === 'running') {
         return { ok: false, code: 409, reason: 'busy' };

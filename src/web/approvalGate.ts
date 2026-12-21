@@ -2,6 +2,7 @@ import { settleWithAbort } from '../agent/approval.js';
 import type { ApprovalDecision, ApprovalGate, ApprovalRequest } from '../agent/approval.js';
 import { redactString } from '../util/redact.js';
 import type { WebSession } from './registry.js';
+import { BLACKBOX_HOST_TOOL, blackboxHostInputSchema } from './blackboxHost.js';
 
 /**
  * The browser's approval gate — the same bridge AcpPermissionGate builds to an editor, pointed at
@@ -67,6 +68,10 @@ export class WebApprovalGate implements ApprovalGate {
   }
 
   private async decide(req: ApprovalRequest): Promise<ApprovalDecision> {
+    // Strict blackbox authority-shaped input is rejected before any browser event/persistence.
+    if (req.call.name === BLACKBOX_HOST_TOOL && !blackboxHostInputSchema.safeParse(req.call.input).success) {
+      return 'deny';
+    }
     // Mode transitions are non-destructive state changes; every CALL that follows still gates here.
     if (req.kind === 'plan_enter' || req.kind === 'plan_exit') return 'approve';
 

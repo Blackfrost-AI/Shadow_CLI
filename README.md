@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v14.0.0-7fb4d8?style=flat-square" alt="Release v14.0.0"></a>
+  <a href="https://github.com/Blackfrost-AI/Shadow_CLI/releases"><img src="https://img.shields.io/badge/release-v14.5.0-7fb4d8?style=flat-square" alt="Release v14.5.0"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A522.19.0-3c873a?style=flat-square" alt="Node ≥ 22.19.0">
   <img src="https://img.shields.io/badge/telemetry-zero-2ea043?style=flat-square" alt="Zero telemetry">
   <img src="https://img.shields.io/badge/providers-any-8b949e?style=flat-square" alt="Provider-neutral">
@@ -12,7 +12,7 @@
 
 # Shadow CLI
 
-Current build: **`v14.0.0`** — universal harness trust-boundary and parity build: policy engine v2 (ordered/tiered allow-ask-deny with commandPrefix/commandRegex/pathGlob/urlDomain/mcpName matchers and deny-hides-tool), auto-review approver with denial limits, non-blocking async hooks with new lifecycle events, MCP resources/prompts, ACP authenticate and client mcpServers/additionalDirectories, restored /statusline and /vim, Landlock restored and macOS deny-by-default detonation, semver-aware update check, CI workflow, eval --artifact mode. Local-first and zero-telemetry throughout; the only network paths are brokered, receipted, and policy-gated.
+Current build: **`v14.5.0`** — Fugu-style multi-model `/conductor` (bounded thinker → worker → verifier rounds with transparent profile routing and declared-check acceptance) plus the fail-closed `blackbox-v1` security stack: host-bound policy and capabilities, signed evidence and claims, sealed credential custody, durable resource accounting and brokered HTTP/provider transport with conservative byte telemetry, replay/recovery, containment, operator CLI/composition, and web/ACP integration seams. Local-first and zero-telemetry throughout; the only network paths are brokered, receipted, and policy-gated.
 
 Shadow is a local-first, provider-neutral security engineering agent. Its built-in Security
 foundation covers investigation, hardening, incident response, defensive automation, secure coding,
@@ -24,25 +24,20 @@ receipts stay under your control. Shadow requires no Shadow account and includes
 to the endpoint *you* configure; every network request is brokered, receipted, and can be switched
 off entirely with `--offline`. Nothing phones home.
 
-## What's new in v14.0.0
+## What's new in v14.5.0
 
-- **`secrets_scan` — masked credential sweep.** Finds hardcoded API keys, tokens, private keys,
-  and passwords across the workspace. Output is masked only (`file:line` + rule id + masked
-  preview); raw secret material never enters context. `.gitignore`-aware, no writes, no network.
-- **`osv_query` — known-vulnerability lookup.** Checks a package version against published
-  CVE/GHSA advisories via the fixed OSV.dev endpoint. Sends **package identity only** (never
-  workspace contents), brokered with the offline wall + receipts. User-initiated, never automatic.
-- **`sast_scan` — privacy-first static analysis.** A semgrep bridge with telemetry forced off,
-  local rules by default (registry rules need explicit `allowRegistry`), SARIF output under
-  `.shadow/sast/`, and optional import into the `security_findings` evidence store.
-- **`bin_recon` reads ELF and PE.** Magic-byte dispatch adds ELF (32/64, both endians) and PE
-  (PE32/PE32+) pure parsers with the same read-only action set; Mach-O behavior is unchanged.
-- **Three bundled security skills** — `security-review`, `security-bounty-hunter`, and
-  `agent-security-hardening` — ship in the prompt bundle, no plugin install or network fetch.
-
-All four tools are deferred and discoverable by intent (`tool_search`: `secrets`, `cve`,
-`semgrep`, `elf`, `pe`). The new `api.osv.dev` destination was reviewed against the zero-telemetry
-host guard and documented in `docs/security/THREAT_MODEL.md` Appendix A and `doctor --privacy`.
+- **`/conductor` — Fugu-style multi-model conductor.** Bounded thinker → worker → verifier rounds
+  over your configured model presets, with a transparent per-stage profile roster, optional pool and
+  role-profile pins, iterative gap feedback, bounded rounds, worker failover for model/endpoint
+  errors, and declared checks run in an isolated checkout. Verifier verdicts remain opinions unless
+  live check evidence verifies acceptance.
+- **Fail-closed `blackbox-v1` security stack.** Host-bound policy and capabilities, signed evidence
+  and claims, sealed credential custody, durable resource accounting, brokered HTTP/provider
+  transport with conservative byte telemetry, replay/recovery, containment, operator CLI/composition,
+  runtime enforcement, production trust anchoring, and web/ACP integration seams. Missing host
+  configuration fails closed as `blackbox_unavailable` with no silent legacy fallback.
+- **Conservative provider telemetry.** Exact, partial, and unknown transport byte accounting across
+  adapters; late or malformed recorder evidence quarantines usage instead of fabricating exact bytes.
 
 Recent releases also landed **TUI immersion** (clickable OSC 8 links, `proseMaxCols`, the `/menu`
 command browser, `/repo`, model roles + Ctrl+P cycling), **information survival** (completed background tasks wake idle sessions;
@@ -82,8 +77,7 @@ The public installers download standalone binaries and verify their signed check
 pinned public key) before anything is placed on your PATH.
 
 Shadow's website and installers are at [blackfrostai.com/shadow](https://blackfrostai.com/shadow).
-The latest signed binary release is [v14.0.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v14.0.0);
-newer tags are source-only. Existing standalone installations can upgrade with `shadow update`.
+The latest signed binary release is [v14.5.0](https://github.com/Blackfrost-AI/Shadow_CLI/releases/tag/v14.5.0). Existing standalone installations can upgrade with `shadow update`.
 
 macOS / Linux:
 

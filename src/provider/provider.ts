@@ -7,6 +7,12 @@
  */
 
 import type { ProviderDiagnosticEvent } from './streamDiagnostics.js';
+import type { TransportTelemetryRecorder } from '../safety/egress.js';
+
+/** Narrow host-owned factory for one recorder per actual provider HTTP attempt. */
+export interface ProviderTransportTelemetry {
+  createRecorder(): TransportTelemetryRecorder;
+}
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -259,6 +265,8 @@ export interface CompletionRequest {
   /** Custom stop sequences (Anthropic `stop_sequences`). Omitted by default, as in the reference client. */
   stopSequences?: string[];
   signal?: AbortSignal; // user interrupt (ESC/Ctrl-C) — cancels the in-flight request
+  /** Optional host-owned transport measurement; absent preserves existing provider behavior. */
+  transportTelemetry?: ProviderTransportTelemetry;
 }
 
 export type ToolChoice =
@@ -311,6 +319,8 @@ export interface Provider {
     tools?: any[];
     /** Interrupt the count — it runs inside maybeSummarize, which ESC must be able to stop. */
     signal?: AbortSignal;
+    /** Optional host-owned measurement for the count_tokens HTTP attempt. */
+    transportTelemetry?: ProviderTransportTelemetry;
   }): Promise<number>;
 }
 

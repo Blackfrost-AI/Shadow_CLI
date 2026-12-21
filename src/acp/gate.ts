@@ -22,6 +22,7 @@ import type { ApprovalDecision, ApprovalGate, ApprovalRequest } from '../agent/a
 import { redact } from '../util/redact.js';
 import { toolKindFor } from './events.js';
 import type { RequestPermissionOption, RequestPermissionParams, RequestPermissionResult } from './protocol.js';
+import { BLACKBOX_HOST_TOOL, blackboxHostInputSchema } from '../web/blackboxHost.js';
 
 /** Transport seam (injected by the server): ask the editor, resolve undefined on any failure. */
 export type PermissionAsk = (
@@ -44,6 +45,10 @@ export class AcpPermissionGate implements ApprovalGate {
   }
 
   private async decide(req: ApprovalRequest): Promise<ApprovalDecision> {
+    // Do not persist malformed/authority-shaped blackbox input in the editor before Tool.run().
+    if (req.call.name === BLACKBOX_HOST_TOOL && !blackboxHostInputSchema.safeParse(req.call.input).success) {
+      return 'deny';
+    }
     if (req.kind === 'user_question') {
       const questions = req.questions ?? [];
       const answers = questions.map((q) => ({
