@@ -14,7 +14,7 @@
  * All backends shell out via execFileSync with argument ARRAYS (no shell string) — no injection.
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, rmSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, rmSync, chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { GLOBAL_DIR } from '../state/globalStore.js';
 
@@ -23,6 +23,25 @@ const ACCOUNT = 'shadow';
 const IS_MAC = process.platform === 'darwin';
 const IS_WIN = process.platform === 'win32';
 const WIN_BLOB = join(GLOBAL_DIR, 'vault.key.dpapi');
+
+/**
+ * @internal Windows PowerShell 5.1 does not load System.Security by default, so Add-Type is
+ * required before referencing [System.Security.Cryptography.ProtectedData].
+ */
+export const WIN_PROTECT_SCRIPT =
+  "$ErrorActionPreference='Stop';" +
+  'Add-Type -AssemblyName System.Security;' +
+  '$b=[Convert]::FromBase64String($env:SHADOW_VK);' +
+  "$p=[System.Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser');" +
+  '[Convert]::ToBase64String($p)';
+
+/** @internal */
+export const WIN_UNPROTECT_SCRIPT =
+  "$ErrorActionPreference='Stop';" +
+  'Add-Type -AssemblyName System.Security;' +
+  '$p=[Convert]::FromBase64String($env:SHADOW_VB);' +
+  "$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,'CurrentUser');" +
+  '[Convert]::ToBase64String($b)';
 
 function has(bin: string, probe: string[]): boolean {
   try {
@@ -68,14 +87,17 @@ export function storeKey(keyB64: string): boolean {
       case 'win': {
         // DPAPI Protect (CurrentUser) → base64 blob written to a user-scoped file. Only this Windows
         // user can Unprotect it. keyB64 passed via env so it isn't in the command line.
-        const ps =
-          "$b=[Convert]::FromBase64String($env:SHADOW_VK);" +
-          "$p=[System.Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser');" +
-          '[Convert]::ToBase64String($p)';
-        const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], {
-          env: { ...process.env, SHADOW_VK: keyB64 },
-          encoding: 'utf8',
-        }).trim();
+        const out = execFileSync(
+          'powershell',
+          ['-NoProfile', '-NonInteractive', '-Command', WIN_PROTECT_SCRIPT],
+          {
+            env: { ...process.env, SHADOW_VK: keyB64 },
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          },
+        ).trim();
+        if (!out) return false;
+        mkdirSync(GLOBAL_DIR, { recursive: true, mode: 0o700 });
         writeFileSync(WIN_BLOB, out, { mode: 0o600 });
         try {
           chmodSync(WIN_BLOB, 0o600);
@@ -97,20 +119,34 @@ export function retrieveKey(): string | null {
   try {
     switch (backend()) {
       case 'mac':
-        return execFileSync('security', ['find-generic-password', '-s', SERVICE, '-a', ACCOUNT, '-w'], { encoding: 'utf8' }).trim() || null;
+        return (
+          execFileSync('security', ['find-generic-password', '-s', SERVICE, '-a', ACCOUNT, '-w'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim() || null
+        );
       case 'linux':
-        return execFileSync('secret-tool', ['lookup', 'service', SERVICE, 'account', ACCOUNT], { encoding: 'utf8' }).trim() || null;
+        return (
+          execFileSync('secret-tool', ['lookup', 'service', SERVICE, 'account', ACCOUNT], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim() || null
+        );
       case 'win': {
         if (!existsSync(WIN_BLOB)) return null;
         const blob = readFileSync(WIN_BLOB, 'utf8').trim();
-        const ps =
-          "$p=[Convert]::FromBase64String($env:SHADOW_VB);" +
-          "$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,'CurrentUser');" +
-          '[Convert]::ToBase64String($b)';
-        return execFileSync('powershell', ['-NoProfile', '-Command', ps], {
-          env: { ...process.env, SHADOW_VB: blob },
-          encoding: 'utf8',
-        }).trim() || null;
+        if (!blob) return null;
+        return (
+          execFileSync(
+            'powershell',
+            ['-NoProfile', '-NonInteractive', '-Command', WIN_UNPROTECT_SCRIPT],
+            {
+              env: { ...process.env, SHADOW_VB: blob },
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+            },
+          ).trim() || null
+        );
       }
       default:
         return null;
