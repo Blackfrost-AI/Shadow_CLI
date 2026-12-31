@@ -322,6 +322,7 @@ export const SHARED_ARG_COMPLETIONS: Record<string, ArgProvider> = {
     { value: 'remove', desc: 'Remove a preset by name' },
     { value: 'enable', desc: 'Enable a disabled preset' },
     { value: 'disable', desc: 'Disable a preset (kept in config)' },
+    { value: 'sync', desc: 'Refresh onboarded API presets from live /models endpoints' },
     { value: 'test', desc: 'Capability-check a preset (tools, vision, context)' },
     { value: 'history', desc: 'Show dated capability history for the active model' },
   ],

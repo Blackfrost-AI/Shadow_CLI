@@ -13,7 +13,15 @@ import {
   removeModelPreset,
   setModelPresetEnabled,
 } from '../config/modelPresets.js';
-import { loadGlobalConfig, saveGlobalConfig } from '../state/globalStore.js';
+import {
+  collectSyncEndpoints,
+  formatModelSyncLines,
+  syncModelCatalogs,
+  type SyncModelCatalogsOptions,
+} from '../config/modelSync.js';
+import { ensureVaultReady } from '../auth/unlock.js';
+import { vaultExists } from '../auth/vault.js';
+import { loadGlobalConfig, saveGlobalConfig, vaultUnlocked } from '../state/globalStore.js';
 
 export function wantsHelp(args: readonly string[]): boolean {
   return args.includes('--help') || args.includes('-h') || args[0] === 'help';
@@ -130,6 +138,7 @@ export const SUBCOMMAND_USAGE = {
     '  remove <label>                                remove a preset by label',
     '  enable <label> | disable <label>              enable or disable a preset',
     '  default <label>                               set the default model for future launches',
+    '  sync [group|url] [--offline]                  refresh onboarded API presets from live /models',
     '  test [label]                                  run capability probes on active or named model',
   ].join('\n'),
   completion: [
@@ -149,6 +158,7 @@ export async function runModelCommand(
   runDoctorModel: (name: string | undefined, cwd: string) => Promise<void>,
   write: (s: string) => void = (s) => process.stdout.write(s),
   writeErr: (s: string) => void = (s) => process.stderr.write(s),
+  syncOptions?: Omit<SyncModelCatalogsOptions, 'filter' | 'offline'>,
 ): Promise<number> {
   const sub = args[0] ?? 'list';
   if (wantsHelp(args)) {
@@ -228,6 +238,25 @@ export async function runModelCommand(
     saveGlobalConfig(defaultModelPatch(entry));
     write(`Default model saved: ${entry.label} (${entry.provider}/${entry.model})\n`);
     return 0;
+  }
+
+  if (sub === 'sync') {
+    const rest = args.slice(1);
+    const offline = rest.includes('--offline');
+    const filter = rest.filter((a) => a !== '--offline').join(' ').trim() || undefined;
+    const targets = collectSyncEndpoints(models, filter);
+    if (targets.some((t) => Boolean(t.credRef)) && !syncOptions?.resolveCredential && vaultExists() && !vaultUnlocked()) {
+      const unlocked = await ensureVaultReady(write);
+      if (!unlocked) {
+        writeErr('Could not unlock your credential vault. Set SHADOW_VAULT_PASSWORD or re-run to retry.\n');
+        return 1;
+      }
+    }
+    const report = await syncModelCatalogs({ ...syncOptions, filter, offline });
+    const lines = formatModelSyncLines(report, filter);
+    for (const line of lines) write(line + '\n');
+    if (report.outcomes.length === 0) return filter ? 1 : 0;
+    return report.outcomes.every((o) => o.status === 'error') ? 1 : 0;
   }
 
   if (sub === 'test') {

@@ -492,6 +492,12 @@ const ConfigSchema = z.object({
   // release exists. Trusted user configuration only; project files cannot opt in.
   // See src/update/checkUpdate.ts.
   updateCheck: z.boolean().default(false),
+  // OPT-IN live model catalog sync on session boot. OFF by default (zero-surprise-network stance):
+  // when true, Shadow queries `/models` on onboarded API endpoints at startup (respecting `--offline`
+  // and egress policy) so newly hosted models appear in `/model` automatically. Trusted global
+  // configuration only (in PROJECT_UNTRUSTED_KEYS); project files cannot opt in.
+  // See src/config/modelSync.ts.
+  autoSyncModels: z.boolean().default(false),
   // P3-07 — OPTIONAL plugin index. Shadow ships with NO central catalog (zero telemetry); when
   // the user sets `pluginIndexUrl`, `shadow plugin search`/`add <name>` fetch that JSON index
   // through the egress broker (purpose 'plugin-index'). The index is UNTRUSTED CONTENT — entries
@@ -766,7 +772,7 @@ const CONFIG_FILE = 'shadow.config.json';
 // `lastModel` drives an automatic startup selection. Project model entries stay available for an
 // explicit picker action, but a cloned repo cannot plant or replace the remembered global choice.
 // Update discovery is an outbound request: only the user can enable it, not a project file.
-const PROJECT_UNTRUSTED_KEYS = ['connection', 'baseUrl', 'selfHosted', 'shellEnvAllowlist', 'autonomy', 'denylistExtra', 'systemPromptPath', 'sandbox', 'sandboxNetwork', 'sandboxFailurePolicy', 'egress', 'additionalDirectories', 'projects', 'web', 'offline', 'hooks', 'statusLine', 'permissionRules', 'diagnostics', 'formatters', 'lsp', 'updateCheck', 'pluginIndexUrl', 'pluginIndexKey', 'profiles', 'harnesses', 'lastModel', 'sessionRetentionDays', 'sessionRetentionKeep', 'skillsDisabled', 'toolSearchMode', 'capabilityWindow', 'ptcReadOnly'];
+const PROJECT_UNTRUSTED_KEYS = ['connection', 'baseUrl', 'selfHosted', 'shellEnvAllowlist', 'autonomy', 'denylistExtra', 'systemPromptPath', 'sandbox', 'sandboxNetwork', 'sandboxFailurePolicy', 'egress', 'additionalDirectories', 'projects', 'web', 'offline', 'hooks', 'statusLine', 'permissionRules', 'diagnostics', 'formatters', 'lsp', 'updateCheck', 'autoSyncModels', 'pluginIndexUrl', 'pluginIndexKey', 'profiles', 'harnesses', 'lastModel', 'sessionRetentionDays', 'sessionRetentionKeep', 'skillsDisabled', 'toolSearchMode', 'capabilityWindow', 'ptcReadOnly'];
 
 /**
  * Layered precedence: CLI flags > env > active profile > project config file (de-fanged) >

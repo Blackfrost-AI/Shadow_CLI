@@ -73,6 +73,7 @@ export interface PrivacyConfigView {
   baseUrl?: string;
   connection?: AccountConnection;
   updateCheck?: boolean;
+  autoSyncModels?: boolean;
   pluginIndexUrl?: string;
   pluginIndexKey?: string;
   mcpServers?: Record<string, { url?: string; command?: string; args?: string[] }>;
@@ -302,6 +303,23 @@ export function buildPrivacyReport(cfg: PrivacyConfigView, env: PrivacyEnv): Pri
     note: !updateOn ? 'off (default) — makes zero calls' : offline ? 'suppressed in offline mode' : 'payload-free version GET, at most once/day',
   });
   if (updateOn && !offline) warnings.push(`Opt-in update check will contact ${UPDATE_HOST} at most once a day (no identifiers sent).`);
+
+  // (d1) Opt-in live model catalog sync on boot — off by default, dropped when offline.
+  const autoSyncOn = Boolean(cfg.autoSyncModels);
+  egress.push({
+    name: 'Model catalog auto-sync',
+    target: 'onboarded API /models endpoints',
+    active: autoSyncOn && !offline,
+    scope: 'opt-in',
+    note: !autoSyncOn
+      ? 'off (default) — runs only on `shadow model sync` / `/model sync`'
+      : offline
+        ? 'suppressed in offline mode'
+        : 'queries `/models` on onboarded API endpoints at session boot',
+  });
+  if (autoSyncOn && !offline) {
+    warnings.push('Opt-in autoSyncModels will query `/models` on your onboarded API endpoints at session boot.');
+  }
 
   // Explicit standalone self-update is separate from the optional daily version check.
   egress.push({

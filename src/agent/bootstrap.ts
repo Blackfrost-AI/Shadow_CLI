@@ -13,6 +13,7 @@ import {
 import { subProviderFor } from '../auth/spec.js';
 import { ensureFreshSubscriptionCredential } from '../auth/refresh.js';
 import { assertAccountPresetCompatible, resolveActiveModelPreset } from '../config/modelPresets.js';
+import { BOOT_SYNC_TIMEOUT_MS, syncModelCatalogs } from '../config/modelSync.js';
 import { resolveAutoModel } from '../local/autoEndpoint.js';
 import { vaultExists } from '../auth/vault.js';
 import { vaultUnlocked } from '../state/globalStore.js';
@@ -675,6 +676,31 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     // enforceable here — same predicate the env block uses, so prompt and banner agree.
     if (!offlineEgressEnforced({ yolo: flags.yolo, noSandbox: flags.noSandbox, unrestricted }, sandboxToolAvailable())) {
       write(lc.yellow('⚠ ' + OFFLINE_UNENFORCED_WARNING) + '\n');
+    }
+  }
+
+  // Opt-in live model catalog sync (`autoSyncModels: true`): refresh onboarded API presets from
+  // their live `/models` endpoints at boot. Runs AFTER the offline wall and egress policy are
+  // armed, with a short timeout, and never fails startup if an endpoint is unreachable.
+  if (cfg.autoSyncModels && !offline) {
+    try {
+      const synced = await syncModelCatalogs({ timeoutMs: BOOT_SYNC_TIMEOUT_MS, offline: false });
+      if (synced.changed) {
+        cfg = {
+          ...cfg,
+          models: synced.models,
+          ...(synced.lastModelUpdated ? { lastModel: synced.lastModel } : {}),
+        };
+        for (const o of synced.outcomes) {
+          if (o.status !== 'synced') continue;
+          const parts: string[] = [];
+          if (o.added.length) parts.push(`+${o.added.length}`);
+          if (o.removed.length) parts.push(`-${o.removed.length}`);
+          write(lc.gray(`Synced ${o.endpoint} (${parts.join(' / ')} model(s)).\n`));
+        }
+      }
+    } catch {
+      /* fail-closed: boot never stalls or aborts on a catalog refresh error */
     }
   }
 

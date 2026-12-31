@@ -220,7 +220,7 @@ function helpText(): string {
     '  plugin <add|list|enable|disable|remove|search>  local-first plugin manager (data-only markdown bundles)',
     '  skills <list|search|install>  discover and manage local/catalog skills',
     '  harness <list|show|validate|enable|disable|use>  manage trusted local harness add-ons',
-    '  model <list|add|remove|enable|disable|default|test>  manage and probe configured model presets',
+    '  model <list|add|remove|enable|disable|default|sync|test>  manage, sync, and probe model presets',
     '  local <add|list|test|use|remove>  manage local models — .gguf or MLX (no Ollama/LM Studio needed)',
     '  config init          seed a documented config template + safe defaults (never overwrites existing config)',
     '  doctor               diagnose Node, ripgrep, credentials, provider, guardrails',
