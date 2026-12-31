@@ -35,6 +35,7 @@ import {
   setModelPresetEnabled,
   splitPresetArgs,
 } from '../config/modelPresets.js';
+import { formatModelSyncLines, syncModelCatalogs } from '../config/modelSync.js';
 import { approvalText } from '../util/approvalText.js';
 import { C, applyTheme, normalizeThemeName } from '../tui/theme.js';
 import type { CanonicalThemeName } from '../tui/theme.js';
@@ -3900,6 +3901,16 @@ export class ShadowApp {
         : 'No capability result for this exact current endpoint and configuration. Use /model test to make explicit test requests.', () => this.closePicker());
       return;
     }
+    if (action === 'sync') {
+      if (this.running || this.compacting || this.modelChecking) {
+        this.pushLine({ text: '  Finish the current operation before syncing models.', dimColor: true });
+        return;
+      }
+      const filter = parts.slice(1).join(' ').trim() || undefined;
+      this.modelChecking = true;
+      void this.runModelCatalogSync(filter);
+      return;
+    }
     if (action === 'test') {
       const target = parts.slice(1).join(' ');
       const entry = target ? findModelPreset(models, target) : undefined;
@@ -3955,6 +3966,49 @@ export class ShadowApp {
       this.pushLine({ text: approvalText(`  ${message}`), color: C.cyan });
     } catch (error) {
       this.pushLine({ kind: 'error', text: `  Model save failed: ${approvalText((error as Error).message)}`, color: C.red });
+    }
+  }
+
+  private async runModelCatalogSync(filter?: string): Promise<void> {
+    const controller = new AbortController();
+    this.controller = controller;
+    try {
+      this.pushLine({
+        text: approvalText(
+          filter ? `  Syncing live model catalog for "${filter}"…` : '  Syncing live model catalogs…',
+        ),
+        dimColor: true,
+      });
+      const report = await syncModelCatalogs({ filter, signal: controller.signal });
+      if (report.changed) {
+        this.opts.cfg.models = report.models;
+        if (report.lastModelUpdated) this.opts.cfg.lastModel = report.lastModel;
+      }
+      const lines = formatModelSyncLines(report, filter);
+      for (const line of lines) {
+        const isErr = line.startsWith('✗');
+        const isSynced = line.startsWith('✓') && line.includes('synced');
+        this.pushLine({
+          kind: isErr ? 'error' : undefined,
+          text: approvalText(`  ${line}`),
+          color: isErr ? C.yellow : isSynced ? C.cyan : undefined,
+          dimColor: !isErr && !isSynced,
+        });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        this.pushLine({
+          kind: 'error',
+          text: `  Model sync failed: ${approvalText((error as Error).message)}`,
+          color: C.red,
+        });
+      }
+    } finally {
+      if (this.controller === controller) this.controller = null;
+      this.modelChecking = false;
+      this.hudRef = this.hudState();
+      this.tui.requestRender();
+      this.flushQueue();
     }
   }
 
