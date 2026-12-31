@@ -16,6 +16,10 @@ export interface EndpointProbeResult {
   /** Chat-completions base URL proven by discovery (may add/remove /v1). */
   baseUrl?: string;
   modelsUrl?: string;
+  /** True when the response had more than MAX_MODELS entries and was truncated. */
+  truncated?: boolean;
+  /** True when response body or Link header indicates additional catalog pages exist. */
+  hasMore?: boolean;
   error?: string;
 }
 
@@ -101,8 +105,14 @@ export function modelEndpointCandidates(baseUrl: string, adapter: ProbeAdapter):
   });
 }
 
-/** Parse OpenAI/Anthropic `data[].id`, Ollama `models[].name`, and common lightweight variants. */
-export function parseModelCatalog(body: unknown): string[] | null {
+export interface ParsedModelCatalog {
+  models: string[];
+  truncated: boolean;
+  hasMore: boolean;
+}
+
+/** Parse OpenAI/Anthropic `data[].id`, Ollama `models[].name`, and pagination/truncation signals. */
+export function inspectModelCatalog(body: unknown): ParsedModelCatalog | null {
   if (!body || typeof body !== 'object') return null;
   const obj = body as Record<string, unknown>;
   let raw: unknown[] | undefined;
@@ -116,6 +126,15 @@ export function parseModelCatalog(body: unknown): string[] | null {
   } else {
     return null;
   }
+  const truncated = raw.length > MAX_MODELS;
+  const hasMore =
+    obj.has_more === true ||
+    obj.hasMore === true ||
+    (typeof obj.next_page === 'string' && obj.next_page.trim().length > 0) ||
+    (typeof obj.nextPage === 'string' && obj.nextPage.trim().length > 0) ||
+    (typeof obj.next_cursor === 'string' && obj.next_cursor.trim().length > 0) ||
+    (typeof obj.nextCursor === 'string' && obj.nextCursor.trim().length > 0) ||
+    (typeof obj.next === 'string' && obj.next.trim().length > 0);
   const ids: string[] = [];
   for (const row of raw.slice(0, MAX_MODELS)) {
     let value: unknown = row;
@@ -128,7 +147,12 @@ export function parseModelCatalog(body: unknown): string[] | null {
     if (!id || id.length > 256 || /[\u0000-\u001f\u007f]/.test(id)) continue;
     ids.push(id);
   }
-  return unique(ids);
+  return { models: unique(ids), truncated, hasMore };
+}
+
+/** Parse OpenAI/Anthropic `data[].id`, Ollama `models[].name`, and common lightweight variants. */
+export function parseModelCatalog(body: unknown): string[] | null {
+  return inspectModelCatalog(body)?.models ?? null;
 }
 
 export async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
@@ -294,19 +318,23 @@ export async function probeModelEndpoint(
               continue;
             }
             try {
-              const parsed = parseModelCatalog(await readBoundedJson(response, signal));
-              if (!parsed) {
+              const inspected = inspectModelCatalog(await readBoundedJson(response, signal));
+              if (!inspected) {
                 lastError = 'model catalog returned an unrecognized response';
                 continue;
               }
+              const linkHeader = response.headers.get('link') ?? '';
+              const hasMore = inspected.hasMore || /\brel\s*=\s*"?next"?/i.test(linkHeader);
               return {
                 ok: true,
-                models: parsed,
+                models: inspected.models,
                 source: 'live',
                 compatibility: adapter,
                 hosting: hostingFor(candidate.baseUrl, options.hostingHint),
                 baseUrl: candidate.baseUrl,
                 modelsUrl: candidate.url,
+                ...(inspected.truncated ? { truncated: true } : {}),
+                ...(hasMore ? { hasMore: true } : {}),
               };
             } catch (error) {
               lastError = safeError(error);

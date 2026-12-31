@@ -13,7 +13,7 @@ import {
 import { subProviderFor } from '../auth/spec.js';
 import { ensureFreshSubscriptionCredential } from '../auth/refresh.js';
 import { assertAccountPresetCompatible, resolveActiveModelPreset } from '../config/modelPresets.js';
-import { BOOT_SYNC_TIMEOUT_MS, syncModelCatalogs } from '../config/modelSync.js';
+import { applyBootModelSync, BOOT_SYNC_TIMEOUT_MS, syncModelCatalogs } from '../config/modelSync.js';
 import { resolveAutoModel } from '../local/autoEndpoint.js';
 import { vaultExists } from '../auth/vault.js';
 import { vaultUnlocked } from '../state/globalStore.js';
@@ -586,9 +586,44 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   }
 
   const allowImport = process.env.SHADOW_ALLOW_IMPORT === '1';
+  const offline = flags.offline ?? false;
+
+  // P2-01 / P3-08 Phase 2: arm the egress broker's offline wall and tool-fetch quarantine BEFORE
+  // anything can touch the network (including opt-in autoSyncModels or subscription refresh).
+  setOfflineMode(offline);
+  setEgressPolicy(cfg.egress ?? { mode: 'observe', allow: [] });
+
+  // Opt-in live model catalog sync (`autoSyncModels: true`): refresh onboarded API presets from
+  // their live `/models` endpoints BEFORE resolving activeModelEntry/credentials so a retired
+  // remembered `lastModel` atomically retargets the active session to its replacement while
+  // preserving explicit CLI/env/profile overrides (`opts.lastPicked` is undefined when overridden).
+  let effectiveLastPicked = opts.lastPicked;
+  if (cfg.autoSyncModels && !offline) {
+    try {
+      const synced = await syncModelCatalogs({ timeoutMs: BOOT_SYNC_TIMEOUT_MS, offline: false });
+      if (synced.changed) {
+        const applied = applyBootModelSync(cfg, effectiveLastPicked, synced);
+        cfg = applied.cfg;
+        effectiveLastPicked = applied.lastPicked;
+        for (const o of synced.outcomes) {
+          if (o.status !== 'synced') continue;
+          const parts: string[] = [];
+          if (o.added.length) parts.push(`+${o.added.length}`);
+          if (o.removed.length) parts.push(`-${o.removed.length}`);
+          write(lc.gray(`Synced ${o.endpoint} (${parts.join(' / ')} model(s)).\n`));
+        }
+        if (synced.lastModelUpdated && effectiveLastPicked) {
+          write(lc.gray(`Active model switched from retired preset → ${effectiveLastPicked.label}.\n`));
+        }
+      }
+    } catch {
+      /* fail-closed: boot never stalls or aborts on a catalog refresh error */
+    }
+  }
+
   // Per-model credentials: a model entry may carry its own apiKey/authToken so each
   // cloud model in the picker uses its OWN key; fall back to provider-level resolution.
-  const activeModelEntry = resolveActiveModelPreset(cfg, { lastPicked: opts.lastPicked });
+  const activeModelEntry = resolveActiveModelPreset(cfg, { lastPicked: effectiveLastPicked });
   // Both endpoint override forms are the same trusted one-run choice. A subscription owns its
   // backend, so neither the CLI flag nor SHADOW_BASE_URL may be silently ignored while an account
   // token continues to the account service. The canonical ChatGPT URL is harmlessly equivalent.
@@ -614,7 +649,6 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   // credential because the resolver needs to see it: a subscription token is valid at exactly one
   // host, and pairing it with a different baseUrl would disclose it. See resolveProviderCredential.
   const configuredBaseUrl = resolveBaseUrl(cfg.provider, flags.baseUrl ?? cfg.baseUrl, activeModelEntry?.connection);
-  const offline = flags.offline ?? false;
 
   // Rotate an imported subscription access token BEFORE resolving it, so a session started after
   // the token aged out still works (these tokens live about an hour, and the refresh path had no
@@ -652,14 +686,7 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
   // ── Offline Shadow Mode: hard no-cloud, no-web. Requires a LOCAL model (a gguf
   // preset, or a baseUrl whose host is localhost/LAN). Fail fast + friendly when the
   // active model is a cloud provider — BEFORE resolveAutoModel or anything else can touch
-  // the network. (`offline` is read above, before the subscription refresh, so the two
-  // cannot disagree.)
-  // P2-01: arm the egress broker's offline wall (and the dispatcher-layer backstop behind it)
-  // BEFORE anything can touch the network — the wall is a hard invariant, not a banner promise.
-  setOfflineMode(offline);
-  // P3-08 Phase 2: arm the tool-fetch quarantine (observe/enforce + allowlist) from the GLOBAL
-  // config — alongside the wall, before the first fetch.
-  setEgressPolicy(cfg.egress ?? { mode: 'observe', allow: [] });
+  // the network. (`setOfflineMode` and `setEgressPolicy` are already armed above.)
   if (offline) {
     const decision = evaluateOffline({
       label: activeModelEntry?.label ?? `${cfg.provider}/${cfg.model}`,
@@ -676,31 +703,6 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     // enforceable here — same predicate the env block uses, so prompt and banner agree.
     if (!offlineEgressEnforced({ yolo: flags.yolo, noSandbox: flags.noSandbox, unrestricted }, sandboxToolAvailable())) {
       write(lc.yellow('⚠ ' + OFFLINE_UNENFORCED_WARNING) + '\n');
-    }
-  }
-
-  // Opt-in live model catalog sync (`autoSyncModels: true`): refresh onboarded API presets from
-  // their live `/models` endpoints at boot. Runs AFTER the offline wall and egress policy are
-  // armed, with a short timeout, and never fails startup if an endpoint is unreachable.
-  if (cfg.autoSyncModels && !offline) {
-    try {
-      const synced = await syncModelCatalogs({ timeoutMs: BOOT_SYNC_TIMEOUT_MS, offline: false });
-      if (synced.changed) {
-        cfg = {
-          ...cfg,
-          models: synced.models,
-          ...(synced.lastModelUpdated ? { lastModel: synced.lastModel } : {}),
-        };
-        for (const o of synced.outcomes) {
-          if (o.status !== 'synced') continue;
-          const parts: string[] = [];
-          if (o.added.length) parts.push(`+${o.added.length}`);
-          if (o.removed.length) parts.push(`-${o.removed.length}`);
-          write(lc.gray(`Synced ${o.endpoint} (${parts.join(' / ')} model(s)).\n`));
-        }
-      }
-    } catch {
-      /* fail-closed: boot never stalls or aborts on a catalog refresh error */
     }
   }
 
@@ -734,7 +736,7 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     baseUrlOverridden: flags.baseUrl != null,
     entrySelfHosted: activeModelEntry?.selfHosted,
     entryBaseUrl: activeModelEntry?.baseUrl,
-    entrySelected: opts.lastPicked != null,
+    entrySelected: effectiveLastPicked != null,
     configSelfHosted: cfg.selfHosted,
   });
 
@@ -785,7 +787,7 @@ export async function createAgentSession(opts: CreateAgentSessionOptions): Promi
     baseUrlOverridden: flags.baseUrl != null,
     entrySelfHosted: activeModelEntry?.selfHosted,
     entryBaseUrl: activeModelEntry?.baseUrl,
-    entrySelected: opts.lastPicked != null,
+    entrySelected: effectiveLastPicked != null,
     configSelfHosted: cfg.selfHosted,
   });
   // P1A-04: the operator escape hatch beats any per-entry config — a rescue env must apply

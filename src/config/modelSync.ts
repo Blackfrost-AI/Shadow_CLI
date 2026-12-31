@@ -19,6 +19,7 @@
 import {
   resolveEntryCredential,
   type ModelEntry,
+  type ShadowConfig,
 } from '../config.js';
 import {
   probeModelEndpoint,
@@ -57,6 +58,8 @@ export interface EndpointSyncOutcome {
   added: string[];
   removed: string[];
   total: number;
+  /** True when the live catalog was paginated or truncated, so retirements were skipped. */
+  partial?: boolean;
   error?: string;
 }
 
@@ -228,29 +231,52 @@ function isManagedMember(entry: ModelEntry, endpoint: SyncEndpointGroup): boolea
   );
 }
 
-function isManualSameModel(entry: ModelEntry, endpoint: SyncEndpointGroup, modelId: string): boolean {
+function isPreservedSameModel(entry: ModelEntry, endpoint: SyncEndpointGroup, modelId: string): boolean {
   return (
-    entry.onboarded !== true &&
     !entry.connection &&
     entry.provider === endpoint.provider &&
     entry.model === modelId &&
+    sameNormalizedEndpoint(entry.baseUrl, endpoint.baseUrl) &&
+    (entry.onboarded !== true || entry.disabled === true)
+  );
+}
+
+function isEnabledSameEndpointFallback(entry: ModelEntry, endpoint: SyncEndpointGroup): boolean {
+  return (
+    !entry.disabled &&
+    !entry.connection &&
+    !entry.gguf &&
+    !entry.mlx &&
+    !entry.vllm &&
+    entry.provider === endpoint.provider &&
     sameNormalizedEndpoint(entry.baseUrl, endpoint.baseUrl)
   );
+}
+
+export interface ReconcileEndpointOptions {
+  /** Allow retiring onboarded presets absent from `liveModelIds`. Set false for paginated/truncated catalogs. */
+  allowRemovals?: boolean;
+  /** Maximum number of managed entries allowed after adding new models (existing live presets are always kept). */
+  maxManagedEntries?: number;
 }
 
 /**
  * Pure reconciliation of one endpoint group against a verified live model ID list.
  *
- * - Preserves all unrelated presets and all manual (`onboarded !== true`) presets untouched.
- * - Keeps still-present onboarded presets with their existing labels and custom fields.
- * - Removes retired onboarded presets and adds newly hosted ones in the group's slot.
- * - Repairs `lastModel` if it pointed to a retired preset from this group.
+ * - Preserves all unrelated presets, manual (`onboarded !== true`) presets, and disabled presets untouched.
+ * - Keeps still-present onboarded presets with their existing labels and custom fields (never retiring
+ *   presets beyond `maxManagedEntries` or when `allowRemovals` is false for partial/paginated catalogs).
+ * - Reserves all surviving labels before naming newly added presets to prevent label collisions.
+ * - Removes retired onboarded presets (only when `allowRemovals` is true) and adds newly hosted ones.
+ * - Repairs `lastModel` if it pointed to a retired preset (preferring managed survivors, then enabled
+ *   manual survivors on the same endpoint, else clearing the dangling label).
  */
 export function reconcileEndpointModels(
   models: readonly ModelEntry[],
   endpoint: SyncEndpointGroup,
   liveModelIds: readonly string[],
   lastModel?: string,
+  options: ReconcileEndpointOptions = {},
 ): {
   models: ModelEntry[];
   added: string[];
@@ -258,11 +284,13 @@ export function reconcileEndpointModels(
   lastModel: string | undefined;
   changed: boolean;
 } {
-  const sanitized = [...new Set(liveModelIds.filter(isSafeSyncedModelId))].slice(0, MAX_SYNCED_MODELS);
-  if (sanitized.length === 0) {
+  const allowRemovals = options.allowRemovals ?? true;
+  const maxManagedEntries = options.maxManagedEntries ?? MAX_SYNCED_MODELS;
+  const fullSanitized = [...new Set(liveModelIds.filter(isSafeSyncedModelId))];
+  if (fullSanitized.length === 0) {
     return { models: [...models], added: [], removed: [], lastModel, changed: false };
   }
-  const liveSet = new Set(sanitized);
+  const liveSet = new Set(fullSanitized);
 
   // Locate where this group lives so replacements stay in the same section of config.json.
   const firstGroupIdx = models.findIndex((m) => isManagedMember(m, endpoint));
@@ -272,28 +300,41 @@ export function reconcileEndpointModels(
     if (!managedById.has(m.model)) managedById.set(m.model, m);
   }
 
-  const removedEntries = managedBefore.filter((m) => !liveSet.has(m.model));
+  const removedEntries = allowRemovals ? managedBefore.filter((m) => !liveSet.has(m.model)) : [];
   const removed = removedEntries.map((m) => m.model);
   const removedLabels = new Set(removedEntries.map((m) => m.label));
+  const survivingManaged = allowRemovals
+    ? managedBefore.filter((m) => liveSet.has(m.model))
+    : [...managedBefore];
 
-  // Build the non-group remainder first so label collision checks see all surviving entries.
+  // Build the non-group remainder first and reserve ALL surviving managed labels up front so
+  // an added model whose ID matches a surviving preset's custom label never collides with it.
   const outside = models.filter((m) => !isManagedMember(m, endpoint));
+  const reservedForLabels: ModelEntry[] = [...outside, ...survivingManaged];
   const rebuiltGroup: ModelEntry[] = [];
+  const emittedManagedIds = new Set<string>();
   const added: string[] = [];
   const template = endpoint.representative;
+  // Existing live presets are always kept even if the endpoint already has >= maxManagedEntries;
+  // cap only how many NEW entries are added.
+  const additionBudget = Math.max(0, maxManagedEntries - survivingManaged.length);
 
-  for (const modelId of sanitized) {
+  for (const modelId of fullSanitized) {
     const existingManaged = managedById.get(modelId);
     if (existingManaged) {
       rebuiltGroup.push(existingManaged);
+      emittedManagedIds.add(modelId);
       continue;
     }
-    // Never shadow or take ownership of a user's hand-written preset for the same model/endpoint.
-    if (outside.some((m) => isManualSameModel(m, endpoint, modelId))) {
+    // Never shadow a user's manual preset OR recreate an explicitly disabled preset as enabled.
+    if (outside.some((m) => isPreservedSameModel(m, endpoint, modelId))) {
+      continue;
+    }
+    if (added.length >= additionBudget) {
       continue;
     }
     const label = makeUniqueLabel(
-      [...outside, ...rebuiltGroup],
+      [...reservedForLabels, ...rebuiltGroup],
       modelId,
       endpoint.baseUrl,
       endpoint.labelPrefix,
@@ -317,6 +358,16 @@ export function reconcileEndpointModels(
     added.push(modelId);
   }
 
+  // When removals are disallowed (partial/paginated catalog), preserve any managed entries
+  // that were not on the first page so they are never silently dropped.
+  if (!allowRemovals) {
+    for (const existing of survivingManaged) {
+      if (!emittedManagedIds.has(existing.model)) {
+        rebuiltGroup.push(existing);
+      }
+    }
+  }
+
   // Re-insert the reconciled group at its original position.
   const insertAt = firstGroupIdx >= 0 ? Math.min(firstGroupIdx, outside.length) : outside.length;
   const nextModels = [
@@ -325,14 +376,15 @@ export function reconcileEndpointModels(
     ...outside.slice(insertAt),
   ];
 
-  // If lastModel pointed to a retired preset from this endpoint, fall back to the first live one.
+  // If lastModel pointed to a retired preset from this endpoint, fall back to the first enabled
+  // managed survivor, else the first enabled same-endpoint manual survivor, else clear it.
   let nextLastModel = lastModel;
-  if (lastModel && removedLabels.has(lastModel) && rebuiltGroup.length > 0) {
-    nextLastModel = rebuiltGroup[0]!.label;
+  if (lastModel && removedLabels.has(lastModel)) {
+    const managedFallback = rebuiltGroup.find((m) => !m.disabled);
+    const manualFallback = outside.find((m) => isEnabledSameEndpointFallback(m, endpoint));
+    nextLastModel = managedFallback?.label ?? manualFallback?.label ?? undefined;
   }
 
-  // Only treat as changed when models were added/removed or lastModel moved (preserving order
-  // changes alone isn't needed unless entries actually changed).
   const changed = added.length > 0 || removed.length > 0 || nextLastModel !== lastModel;
   return {
     models: changed ? nextModels : [...models],
@@ -448,7 +500,10 @@ export async function syncModelCatalogs(
       continue;
     }
 
-    const safeIds = [...new Set(result.models.filter(isSafeSyncedModelId))].slice(0, MAX_SYNCED_MODELS);
+    // Keep the full sanitized ID list for membership checks so existing presets past MAX_SYNCED_MODELS
+    // are never misclassified as retired. Refuse destructive removals when the catalog is paginated
+    // or truncated (additive-only until a complete catalog is observed).
+    const safeIds = [...new Set(result.models.filter(isSafeSyncedModelId))];
     if (safeIds.length === 0) {
       outcomes.push({
         endpoint: name,
@@ -464,7 +519,11 @@ export async function syncModelCatalogs(
       continue;
     }
 
-    const reconciled = reconcileEndpointModels(currentModels, endpoint, safeIds, currentLastModel);
+    const partial = Boolean(result.hasMore || result.truncated);
+    const reconciled = reconcileEndpointModels(currentModels, endpoint, safeIds, currentLastModel, {
+      allowRemovals: !partial,
+      maxManagedEntries: MAX_SYNCED_MODELS,
+    });
     if (reconciled.changed) {
       currentModels = reconciled.models;
       currentLastModel = reconciled.lastModel;
@@ -478,6 +537,7 @@ export async function syncModelCatalogs(
         added: reconciled.added,
         removed: reconciled.removed,
         total: safeIds.length,
+        ...(partial ? { partial: true } : {}),
       });
     } else {
       outcomes.push({
@@ -489,6 +549,7 @@ export async function syncModelCatalogs(
         added: [],
         removed: [],
         total: safeIds.length,
+        ...(partial ? { partial: true } : {}),
       });
     }
   }
@@ -509,6 +570,44 @@ export async function syncModelCatalogs(
   };
 }
 
+/**
+ * Apply a boot-time `ModelSyncReport` onto the session `cfg` and recalled `lastPicked` preset.
+ *
+ * When `lastPicked` was active (no explicit CLI/env/profile override) and sync retired/repaired
+ * `lastModel`, atomically retarget `cfg` and `lastPicked` to the replacement preset so the first
+ * turn uses the live replacement instead of sending a request to the retired model ID.
+ */
+export function applyBootModelSync(
+  cfg: ShadowConfig,
+  lastPicked: ModelEntry | undefined,
+  report: ModelSyncReport,
+): { cfg: ShadowConfig; lastPicked: ModelEntry | undefined } {
+  if (!report.changed) return { cfg, lastPicked };
+  let nextCfg: ShadowConfig = {
+    ...cfg,
+    models: report.models,
+    ...(report.lastModelUpdated ? { lastModel: report.lastModel } : {}),
+  };
+  let nextLastPicked = lastPicked;
+  if (lastPicked && report.lastModelUpdated) {
+    const replacement = report.lastModel
+      ? report.models.find((m) => !m.disabled && m.label === report.lastModel)
+      : undefined;
+    nextLastPicked = replacement;
+    if (replacement) {
+      nextCfg = {
+        ...nextCfg,
+        provider: replacement.provider,
+        model: replacement.model,
+        baseUrl: replacement.baseUrl,
+        selfHosted: replacement.selfHosted,
+        connection: replacement.connection,
+      };
+    }
+  }
+  return { cfg: nextCfg, lastPicked: nextLastPicked };
+}
+
 /** Format a compact, human-readable summary of a `ModelSyncReport` for CLI or TUI output. */
 export function formatModelSyncLines(report: ModelSyncReport, filter?: string): string[] {
   if (report.outcomes.length === 0) {
@@ -520,21 +619,26 @@ export function formatModelSyncLines(report: ModelSyncReport, filter?: string): 
   }
   const lines: string[] = [];
   for (const o of report.outcomes) {
+    const partialNote = o.partial ? ' [partial catalog — retirements skipped]' : '';
     if (o.status === 'synced') {
       const parts: string[] = [];
       if (o.added.length) parts.push(`+${o.added.length} added (${o.added.join(', ')})`);
       if (o.removed.length) parts.push(`-${o.removed.length} removed (${o.removed.join(', ')})`);
-      lines.push(`✓ ${o.endpoint}: synced (${o.total} live) — ${parts.join('; ')}`);
+      lines.push(`✓ ${o.endpoint}: synced (${o.total} live)${partialNote} — ${parts.join('; ')}`);
     } else if (o.status === 'unchanged') {
-      lines.push(`✓ ${o.endpoint}: up to date (${o.total} live)`);
+      lines.push(`✓ ${o.endpoint}: up to date (${o.total} live)${partialNote}`);
     } else if (o.status === 'skipped') {
       lines.push(`– ${o.endpoint}: ${o.error ?? 'skipped'}`);
     } else {
       lines.push(`✗ ${o.endpoint}: ${o.error ?? 'sync failed'} (existing presets kept)`);
     }
   }
-  if (report.lastModelUpdated && report.lastModel) {
-    lines.push(`  Updated lastModel → ${report.lastModel}`);
+  if (report.lastModelUpdated) {
+    lines.push(
+      report.lastModel
+        ? `  Updated lastModel → ${report.lastModel}`
+        : '  Cleared retired lastModel (no replacement on endpoint)',
+    );
   }
   return lines;
 }

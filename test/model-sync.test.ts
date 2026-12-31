@@ -11,12 +11,14 @@ assertStoreIsolated(store.GLOBAL_DIR, isolated.home);
 
 const { loadConfig } = await import('../src/config.js');
 const {
+  applyBootModelSync,
   collectSyncEndpoints,
   formatModelSyncLines,
   isSafeSyncedModelId,
   reconcileEndpointModels,
   syncModelCatalogs,
 } = await import('../src/config/modelSync.js');
+const { probeModelEndpoint } = await import('../src/onboard/probe.js');
 const { runModelCommand } = await import('../src/cli/cliCommands.js');
 const { buildPrivacyReport } = await import('../src/doctor/privacy.js');
 const { resolveArgCompletions } = await import('../src/tui/slashCatalog.js');
@@ -312,4 +314,253 @@ test('CLI `shadow model sync`, slash completion, project untrusted stripping, an
     { ...env, offline: true },
   );
   assert.equal(offlineReport.egress.find((e) => e.name === 'Model catalog auto-sync')?.active, false);
+});
+
+test('preserves live presets beyond the 256-model cap and caps only new additions (Codex P1 #1)', async () => {
+  const models: ModelEntry[] = [
+    {
+      label: 'My Pinned 260',
+      provider: 'openai',
+      model: 'model-260',
+      baseUrl: BF_BASE,
+      onboarded: true,
+      group: 'Blackfrost API',
+      credRef: BF_CRED,
+      idleTimeoutMs: 42_000,
+    },
+  ];
+  const liveCatalog = Array.from({ length: 270 }, (_, i) => `model-${i + 1}`);
+  let saved: Record<string, unknown> = { models, lastModel: 'My Pinned 260' };
+
+  const report = await syncModelCatalogs({
+    filter: 'blackfrost',
+    loadGlobal: () => saved,
+    saveGlobal: (patch) => {
+      saved = { ...saved, ...patch };
+    },
+    resolveCredential: () => ({ ok: true, apiKey: 'k', source: 'credRef' }),
+    probe: async () => ({
+      ok: true,
+      source: 'live',
+      compatibility: 'openai',
+      hosting: 'hosted',
+      baseUrl: BF_BASE,
+      models: liveCatalog,
+    }),
+  });
+
+  assert.equal(report.outcomes[0]?.status, 'synced');
+  assert.deepEqual(report.outcomes[0]?.removed, []);
+  assert.equal(report.lastModel, 'My Pinned 260');
+  assert.equal(report.lastModelUpdated, false);
+  const pinned = report.models.find((m) => m.model === 'model-260');
+  assert.ok(pinned, 'existing preset at position 260 must be preserved');
+  assert.equal(pinned?.label, 'My Pinned 260');
+  assert.equal(pinned?.idleTimeoutMs, 42_000);
+  // Total managed entries for the endpoint capped at 256 (1 surviving + 255 new).
+  assert.equal(report.models.length, 256);
+});
+
+test('paginated /models responses via probeModelEndpoint skip destructive removals (Codex P1 #2)', async () => {
+  const models = makeBlackfrostModels();
+  let saved: Record<string, unknown> = { models, lastModel: '[Blackfrost API] GLM-5.3-Red' };
+
+  // Page 1 advertises `has_more: true` and only lists one brand-new model — existing presets on
+  // later pages must NOT be deleted.
+  const pagedFetcher = async () =>
+    new Response(
+      JSON.stringify({
+        object: 'list',
+        data: [{ id: 'GLM-5.4-DERISKED' }],
+        has_more: true,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+
+  const probed = await probeModelEndpoint({
+    adapter: 'openai',
+    baseUrl: BF_BASE,
+    apiKey: 'k',
+    fetcher: pagedFetcher,
+  });
+  assert.equal(probed.ok, true);
+  assert.equal(probed.hasMore, true);
+
+  const report = await syncModelCatalogs({
+    filter: 'blackfrost',
+    loadGlobal: () => saved,
+    saveGlobal: (patch) => {
+      saved = { ...saved, ...patch };
+    },
+    resolveCredential: () => ({ ok: true, apiKey: 'k', source: 'credRef' }),
+    fetcher: pagedFetcher,
+  });
+
+  assert.equal(report.outcomes[0]?.status, 'synced');
+  assert.equal(report.outcomes[0]?.partial, true);
+  assert.deepEqual(report.outcomes[0]?.added, ['GLM-5.4-DERISKED']);
+  assert.deepEqual(report.outcomes[0]?.removed, []);
+  // Both pre-existing Blackfrost presets survive because the catalog is paginated.
+  assert.ok(report.models.some((m) => m.model === 'DeepSeek-V4.1-Flash-1214-Derisked'));
+  assert.ok(report.models.some((m) => m.model === 'glm-5.3-red'));
+  assert.ok(report.models.some((m) => m.model === 'GLM-5.4-DERISKED'));
+  assert.match(formatModelSyncLines(report).join('\n'), /partial catalog/);
+
+  // HTTP Link header rel="next" also flags hasMore.
+  const linkProbed = await probeModelEndpoint({
+    adapter: 'openai',
+    baseUrl: BF_BASE,
+    apiKey: 'k',
+    fetcher: async () =>
+      new Response(JSON.stringify({ data: [{ id: 'm1' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', link: '<https://blackfrostai.com/api/v1/models?page=2>; rel="next"' },
+      }),
+  });
+  assert.equal(linkProbed.hasMore, true);
+});
+
+test('does not recreate disabled onboarded presets as enabled duplicates (Codex P2 #3)', () => {
+  const models: ModelEntry[] = [
+    ...makeBlackfrostModels(),
+    {
+      label: '[Blackfrost API] Disabled-Model',
+      provider: 'openai',
+      model: 'Disabled-Model',
+      baseUrl: BF_BASE,
+      onboarded: true,
+      disabled: true,
+      group: 'Blackfrost API',
+      credRef: BF_CRED,
+    },
+  ];
+  const [endpoint] = collectSyncEndpoints(models, 'blackfrost');
+  assert.ok(endpoint);
+
+  const res = reconcileEndpointModels(
+    models,
+    endpoint,
+    ['DeepSeek-V4.1-Flash-1214-Derisked', 'glm-5.3-red', 'Disabled-Model'],
+    '[Blackfrost API] GLM-5.3-Red',
+  );
+
+  assert.equal(res.changed, false);
+  assert.deepEqual(res.added, []);
+  const matching = res.models.filter((m) => m.model === 'Disabled-Model');
+  assert.equal(matching.length, 1);
+  assert.equal(matching[0]?.disabled, true);
+});
+
+test('reserves surviving custom labels before naming additions earlier in catalog (Codex P2 #5)', () => {
+  const models: ModelEntry[] = [
+    {
+      label: 'new',
+      provider: 'openai',
+      model: 'old',
+      baseUrl: BF_BASE,
+      onboarded: true,
+      credRef: BF_CRED,
+    },
+  ];
+  const [endpoint] = collectSyncEndpoints(models, 'blackfrost');
+  assert.ok(endpoint);
+
+  const res = reconcileEndpointModels(models, endpoint, ['new', 'old'], 'new');
+  assert.equal(res.changed, true);
+  const labels = res.models.map((m) => m.label.toLowerCase());
+  assert.equal(new Set(labels).size, labels.length, 'all labels must remain unique');
+  assert.equal(res.models.find((m) => m.model === 'old')?.label, 'new');
+  assert.equal(res.models.find((m) => m.model === 'new')?.label, 'new (blackfrostai.com)');
+});
+
+test('repairs lastModel to an enabled manual survivor or clears it when no managed replacements exist (Codex P2 #6)', () => {
+  const models: ModelEntry[] = [
+    {
+      label: '[Blackfrost API] Retired-One',
+      provider: 'openai',
+      model: 'Retired-One',
+      baseUrl: BF_BASE,
+      onboarded: true,
+      group: 'Blackfrost API',
+      credRef: BF_CRED,
+    },
+    {
+      label: 'Manual Live Replacement',
+      provider: 'openai',
+      model: 'Live-Model',
+      baseUrl: BF_BASE,
+      group: 'Blackfrost API',
+    },
+  ];
+  const [endpoint] = collectSyncEndpoints(models, 'blackfrost');
+  assert.ok(endpoint);
+
+  const res = reconcileEndpointModels(models, endpoint, ['Live-Model'], '[Blackfrost API] Retired-One');
+  assert.equal(res.changed, true);
+  assert.equal(res.lastModel, 'Manual Live Replacement');
+
+  // When the only remaining preset on the endpoint is disabled, clear lastModel instead of dangling.
+  const disabledOnly: ModelEntry[] = [
+    models[0]!,
+    { ...models[1]!, disabled: true },
+  ];
+  const [ep2] = collectSyncEndpoints(disabledOnly, 'blackfrost');
+  assert.ok(ep2);
+  const res2 = reconcileEndpointModels(disabledOnly, ep2, ['Live-Model'], '[Blackfrost API] Retired-One');
+  assert.equal(res2.changed, true);
+  assert.equal(res2.lastModel, undefined);
+});
+
+test('applyBootModelSync retargets recalled active preset when retired and preserves explicit overrides (Codex P2 #4)', () => {
+  const baseCfg = loadConfig(isolated.home, {});
+  const retiredEntry: ModelEntry = {
+    label: '[Blackfrost API] Retired',
+    provider: 'openai',
+    model: 'Retired-Model',
+    baseUrl: BF_BASE,
+    onboarded: true,
+    group: 'Blackfrost API',
+    credRef: BF_CRED,
+  };
+  const replacementEntry: ModelEntry = {
+    label: '[Blackfrost API] Fresh',
+    provider: 'openai',
+    model: 'Fresh-Model',
+    baseUrl: BF_BASE,
+    onboarded: true,
+    group: 'Blackfrost API',
+    credRef: BF_CRED,
+  };
+  const report = {
+    outcomes: [
+      {
+        endpoint: 'Blackfrost API',
+        group: 'Blackfrost API',
+        provider: 'openai' as const,
+        baseUrl: BF_BASE,
+        status: 'synced' as const,
+        added: ['Fresh-Model'],
+        removed: ['Retired-Model'],
+        total: 1,
+      },
+    ],
+    changed: true,
+    models: [replacementEntry],
+    lastModel: '[Blackfrost API] Fresh',
+    lastModelUpdated: true,
+  };
+
+  // Recalled session (lastPicked set): active cfg.model & lastPicked move to Fresh-Model.
+  const recalledCfg = { ...baseCfg, provider: 'openai' as const, model: 'Retired-Model', baseUrl: BF_BASE, lastModel: retiredEntry.label };
+  const appliedRecalled = applyBootModelSync(recalledCfg, retiredEntry, report);
+  assert.equal(appliedRecalled.cfg.model, 'Fresh-Model');
+  assert.equal(appliedRecalled.cfg.lastModel, '[Blackfrost API] Fresh');
+  assert.equal(appliedRecalled.lastPicked?.label, '[Blackfrost API] Fresh');
+
+  // Explicit CLI/env override (lastPicked undefined): active cfg.model stays pinned to explicit choice.
+  const pinnedCfg = { ...baseCfg, provider: 'openai' as const, model: 'Explicit-CLI-Model', baseUrl: BF_BASE };
+  const appliedPinned = applyBootModelSync(pinnedCfg, undefined, report);
+  assert.equal(appliedPinned.cfg.model, 'Explicit-CLI-Model');
+  assert.equal(appliedPinned.lastPicked, undefined);
+  assert.equal(appliedPinned.cfg.models.length, 1);
 });
